@@ -185,3 +185,4 @@ footer.foot{border-top:1px solid var(--line);padding-block:24px 40px;color:var(-
 .panel h2{font-size:21px}
 .panel.danger-zone{border-color:color-mix(in srgb,var(--danger) 45%,var(--line))}
 @media (prefers-reduced-motion: reduce){*{transition:none!important;animation:none!important}}
+.hint-text{color:var(--muted);font-size:13px;align-self:center}

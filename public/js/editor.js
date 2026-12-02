@@ -471,7 +471,22 @@ function lossOf(src){const pre=preambleOf(src);const body=String(src).replace(/\
 /* Mermaid text → {model, errors}. keepPositions reuses the positions of nodes with the same key from the
    current model; "Apply code" uses it so editing the code doesn't reshuffle the canvas. */
 function build(src,keepPositions){
-  const r=buildModel(src,keepPositions);if(r.model&&r.model.kind!=="view")r.model.pre=preambleOf(src);return r}
+  // accTitle / accDescr (Mermaid's accessibility lines) are taken out before parsing and written back by toMermaid().
+  // Types that Mermaid draws keep their source exactly as it is.
+  const acc=accOf(src);let r=buildModel(acc.body,keepPositions);
+  if(r.model&&r.model.kind==="view")r=buildModel(src,keepPositions);
+  else if(r.model){r.model.pre=preambleOf(src);r.model.acc=acc.title||acc.descr?{title:acc.title,descr:acc.descr}:null}
+  return r}
+/* Mermaid's accessibility lines: "accTitle: …", "accDescr: …" and the block form "accDescr { … }".
+   Returns { title, descr, body: the source without them }. */
+function accOf(src){let title="",descr="",inBlock=false;const keep=[];
+  String(src).split(/\r?\n/).forEach(l=>{const t=l.trim();
+    if(inBlock){if(t==="}"){inBlock=false;return}descr+=(descr?" ":"")+t;return}
+    let m=t.match(/^accTitle\s*:\s*(.*)$/);if(m){title=m[1].trim();return}
+    m=t.match(/^accDescr\s*:\s*(.*)$/);if(m){descr=m[1].trim();return}
+    m=t.match(/^accDescr\s*\{\s*(.*)$/);if(m){inBlock=!/\}\s*$/.test(m[1]);descr=m[1].replace(/\}\s*$/,"").trim();return}
+    keep.push(l)});
+  return {title,descr,body:keep.join("\n")}}
 /* Does the work for build(): parse, create nodes with fresh ids, restore saved positions, bends and notes,
    then run an automatic layout for anything that has no saved position. */
 function buildModel(src,keepPositions){
@@ -513,7 +528,10 @@ function layoutInto(model,all){
 const quote=s=>/^[\w-]+$/.test(s)?s:`"${String(s).replace(/"/g,"'")}"`;
 function flowText(n){const [o,c]=WRAP[n.shape]||WRAP.rect;const t=n.text||n.key;return o+(/[\[\]{}()|"<>]/.test(t)?`"${t.replace(/"/g,"#quot;")}"`:t)+c}
 /* The model as Mermaid text, preamble first. This is what is saved, exported and shown in the code tab. */
-function toMermaid(){const body=toMermaidBody();return M.kind!=="view"&&M.pre?M.pre+"\n"+body:body}
+function toMermaid(){let body=toMermaidBody();
+  if(M.kind!=="view"&&M.acc&&(M.acc.title||M.acc.descr)){const L=body.split("\n"),one=s=>String(s).replace(/\s+/g," ").trim();
+    L.splice(1,0,...[M.acc.title&&`    accTitle: ${one(M.acc.title)}`,M.acc.descr&&`    accDescr: ${one(M.acc.descr)}`].filter(Boolean));body=L.join("\n")}
+  return M.kind!=="view"&&M.pre?M.pre+"\n"+body:body}
 /* Everything below the preamble: the diagram, then the %% layout / bend / note comments. */
 function toMermaidBody(){
   if(M.kind==="view")return M.src;
@@ -539,7 +557,7 @@ function toMermaidBody(){
 }
 
 /* Serialises M for undo. Add any NEW model field here, or undo will silently lose it. */
-const snapshot=()=>JSON.stringify({kind:M.kind,flavor:M.flavor,dir:M.dir,lineStyle:M.lineStyle,pre:M.pre,type:M.type,src:M.src,why:M.why,title:M.title,auto:M.auto,nodes:M.nodes.map(({id,key,text,shape,attrs,note,x,y,g,desc,members,stereo,generic})=>({id,key,text,shape,attrs,note,x,y,g,desc,members,stereo,generic})),edges:M.edges});
+const snapshot=()=>JSON.stringify({kind:M.kind,flavor:M.flavor,dir:M.dir,lineStyle:M.lineStyle,pre:M.pre,acc:M.acc,type:M.type,src:M.src,why:M.why,title:M.title,auto:M.auto,nodes:M.nodes.map(({id,key,text,shape,attrs,note,x,y,g,desc,members,stereo,generic})=>({id,key,text,shape,attrs,note,x,y,g,desc,members,stereo,generic})),edges:M.edges});
 /* Records an undo step if the model really changed since `snap`. */
 function pushHistory(snap){if(snap&&snap!==snapshot()){history.push(snap);if(history.length>100)history.shift()}$("t-undo").disabled=!history.length}
 /* Wrap every model change in mutate(): it records an undo step, then redraws, updates the code tab,
@@ -548,7 +566,7 @@ function mutate(fn){const s=snapshot();fn();pushHistory(s);changed()}
 function undo(){const s=history.pop();if(!s)return;const prevKind=M.kind;M=JSON.parse(s);if(S.sel&&!selExists())S.sel=null;if(W.on)walkStop();$("t-undo").disabled=!history.length;changed();if(prevKind!==M.kind){kindUI();fit()}}
 function selExists(){return S.sel.type==="node"?!!byId(S.sel.id):!!M.edges[S.sel.i]}
 /* Call after M has changed. mutate() does it for you. */
-function changed(){draw();syncCode();save();inspector();refreshFind()}
+function changed(){draw();syncCode();save();inspector();refreshFind();if(!$("pane-text").hidden)renderText()}
 /* Hands over to appSave() in the app-glue section, which decides where the diagram is stored. */
 function save(){appSave()}
 function uniqueKey(base,except){let n=base,i=2;while(M.nodes.some(e=>e.key===n&&e.id!==except))n=`${base}_${i++}`;return n}
@@ -1606,6 +1624,7 @@ $("t-zout").onclick=()=>{const r=svg.getBoundingClientRect();zoomAt(V.k/1.2,r.wi
 document.addEventListener("keydown",e=>{
   const t=e.target;if(t.matches&&t.matches("input,textarea,select"))return;
   if(!$("xmodal").hidden||!$("smodal").hidden||!$("hmodal").hidden)return;
+  if(t===stage&&a11yKey(e)){return} // keyboard navigation of the canvas (see "accessibility")
   if(e.key==="/"&&!e.ctrlKey&&!e.metaKey){e.preventDefault();$("t-find").focus();$("t-find").select();return}
   if(e.key==="Escape"&&document.body.classList.contains("fs")&&!document.fullscreenElement&&!S.sel&&!S.connect&&!W.on){setFull(false);return}
   if(READONLY&&(e.ctrlKey||e.metaKey))return;
@@ -1845,8 +1864,10 @@ function copyCode(){
   const fb=()=>{tab("code");codeDirty=false;syncCode();code.focus();code.select();toast("Press Ctrl+C (or Cmd+C) to copy")};
   try{navigator.clipboard.writeText(text).then(()=>toast("Mermaid code copied"),fb)}catch(e){fb()}
 }
-function tab(which){const ins=which==="inspect";$("tab-inspect").setAttribute("aria-selected",ins);$("tab-code").setAttribute("aria-selected",!ins);$("pane-inspect").hidden=!ins;$("pane-code").hidden=ins;if(!ins)syncCode()}
-$("tab-inspect").onclick=()=>tab("inspect");$("tab-code").onclick=()=>tab("code");
+/* Side panel tabs: "inspect", "code" (Mermaid code) and "text" (the text version, see "accessibility"). */
+function tab(which){["inspect","code","text"].forEach(w=>{$("tab-"+w).setAttribute("aria-selected",String(w===which));$("pane-"+w).hidden=w!==which});
+  if(which==="code")syncCode();if(which==="text")renderText()}
+$("tab-inspect").onclick=()=>tab("inspect");$("tab-code").onclick=()=>tab("code");$("tab-text").onclick=()=>tab("text");
 
 /* ================= export ================= */
 function downloadFile(name,data,type){const blob=data instanceof Blob?data:new Blob([data],{type:type||"text/plain"});const url=URL.createObjectURL(blob);const a=document.createElement("a");a.href=url;a.download=name;document.body.appendChild(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),4000)}
@@ -1999,6 +2020,174 @@ async function openHistory(){
 $("h-close").onclick=()=>{$("hmodal").hidden=true};
 ["smodal","hmodal"].forEach(id=>$(id).addEventListener("click",e=>{if(e.target===$(id))$(id).hidden=true}));
 document.addEventListener("keydown",e=>{if(e.key==="Escape"){$("smodal").hidden=true;$("hmodal").hidden=true}});
+
+/* ================= accessibility =================
+   The canvas is an SVG that screen readers can't make sense of, so it is hidden from them (aria-hidden) and
+   replaced by two things built from the model:
+   - Keyboard navigation of the canvas (#stage, role="application"): arrow keys move between boxes (in a
+     sequence diagram, left/right between participants and up/down between messages), Enter reads the
+     details, C lists the connections and 1-9 follows one, Home/End jump, T opens the Text tab, ? lists the
+     keys. Each move is announced in plain language through the #a11y-live region.
+   - The Text tab: the whole diagram as headings and lists, each item with a button that shows it on the canvas.
+   describe() produces the words for both, and for the accTitle / accDescr lines that Mermaid puts on the SVG
+   it draws (so a diagram on GitHub can be read by a screen reader too). */
+const CARD={one:"exactly one",zeroOne:"zero or one",zeroMany:"zero or more",oneMany:"one or more"};
+const kindName=()=>M.kind==="view"?typeName(M.type):M.flavor==="state"?"State diagram":({er:"ER diagram",flow:"Flowchart",seq:"Sequence diagram",class:"Class diagram"}[M.kind]||"Diagram");
+const boxWord=()=>M.kind==="er"?"table":M.kind==="class"?"class":M.kind==="seq"?"participant":M.flavor==="state"?"state":"step";
+const plural=(n,w)=>`${n} ${w}${n===1?"":"s"}`;
+const nodeName=n=>n?(oneLine(nodeLabel(n)).trim()||n.key):"?";
+const cap=s=>s.charAt(0).toUpperCase()+s.slice(1);
+/* A readable name for the diagram: its own title, else the file or diagram name without folders and extension
+   ("docs/checkout-flow.mmd" → "checkout flow", "README.md · Data model" → "Data model"). */
+const diagramTitle=()=>String(M.title||"").trim()||String(DOC_TITLE||"").split(" · ").pop().split("/").pop().replace(/\.(mmd|mermaid|md|markdown)$/i,"").replace(/[-_]+/g," ").trim();
+const A11Y_HELP="Arrow keys move between boxes. Enter reads the details. C lists the connections; then a number goes to one. Home and End jump to the first and last. T opens a text version of the whole diagram. Escape clears the selection.";
+const A11Y_HELP_SEQ="Left and right arrows move between participants, up and down between messages. Enter reads the details. T opens a text version of the whole diagram.";
+
+/* One connection in words. from = the node it is seen from, or null to describe it on its own. */
+function edgeWords(e,from){
+  const a=nodeName(byId(e.a)),b=nodeName(byId(e.b)),lab=oneLine(e.label||"").trim();
+  if(M.kind==="er")return `${a} ${lab||"relates to"} ${CARD[e.kb]||""} ${b}; each ${b} has ${CARD[e.ka]||"some"} ${a}`.replace(/\s+/g," ");
+  if(M.kind==="class"){
+    const v=e.dotted?["implements","depends on"]:["extends","uses"];let s;
+    if(e.ma==="tri")s=`${b} ${v[0]} ${a}`;else if(e.mb==="tri")s=`${a} ${v[0]} ${b}`;
+    else if(e.ma==="dia")s=`${a} is made of ${b}`;else if(e.mb==="dia")s=`${b} is made of ${a}`;
+    else if(e.ma==="odia")s=`${a} has ${b}`;else if(e.mb==="odia")s=`${b} has ${a}`;
+    else if(e.mb==="arrow")s=`${a} ${v[1]} ${b}`;else if(e.ma==="arrow")s=`${b} ${v[1]} ${a}`;else s=`${a} is linked to ${b}`;
+    const many=[e.la&&`${e.la} ${a}`,e.lb&&`${e.lb} ${b}`].filter(Boolean).join(" to ");
+    return s+(lab?` (${lab})`:"")+(many?`, ${many}`:"");
+  }
+  const cond=lab?` (${lab})`:"",verb=e.arrow===false?"is linked to":"leads to";
+  if(from==null)return `${a} ${verb} ${b}${cond}`;
+  return from===e.a?`${verb} ${b}${cond}`:`comes from ${a}${cond}`;
+}
+/* One row of a sequence diagram in words. */
+function msgWords(e){
+  const nm=id=>nodeName(byId(id));
+  if(e.t==="note")return `Note ${e.pos} ${nm(e.a)}${e.b?` and ${nm(e.b)}`:""}: ${oneLine(e.label)}`;
+  if(e.t==="open")return `Start of ${e.kind}${e.label?`: ${oneLine(e.label)}`:""}`;
+  if(e.t==="mid")return `${{and:"At the same time",else:"Otherwise",option:"Or"}[e.kind]||"Next"}${e.label?`: ${oneLine(e.label)}`:""}`;
+  if(e.t==="close")return "End of the block";
+  if(e.t==="act")return `${nm(e.a)} ${e.on?"becomes active":"stops being active"}`;
+  const a=nm(e.a),b=e.a===e.b?"itself":nm(e.b),reply=String(e.arrow).startsWith("--"),fail=/x$/.test(e.arrow),async=/\)$/.test(e.arrow);
+  const verb=fail?(reply?"replies with a failure to":"sends a failing call to"):reply?"replies to":async?"sends, without waiting, to":"calls";
+  return `${a} ${verb} ${b}: ${oneLine(e.label)}`;
+}
+/* Everything about one box, in words: what Enter reads and what the Text tab lists. */
+function nodeSentence(n){
+  const parts=[`${nodeName(n)}, ${n.shape==="diamond"||n.shape==="choice"?"decision":boxWord()}`];
+  if(M.kind==="er")parts.push(n.attrs.length?`${plural(n.attrs.length,"column")}: ${n.attrs.map(a=>`${a.name}, ${a.type}${a.keys.length?", "+a.keys.map(k=>({PK:"primary key",FK:"foreign key",UK:"unique"}[k]||k)).join(", "):""}`).join("; ")}`:"no columns listed");
+  else if(M.kind==="class"&&n.members.length)parts.push(`members: ${n.members.join("; ")}`);
+  else if(n.desc)parts.push(oneLine(n.desc).replace(/\n/g,"; "));
+  const g=parentOf(n);if(g)parts.push(`in ${nodeName(byId(g))}`);
+  const cs=conns(n);
+  if(M.kind==="flow"){const ins=cs.filter(e=>e.b===n.id&&e.a!==n.id),outs=cs.filter(e=>e.a===n.id);
+    if(ins.length)parts.push(ins.map(e=>edgeWords(e,n.id)).join("; "));parts.push(outs.length?outs.map(e=>edgeWords(e,n.id)).join("; "):"the flow ends here")}
+  else if(cs.length)parts.push(cs.map(e=>edgeWords(e,null)).join(". "));
+  if(n.note&&n.note.trim())parts.push(`Note: ${oneLine(n.note).replace(/\n/g," ")}`);
+  return parts.map((x,i)=>i?cap(x):x).join(". ")+".";
+}
+const conns=n=>M.edges.filter(e=>e.t!=="note"&&byId(e.a)&&byId(e.b)&&(e.a===n.id||e.b===n.id));
+/* The whole diagram: { name, title, summary, sections: [{ heading, ordered, items: [{ text, node | edge, depth }] | pre }] } */
+function describe(){
+  const name=kindName(),title=diagramTitle(),named=title?` "${title}"`:"";
+  if(M.kind==="view")return {name,title,summary:`${name}${named}. Mermaid draws this type; its source is below.`,sections:[{heading:"Mermaid source",pre:M.src}]};
+  if(M.kind==="seq"){
+    const msgs=M.edges.filter(e=>e.t==="msg");let depth=0;const items=[];
+    M.edges.forEach((e,i)=>{if(e.t==="close")depth=Math.max(0,depth-1);items.push({text:msgWords(e),edge:i,depth:e.t==="mid"?Math.max(0,depth-1):depth});if(e.t==="open")depth++});
+    return {name,title,summary:`${name}${named} with ${plural(M.nodes.length,"participant")} and ${plural(msgs.length,"message")}. Participants: ${M.nodes.map(nodeName).join(", ")}.`,
+      sections:[{heading:"Participants",items:M.nodes.map(n=>({text:nodeName(n)+(n.shape==="actor"?" (a person)":""),node:n.id}))},{heading:"Messages, in order",ordered:true,items}]};
+  }
+  const nodes=M.nodes.filter(n=>!isGroup(n)),groups=M.nodes.filter(isGroup),edges=M.edges.filter(e=>byId(e.a)&&byId(e.b));
+  let order=nodes;
+  if(M.kind==="flow"){ // follow the flow from where it starts, then anything not reachable
+    const seen=new Set(),q=startNodes().map(n=>n.id),out=[];
+    while(q.length){const id=q.shift();if(seen.has(id))continue;seen.add(id);const n=byId(id);if(n&&!isGroup(n))out.push(n);M.edges.forEach(e=>{if(e.a===id&&!seen.has(e.b))q.push(e.b)})}
+    order=out.concat(nodes.filter(n=>!seen.has(n.id)));
+  }
+  const starts=M.kind==="flow"?startNodes().filter(n=>!isGroup(n)):[];
+  const summary=`${name}${named} with ${plural(nodes.length,boxWord())}${groups.length?` in ${plural(groups.length,"group")}`:""} and ${plural(edges.length,M.kind==="er"||M.kind==="class"?"relationship":"connection")}.`+
+    (starts.length?` It starts at ${starts.slice(0,3).map(nodeName).join(", ")}.`:"");
+  const sections=[{heading:{er:"Tables",class:"Classes"}[M.kind]||(M.flavor==="state"?"States":"Steps, in flow order"),items:order.map(n=>({text:nodeSentence(n),node:n.id}))}];
+  if(M.kind==="er"||M.kind==="class")sections.push({heading:"Relationships",items:edges.map(e=>({text:edgeWords(e,null),edge:M.edges.indexOf(e)}))});
+  return {name,title,summary,sections};
+}
+/* A short description for accDescr: the summary plus the first relationships or steps, on one line. */
+function accDescription(){const d=describe(),s=d.sections[d.sections.length-1];
+  let t=d.summary+" "+(s.items||[]).slice(0,12).map(i=>i.text.replace(/\.$/,"")).join(". ");return t.replace(/\s+/g," ").trim().slice(0,900)}
+
+/* ---- announcing ---- */
+let sayT=0,hinted=false;
+/* Speaks text through the live region (cleared first, so the same words can be announced twice). */
+function say(text){const el=$("a11y-live");el.textContent="";clearTimeout(sayT);sayT=setTimeout(()=>{el.textContent=text},30)}
+/* Short words for a box reached with the keyboard. */
+function shortWords(n){
+  const hint0=hinted?"":" Press Enter for details, question mark for keys.";
+  if(M.kind==="seq"){hinted=true;const k=M.edges.filter(x=>x.t==="msg"&&(x.a===n.id||x.b===n.id)).length;return `${nodeName(n)}, ${n.shape==="actor"?"a person":"participant"}, in ${plural(k,"message")}.${hint0}`}
+  const cs=conns(n);let extra="";
+  if(M.kind==="er")extra=`, ${plural(n.attrs.length,"column")}`;else if(M.kind==="class")extra=`, ${plural(n.members.length,"member")}`;
+  const hint=hinted?"":" Press Enter for details, C for connections, question mark for keys.";hinted=true;
+  return `${nodeName(n)}, ${n.shape==="diamond"||n.shape==="choice"?"decision":boxWord()}${extra}. ${plural(cs.length,"connection")}.${hint}`;
+}
+/* Moves the view only when a point is off screen, so keyboard moves don't make the canvas jump around. */
+function revealPoint(p){const r=svg.getBoundingClientRect(),x=p.x*V.k+V.tx,y=p.y*V.k+V.ty;
+  if(x<40||y<40||x>r.width-40||y>r.height-40){V.tx=r.width/2-p.x*V.k;V.ty=r.height*0.45-p.y*V.k;applyView()}}
+function a11ySelect(n,lead){S.sel={type:"node",id:n.id};draw();inspector();revealPoint(ctr(n));say((lead?lead+" ":"")+shortWords(n))}
+function a11yEdge(i){const e=M.edges[i];S.sel={type:"edge",i};draw();inspector();
+  if(M._seq&&M._seq.rows[i]&&e.a){const cx=M._seq.cx;revealPoint({x:((cx.get(e.a)||0)+(cx.get(e.b||e.a)||0))/2,y:M._seq.rows[i].y})}
+  const rows=M.edges.map((x,k)=>[x,k]).filter(([x])=>x.t==="msg"||x.t==="note");const pos=rows.findIndex(([,k])=>k===i);
+  say(`${pos>=0?`${e.t==="note"?"Note":"Message"} ${pos+1} of ${rows.length}. `:""}${msgWords(e)}.`)}
+/* The nearest box in an arrow key's direction, preferring boxes straight ahead over ones off to the side. */
+function nearestBox(cur,key){const d={ArrowUp:[0,-1],ArrowDown:[0,1],ArrowLeft:[-1,0],ArrowRight:[1,0]}[key],c=ctr(cur);let best=null,bs=Infinity;
+  M.nodes.forEach(n=>{if(n===cur||isGroup(n))return;const p=ctr(n),dx=p.x-c.x,dy=p.y-c.y,along=dx*d[0]+dy*d[1],side=Math.abs(dx*d[1]-dy*d[0]);
+    if(along<=1)return;const sc=along+side*2.5;if(sc<bs){bs=sc;best=n}});return best}
+/* Keys on the focused canvas. Returns true when the key was used. */
+function a11yKey(e){
+  if(e.ctrlKey||e.metaKey||e.altKey||W.on)return false;
+  const k=e.key;
+  if(k==="t"||k==="T"){if(document.body.classList.contains("nopanel"))$("t-panel").click();tab("text");$("pane-text").focus();return true}
+  if(k==="?"){say(M.kind==="seq"?A11Y_HELP_SEQ:A11Y_HELP);return true}
+  if(M.kind==="view"){if(k==="Enter"){say(describe().summary);return true}return false}
+  if(M.kind==="seq"){
+    const rows=M.edges.map((x,i)=>[x,i]).filter(([x])=>x.t==="msg"||x.t==="note").map(([,i])=>i),cur=S.sel;
+    if(k==="ArrowUp"||k==="ArrowDown"){e.preventDefault();if(!rows.length){say("There are no messages yet.");return true}
+      const at=cur&&cur.type==="edge"?rows.indexOf(cur.i):-1,next=at<0?(k==="ArrowDown"?0:rows.length-1):at+(k==="ArrowDown"?1:-1);
+      if(next<0||next>=rows.length)say(next<0?"This is the first message.":"This is the last message.");else a11yEdge(rows[next]);return true}
+    if(k==="ArrowLeft"||k==="ArrowRight"){e.preventDefault();if(!M.nodes.length)return true;const at=cur&&cur.type==="node"?M.nodes.findIndex(n=>n.id===cur.id):-1;
+      const next=at<0?0:at+(k==="ArrowRight"?1:-1);if(next<0||next>=M.nodes.length)say(next<0?"This is the first participant.":"This is the last participant.");else a11ySelect(M.nodes[next]);return true}
+    if(k==="Enter"){e.preventDefault();if(cur&&cur.type==="edge")say(msgWords(M.edges[cur.i])+".");else if(cur&&cur.type==="node"){const n=byId(cur.id),n2=M.edges.filter(x=>x.t==="msg"&&(x.a===n.id||x.b===n.id)).length;say(`${nodeName(n)}, ${n.shape==="actor"?"a person":"participant"}, in ${plural(n2,"message")}.${n.note?" Note: "+oneLine(n.note):""}`)}else say(describe().summary);return true}
+    return false;
+  }
+  const nodes=M.nodes.filter(n=>!isGroup(n));if(!nodes.length)return false;
+  const cur=S.sel&&S.sel.type==="node"?byId(S.sel.id):null;
+  const first=()=>(M.kind==="flow"&&startNodes().filter(n=>!isGroup(n))[0])||nodes.slice().sort((a,b)=>a.y-b.y||a.x-b.x)[0];
+  if(k.startsWith("Arrow")){e.preventDefault();if(!cur||isGroup(cur)){a11ySelect(first());return true}
+    const n=nearestBox(cur,k);if(n)a11ySelect(n);else say(`Nothing ${{ArrowUp:"above",ArrowDown:"below",ArrowLeft:"to the left of",ArrowRight:"to the right of"}[k]} ${nodeName(cur)}.`);return true}
+  if(k==="Home"){e.preventDefault();a11ySelect(first());return true}
+  if(k==="End"){e.preventDefault();a11ySelect(nodes.slice().sort((a,b)=>b.y-a.y||b.x-a.x)[0]);return true}
+  if(k==="Enter"){e.preventDefault();if(cur)say(nodeSentence(cur));else if(S.sel&&S.sel.type==="edge")say(edgeWords(M.edges[S.sel.i],null)+".");else say(describe().summary);return true}
+  if(k==="c"||k==="C"){if(!cur){say("Choose a box first with the arrow keys.");return true}const cs=conns(cur);
+    say(cs.length?`${plural(cs.length,"connection")}. `+cs.slice(0,9).map((x,i)=>`${i+1}: ${M.kind==="flow"?edgeWords(x,cur.id):edgeWords(x,null)}`).join(". ")+". Press a number to go there.":`${nodeName(cur)} has no connections.`);return true}
+  if(/^[1-9]$/.test(k)&&cur){const x=conns(cur)[+k-1];if(x){const other=byId(x.a===cur.id?x.b:x.a);a11ySelect(other,`Went to ${nodeName(other)}.`)}return true}
+  return false;
+}
+stage.addEventListener("focus",()=>{stage.setAttribute("aria-label",`${describe().summary} Interactive diagram.`);if(!S.sel)say(`${describe().summary} ${M.kind==="seq"?A11Y_HELP_SEQ:A11Y_HELP}`)});
+
+/* ---- the Text tab ---- */
+function renderText(){
+  const d=describe(),pane=$("pane-text");
+  const list=s=>s.pre!==undefined?`<pre class="tpre">${esc(s.pre)}</pre>`:`<${s.ordered?"ol":"ul"} class="tlist">${s.items.map(it=>`<li style="margin-left:${(it.depth||0)*16}px"><span>${esc(it.text)}</span>${it.node||it.edge!==undefined?`<button class="tshow" type="button" ${it.node?`data-n="${it.node}"`:`data-e="${it.edge}"`} aria-label="Show on the diagram">Show</button>`:""}</li>`).join("")}</${s.ordered?"ol":"ul"}>`;
+  const canWrite=!READONLY&&M.kind!=="view";
+  pane.innerHTML=`<p class="eyebrow">Text version</p><h2 class="ttitle">${esc(d.title||d.name)}</h2><p>${esc(d.summary)}</p>
+    <div class="btns"><button class="btn" id="x-copy" type="button">Copy as text</button>${canWrite?`<button class="btn" id="x-acc" type="button">${M.acc&&M.acc.descr?"Update":"Add"} the description in the file</button>`:""}</div>
+    ${canWrite?`<p class="msg" style="color:var(--muted)">${M.acc&&M.acc.descr?"This file describes itself for screen readers (Mermaid's <code>accDescr</code>), so it can be read on GitHub too.":"Adds Mermaid's <code>accTitle</code> and <code>accDescr</code> lines, so screen readers can read the diagram on GitHub and anywhere else Mermaid draws it."}</p>`:""}
+    <p class="msg" id="x-msg" role="status"></p>
+    ${d.sections.map(s=>`<h3 class="eyebrow">${esc(s.heading)}</h3>${list(s)}`).join("")}`;
+  pane.querySelectorAll(".tshow").forEach(b=>b.onclick=()=>{if(b.dataset.n){const n=byId(b.dataset.n);if(n){S.sel={type:"node",id:n.id};draw();revealPoint(ctr(n))}}else{const i=+b.dataset.e,e=M.edges[i];S.sel={type:"edge",i};draw();
+    if(M.kind==="seq"&&M._seq&&M._seq.rows[i]&&e.a){const cx=M._seq.cx;revealPoint({x:((cx.get(e.a)||0)+(cx.get(e.b||e.a)||0))/2,y:M._seq.rows[i].y})}else if(byId(e.a)&&byId(e.b))revealPoint(geom(e).H)}});
+  $("x-copy").onclick=()=>{const t=[d.title||d.name,"",d.summary,...d.sections.flatMap(s=>["",s.heading+":",...(s.pre!==undefined?[s.pre]:s.items.map((it,i)=>`${"  ".repeat(it.depth||0)}${s.ordered?(i+1)+".":"-"} ${it.text}`))])].join("\n");
+    try{navigator.clipboard.writeText(t).then(()=>{$("x-msg").className="msg ok";$("x-msg").textContent="Copied. Paste it next to the diagram as a text alternative."})}catch(err){$("x-msg").textContent="Couldn't copy."}};
+  if($("x-acc"))$("x-acc").onclick=()=>{mutate(()=>{M.acc={title:d.title||d.name,descr:accDescription()}});tab("text");$("x-msg").className="msg ok";$("x-msg").textContent="Added. It's saved with the diagram."};
+}
 
 /* ---- boot ---- */
 /* Entry point: sets the page up for the mode, loads the document, builds the model and draws it. */

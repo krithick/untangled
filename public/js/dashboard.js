@@ -1,6 +1,7 @@
 /* Dashboard (app.html): the list of saved diagrams, search, upload, new-diagram dialog, rename / duplicate / delete.
    `diagrams` holds the list from GET /api/diagrams; render() redraws the grid from it. */
 import { api, esc } from "/js/api.js";
+import { traceToMermaid } from "/js/trace.js";
 const $ = (id) => document.getElementById(id);
 const KIND = { er: "ER diagram", flow: "Flowchart", seq: "Sequence", sequenceDiagram: "Sequence", classDiagram: "Class", stateDiagram: "State", "stateDiagram-v2": "State", gantt: "Gantt", pie: "Pie chart", mindmap: "Mindmap", timeline: "Timeline", gitGraph: "Git graph", journey: "Journey", quadrantChart: "Quadrant" };
 let diagrams = [], target = null;
@@ -54,7 +55,11 @@ const extract = (text) => { const m = text.match(/```mermaid\s*\n([\s\S]*?)```/)
 async function uploadFiles(files) {
   const made = [];
   for (const f of files) {
-    try { const text = extract(await f.text()); if (!text) throw new Error("The file is empty."); made.push(await create(titleFromFile(f.name), text)); }
+    try {
+      // A .json file is a recorded trace (OpenTelemetry, Jaeger or Zipkin): it becomes a sequence diagram.
+      if (/\.json$/i.test(f.name)) { const { source } = traceToMermaid(await f.text(), { file: f.name }); made.push(await create(`Trace: ${f.name.replace(/\.json$/i, "")}`, source)); continue; }
+      const text = extract(await f.text()); if (!text) throw new Error("The file is empty."); made.push(await create(titleFromFile(f.name), text));
+    }
     catch (e) { message(`${f.name}: ${e.message}`, "err"); }
   }
   if (made.length === 1) location.href = `/d/${made[0].id}`;

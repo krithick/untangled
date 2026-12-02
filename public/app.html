@@ -27,16 +27,16 @@
     <div><p class="eyebrow" id="count">Your diagrams</p><h1>My diagrams</h1></div>
     <div class="dash-tools">
       <input class="in" id="search" type="search" placeholder="Search by title" aria-label="Search diagrams">
-      <button class="btn" id="upload-btn">Upload .mmd</button>
+      <button class="btn" id="upload-btn" title="A .mmd or .md file, or a trace (.json) to turn into a sequence diagram">Upload .mmd or trace</button>
       <button class="btn primary" id="new-btn">New diagram</button>
-      <input type="file" id="file" accept=".mmd,.mermaid,.md,.txt,text/plain" multiple hidden>
+      <input type="file" id="file" accept=".mmd,.mermaid,.md,.txt,.json,text/plain,application/json" multiple hidden>
     </div>
   </div>
   <p class="msg" id="dash-msg" role="status"></p>
   <div class="grid" id="grid" aria-live="polite"></div>
   <div class="empty-state" id="empty" hidden>
     <h2>Start your first diagram</h2>
-    <p>Upload a .mmd file, paste Mermaid code or pick a template. You can also drop .mmd files anywhere on this page.</p>
+    <p>Upload a .mmd file, paste Mermaid code or pick a template. You can also drop .mmd files anywhere on this page, or a recorded trace (OpenTelemetry, Jaeger or Zipkin JSON) to turn it into a sequence diagram.</p>
     <div class="row"><button class="btn primary" id="empty-new">New diagram</button><button class="btn" id="empty-upload">Upload .mmd</button></div>
   </div>
 </div>

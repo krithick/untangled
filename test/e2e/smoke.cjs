@@ -148,6 +148,37 @@ const ISLANDS = "erDiagram\n" + ["A", "B", "C", "D", "E", "F"].map((p) => `  ${p
     assert.equal(r.through, 0, "a line passes through a box");
     assert.equal(r.onBox, 0, "a label covers a box");
   });
+  step("keyboard and screen reader: move between boxes, hear them described, read the text version", async () => {
+    const { diagram } = await api("POST", "/api/diagrams", { title: "Checkout", source: FLOW });
+    await page.goto(`${B}/d/${diagram.id}`); await page.waitForSelector(".node");
+    assert.equal(await page.getAttribute("#svg", "aria-hidden"), "true", "the raw SVG is hidden from screen readers");
+    const say = async (key) => { if (key) await page.keyboard.press(key); await page.waitForTimeout(120); return page.textContent("#a11y-live"); };
+    await page.focus("#stage");
+    assert.match(await say(), /^Flowchart "Checkout" with 3 steps and 3 connections\. It starts at Start\./);
+    assert.match(await say("ArrowDown"), /^Start, step\./);
+    assert.match(await say("ArrowDown"), /^Choice, decision\./);
+    assert.match(await say("Enter"), /Leads to Done \(Yes\); leads to Start \(No\)/);
+    assert.match(await say("c"), /^3 connections\. 1: /);
+    await page.keyboard.press("t");
+    assert.equal(await page.getAttribute("#tab-text", "aria-selected"), "true");
+    assert.match(await page.textContent("#pane-text"), /Steps, in flow order/);
+    await page.click("#x-acc"); await saved();
+    const src = (await api("GET", `/api/diagrams/${diagram.id}`)).diagram.source;
+    assert.match(src, /\n    accTitle: Checkout\n    accDescr: Flowchart "Checkout" with 3 steps/, "the description is written into the Mermaid");
+    await page.click("#m-mmd"); await page.waitForSelector("#mview svg");
+    assert.match(await page.$eval("#mview svg", (s) => (s.querySelector("desc") || {}).textContent || ""), /Flowchart "Checkout"/, "Mermaid itself puts it on the SVG it draws");
+    await page.click("#m-edit");
+  });
+  step("a recorded trace uploaded on the dashboard becomes a sequence diagram you can walk through", async () => {
+    await page.goto(`${B}/app`); await page.waitForSelector("#upload-btn");
+    await Promise.all([page.waitForURL(/\/d\//), page.setInputFiles("#file", path.join(root, "examples/checkout-trace.json"))]);
+    await page.waitForSelector(".node");
+    assert.equal(await page.textContent("#kind-tag"), "Sequence diagram");
+    assert.equal(await page.locator("#world .node").count(), 7, "Client, 3 services, a database, a queue and payments");
+    await page.click("#t-walk");
+    assert.match(await page.textContent("aside.side"), /step 1 of 13/i);
+    await page.click("#t-walk");
+  });
   step("exporting a PNG downloads a file", async () => {
     await page.click("#t-export"); await page.click('[data-x="image"]');
     await page.waitForFunction(() => !document.getElementById("x-save").disabled, null, { timeout: 15000 });

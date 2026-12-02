@@ -1,0 +1,389 @@
+{
+ "resourceSpans": [
+  {
+   "resource": {
+    "attributes": [
+     {
+      "key": "service.name",
+      "value": {
+       "stringValue": "frontend"
+      }
+     }
+    ]
+   },
+   "scopeSpans": [
+    {
+     "spans": [
+      {
+       "traceId": "t1",
+       "spanId": "s1",
+       "parentSpanId": "",
+       "name": "GET /checkout",
+       "kind": 2,
+       "startTimeUnixNano": "1700000000000000000",
+       "endTimeUnixNano": "1700000000120000000",
+       "attributes": [
+        {
+         "key": "http.request.method",
+         "value": {
+          "stringValue": "GET"
+         }
+        },
+        {
+         "key": "http.route",
+         "value": {
+          "stringValue": "/checkout"
+         }
+        }
+       ]
+      },
+      {
+       "traceId": "t1",
+       "spanId": "s2",
+       "parentSpanId": "s1",
+       "name": "POST",
+       "kind": 3,
+       "startTimeUnixNano": "1700000000005000000",
+       "endTimeUnixNano": "1700000000110000000",
+       "attributes": [
+        {
+         "key": "http.request.method",
+         "value": {
+          "stringValue": "POST"
+         }
+        },
+        {
+         "key": "url.full",
+         "value": {
+          "stringValue": "http://checkout:8080/api/orders"
+         }
+        }
+       ]
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "resource": {
+    "attributes": [
+     {
+      "key": "service.name",
+      "value": {
+       "stringValue": "checkout"
+      }
+     }
+    ]
+   },
+   "scopeSpans": [
+    {
+     "spans": [
+      {
+       "traceId": "t1",
+       "spanId": "s3",
+       "parentSpanId": "s2",
+       "name": "POST /api/orders",
+       "kind": 2,
+       "startTimeUnixNano": "1700000000010000000",
+       "endTimeUnixNano": "1700000000105000000",
+       "attributes": [
+        {
+         "key": "http.request.method",
+         "value": {
+          "stringValue": "POST"
+         }
+        },
+        {
+         "key": "http.route",
+         "value": {
+          "stringValue": "/api/orders"
+         }
+        },
+        {
+         "key": "http.response.status_code",
+         "value": {
+          "intValue": "201"
+         }
+        }
+       ]
+      },
+      {
+       "traceId": "t1",
+       "spanId": "s4",
+       "parentSpanId": "s3",
+       "name": "INSERT",
+       "kind": 3,
+       "startTimeUnixNano": "1700000000015000000",
+       "endTimeUnixNano": "1700000000025000000",
+       "attributes": [
+        {
+         "key": "db.system",
+         "value": {
+          "stringValue": "postgresql"
+         }
+        },
+        {
+         "key": "db.name",
+         "value": {
+          "stringValue": "shop"
+         }
+        },
+        {
+         "key": "db.operation.name",
+         "value": {
+          "stringValue": "INSERT"
+         }
+        },
+        {
+         "key": "db.collection.name",
+         "value": {
+          "stringValue": "orders"
+         }
+        }
+       ]
+      },
+      {
+       "traceId": "t1",
+       "spanId": "s5",
+       "parentSpanId": "s3",
+       "name": "GET",
+       "kind": 3,
+       "startTimeUnixNano": "1700000000030000000",
+       "endTimeUnixNano": "1700000000035000000",
+       "attributes": [
+        {
+         "key": "http.request.method",
+         "value": {
+          "stringValue": "GET"
+         }
+        }
+       ]
+      },
+      {
+       "traceId": "t1",
+       "spanId": "s7",
+       "parentSpanId": "s3",
+       "name": "GET",
+       "kind": 3,
+       "startTimeUnixNano": "1700000000036000000",
+       "endTimeUnixNano": "1700000000041000000",
+       "attributes": [
+        {
+         "key": "http.request.method",
+         "value": {
+          "stringValue": "GET"
+         }
+        }
+       ]
+      },
+      {
+       "traceId": "t1",
+       "spanId": "s9",
+       "parentSpanId": "s3",
+       "name": "GET",
+       "kind": 3,
+       "startTimeUnixNano": "1700000000042000000",
+       "endTimeUnixNano": "1700000000047000000",
+       "attributes": [
+        {
+         "key": "http.request.method",
+         "value": {
+          "stringValue": "GET"
+         }
+        }
+       ]
+      },
+      {
+       "traceId": "t1",
+       "spanId": "s11",
+       "parentSpanId": "s3",
+       "name": "POST",
+       "kind": 3,
+       "startTimeUnixNano": "1700000000050000000",
+       "endTimeUnixNano": "1700000000090000000",
+       "attributes": [
+        {
+         "key": "http.request.method",
+         "value": {
+          "stringValue": "POST"
+         }
+        }
+       ]
+      },
+      {
+       "traceId": "t1",
+       "spanId": "s13",
+       "parentSpanId": "s3",
+       "name": "receipts publish",
+       "kind": 4,
+       "startTimeUnixNano": "1700000000050000000",
+       "endTimeUnixNano": "1700000000055000000",
+       "attributes": [
+        {
+         "key": "messaging.system",
+         "value": {
+          "stringValue": "kafka"
+         }
+        },
+        {
+         "key": "messaging.destination.name",
+         "value": {
+          "stringValue": "receipts"
+         }
+        },
+        {
+         "key": "messaging.operation",
+         "value": {
+          "stringValue": "publish"
+         }
+        }
+       ]
+      },
+      {
+       "traceId": "t1",
+       "spanId": "s14",
+       "parentSpanId": "s3",
+       "name": "validate cart",
+       "kind": 1,
+       "startTimeUnixNano": "1700000000011000000",
+       "endTimeUnixNano": "1700000000014000000",
+       "attributes": []
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "resource": {
+    "attributes": [
+     {
+      "key": "service.name",
+      "value": {
+       "stringValue": "inventory"
+      }
+     }
+    ]
+   },
+   "scopeSpans": [
+    {
+     "spans": [
+      {
+       "traceId": "t1",
+       "spanId": "s6",
+       "parentSpanId": "s5",
+       "name": "GET /stock/{sku}",
+       "kind": 2,
+       "startTimeUnixNano": "1700000000031000000",
+       "endTimeUnixNano": "1700000000034000000",
+       "attributes": [
+        {
+         "key": "http.request.method",
+         "value": {
+          "stringValue": "GET"
+         }
+        },
+        {
+         "key": "http.route",
+         "value": {
+          "stringValue": "/stock/{sku}"
+         }
+        }
+       ]
+      },
+      {
+       "traceId": "t1",
+       "spanId": "s8",
+       "parentSpanId": "s7",
+       "name": "GET /stock/{sku}",
+       "kind": 2,
+       "startTimeUnixNano": "1700000000037000000",
+       "endTimeUnixNano": "1700000000040000000",
+       "attributes": [
+        {
+         "key": "http.request.method",
+         "value": {
+          "stringValue": "GET"
+         }
+        },
+        {
+         "key": "http.route",
+         "value": {
+          "stringValue": "/stock/{sku}"
+         }
+        }
+       ]
+      },
+      {
+       "traceId": "t1",
+       "spanId": "s10",
+       "parentSpanId": "s9",
+       "name": "GET /stock/{sku}",
+       "kind": 2,
+       "startTimeUnixNano": "1700000000043000000",
+       "endTimeUnixNano": "1700000000046000000",
+       "attributes": [
+        {
+         "key": "http.request.method",
+         "value": {
+          "stringValue": "GET"
+         }
+        },
+        {
+         "key": "http.route",
+         "value": {
+          "stringValue": "/stock/{sku}"
+         }
+        }
+       ]
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "resource": {
+    "attributes": [
+     {
+      "key": "service.name",
+      "value": {
+       "stringValue": "payments"
+      }
+     }
+    ]
+   },
+   "scopeSpans": [
+    {
+     "spans": [
+      {
+       "traceId": "t1",
+       "spanId": "s12",
+       "parentSpanId": "s11",
+       "name": "POST /charge",
+       "kind": 2,
+       "startTimeUnixNano": "1700000000051000000",
+       "endTimeUnixNano": "1700000000089000000",
+       "attributes": [
+        {
+         "key": "http.request.method",
+         "value": {
+          "stringValue": "POST"
+         }
+        },
+        {
+         "key": "http.route",
+         "value": {
+          "stringValue": "/charge"
+         }
+        }
+       ],
+       "status": {
+        "code": 2,
+        "message": "card declined"
+       }
+      }
+     ]
+    }
+   ]
+  }
+ ]
+}

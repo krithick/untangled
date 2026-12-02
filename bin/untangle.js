@@ -14,6 +14,35 @@ const major = Number(process.versions.node.split(".")[0]);
 if (major < 20) { console.error(`Untangle needs Node.js 20 or newer. You have ${process.versions.node}.`); process.exit(1); }
 
 const args = process.argv.slice(2);
+/* Subcommands that don't start the editor. They load nothing from node_modules, so CI can run them without npm install. */
+if (args[0] === "trace") {
+  // untangled trace <trace.json> [-o out.mmd] [--trace <id>]: a recorded trace → a sequence diagram file
+  const rest = args.slice(1), take = (n) => { const i = rest.indexOf(n); if (i < 0) return null; const v = rest[i + 1]; rest.splice(i, 2); return v; };
+  const out = take("-o") || take("--out"), traceId = take("--trace");
+  const input = rest[0];
+  if (!input || input === "--help" || input === "-h") {
+    console.log(`untangled trace <trace.json> [-o diagram.mmd] [--trace <id>]
+
+Turns a recorded trace (OpenTelemetry JSON, Jaeger JSON or Zipkin JSON) into a Mermaid sequence diagram:
+services and the databases, queues and APIs they call, every call in order with its reply and timing.
+Then open it with: untangled diagram.mmd`);
+    process.exit(input ? 0 : 1);
+  }
+  const fs2 = await import("node:fs"), path2 = await import("node:path");
+  const { traceToMermaid } = await import("../public/js/trace.js");
+  try {
+    const { source, stats } = traceToMermaid(fs2.readFileSync(input, "utf8"), { traceId, file: path2.basename(input) });
+    const dest = out || input.replace(/\.json$/i, "") + ".mmd";
+    fs2.writeFileSync(dest, source);
+    console.log(`Wrote ${dest}: ${stats.calls} calls between ${stats.participants} participants${stats.errors ? `, ${stats.errors} failed` : ""}${stats.traces > 1 ? ` (trace ${stats.traceId}, the largest of ${stats.traces})` : ""}.`);
+    console.log(`Open it with: untangled ${dest}`);
+    process.exit(0);
+  } catch (e) { console.error(e.code === "ENOENT" ? `${input} doesn't exist.` : e.message); process.exit(1); }
+}
+if (args[0] === "check") {
+  const { runCheck } = await import("../server/check.js");
+  process.exit(runCheck(args.slice(1)));
+}
 const flag = (name) => { const i = args.indexOf(name); if (i < 0) return false; args.splice(i, 1); return true; };
 const option = (name) => { const i = args.indexOf(name); if (i < 0) return null; const v = args[i + 1]; args.splice(i, 2); return v; };
 if (flag("--help") || flag("-h")) {
@@ -21,6 +50,8 @@ if (flag("--help") || flag("-h")) {
 
 Usage:
   untangled [file.mmd | file.md | folder] [--port 4747] [--no-open]
+  untangled check [folder]      find diagrams that are broken or out of date (see: untangled check --help)
+  untangled trace <trace.json>  turn a recorded trace into a sequence diagram (see: untangled trace --help)
 
 Examples:
   untangled                   every .mmd file, and every Markdown file with a

@@ -189,6 +189,17 @@ a.btn{text-decoration:none;display:inline-flex;align-items:center}
 .empty{height:100%;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:10px;text-align:center;padding:24px}
 .empty h2{font-family:var(--display);margin:0}.empty p{margin:0;color:var(--muted);max-width:46ch}
 body.readonly .stage-note{display:none}
+/* accessibility: text only screen readers get, the canvas focus ring, and the Text tab */
+.sr-only{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap;border:0}
+.stage:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.tlist{margin:0 0 6px;padding-left:20px;display:flex;flex-direction:column;gap:6px;font-size:13px;line-height:1.45}
+.tlist li{padding-left:2px}
+.tshow{margin-left:6px;border:1px solid var(--line);background:var(--panel);color:var(--accent);border-radius:6px;font-size:11.5px;padding:0 6px;cursor:pointer;vertical-align:1px}
+.tshow:hover{background:var(--head)}
+.tpre{white-space:pre-wrap;font-family:var(--mono);font-size:12px;background:var(--canvas);border:1px solid var(--line);border-radius:8px;padding:8px;margin:0}
+.ttitle{font-family:var(--display);font-size:20px;margin:0}
+#pane-text h3.eyebrow{margin:10px 0 0}
+#pane-text:focus{outline:none}
 body.readonly .toolbar>.sep:first-of-type{display:none} /* the editing buttons before it are hidden */
 .alert{background:color-mix(in srgb,var(--danger) 10%,var(--panel));border:1px solid var(--danger);border-radius:10px;padding:10px 14px;font-size:13.5px;line-height:1.7}
 .alert a{color:var(--accent);font-weight:600}
@@ -314,8 +325,10 @@ body.nopanel aside.side{display:none}
   </div>
 
   <div class="work">
-    <div class="stage" id="stage">
-      <svg id="svg" aria-label="Diagram editor">
+    <div class="stage" id="stage" tabindex="0" role="application" aria-roledescription="diagram" aria-label="Diagram" aria-describedby="a11y-help">
+      <p id="a11y-help" class="sr-only">Arrow keys move between boxes. Enter reads the details. C lists the connections. T opens a text version. Question mark lists all keys.</p>
+      <div id="a11y-live" class="sr-only" aria-live="polite" aria-atomic="true"></div>
+      <svg id="svg" aria-hidden="true">
         <defs><pattern id="dots" width="20" height="20" patternUnits="userSpaceOnUse"><circle class="gridDot" cx="1" cy="1" r="1"/></pattern></defs>
         <g id="world"></g>
       </svg>
@@ -329,7 +342,9 @@ body.nopanel aside.side{display:none}
       <div class="tabs" role="tablist">
         <button role="tab" id="tab-inspect" aria-selected="true">Inspect</button>
         <button role="tab" id="tab-code" aria-selected="false">Mermaid code</button>
+        <button role="tab" id="tab-text" aria-selected="false" title="The whole diagram as text, for screen readers and for copying">Text</button>
       </div>
+      <div class="pane" id="pane-text" hidden tabindex="-1" aria-label="Text version of the diagram"></div>
       <div class="pane" id="pane-inspect"></div>
       <div class="pane" id="pane-code" hidden>
         <p class="eyebrow">Paste, edit or copy Mermaid</p>

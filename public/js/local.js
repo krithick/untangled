@@ -1,6 +1,7 @@
 /* File list for local mode (the `untangled` command). Each entry is a .mmd file, or one ```mermaid block of a
    Markdown file (f.block is set, f.path is "README.md#2" and f.title is "README.md · <nearest heading>"). */
 import { api, esc } from "/js/api.js";
+import { traceToMermaid } from "/js/trace.js";
 const $ = (id) => document.getElementById(id);
 const KIND = { er: "ER diagram", flow: "Flowchart", seq: "Sequence", classDiagram: "Class", stateDiagram: "State", "stateDiagram-v2": "State", gantt: "Gantt", pie: "Pie chart", mindmap: "Mindmap", timeline: "Timeline", gitGraph: "Git graph", journey: "Journey", quadrantChart: "Quadrant", unknown: "Mermaid" };
 let files = [];
@@ -52,6 +53,20 @@ function openNew() {
   $("new-msg").textContent = ""; $("new-modal").hidden = false; $("new-name").focus(); $("new-name").select();
 }
 $("new-form").onsubmit = (e) => e.preventDefault();
+/* A recorded trace (OpenTelemetry, Jaeger or Zipkin JSON) → a sequence diagram file (see /js/trace.js). */
+$("trace-btn").onclick = () => $("trace-file").click();
+$("trace-file").onchange = async (e) => {
+  const f = e.target.files[0]; e.target.value = "";
+  if (!f) return;
+  $("new-msg").textContent = "";
+  try {
+    const { source } = traceToMermaid(await f.text(), { file: f.name });
+    let name = $("new-name").value.trim();
+    if (!name || name === "docs/diagram.mmd") name = "docs/" + f.name.replace(/\.json$/i, "").replace(/[^\w.-]+/g, "-") + ".mmd";
+    const { diagram } = await api("/api/diagrams", { method: "POST", body: { title: name, source } });
+    location.href = link(diagram.path || diagram.title);
+  } catch (err) { $("new-msg").className = "msg err"; $("new-msg").textContent = err.message; }
+};
 $("new-btn").onclick = openNew; $("empty-new").onclick = openNew;
 $("new-close").onclick = () => { $("new-modal").hidden = true; };
 $("new-modal").addEventListener("click", (e) => { if (e.target === $("new-modal")) $("new-modal").hidden = true; });

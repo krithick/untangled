@@ -37,6 +37,7 @@ server/
   db.js       SQLite schema and numbered migrations
   mail.js     SMTP email (password reset)
   local.js    Local mode: the diagrams API backed by files (createLocalApp)
+  check.js    `untangled check`: broken and out-of-date diagrams (watched files, ER diagram vs schema). No dependencies
   markdown.js Finding and replacing ```mermaid blocks in Markdown files, and the viewer's markers
 bin/
   untangle.js The `untangled` command: argument parsing, then starts local.js
@@ -50,6 +51,7 @@ public/
   editor.html The editor, in four modes     js/editor.js  (the bulk of the project)
   privacy.html, terms.html, 404.html, 500.html, robots.txt
   js/api.js       fetch wrapper shared by the page scripts
+  js/trace.js     Trace (OpenTelemetry, Jaeger, Zipkin JSON) → sequence diagram. Shared with the `untangled trace` command
   js/templates.js Starter diagrams
   css/site.css    Styles for every page except the editor
   css/fonts.css, fonts/   Bundled fonts
@@ -187,6 +189,37 @@ A Markdown diagram's id is the file path plus the block's number: `docs/README.m
 `test/markdown.test.js` covers the block rules; `test/local.test.js` covers the API.
 
 Nothing is saved until `dirty` is true, so opening a diagram never changes it. A preview image sent on its own does not change `updated_at`.
+
+## `untangled check` (`server/check.js`)
+
+Runs from the command line and from `action.yml` (the GitHub Action), and imports nothing from `node_modules`, so CI needs no `npm install`.
+
+1. Lists every `.mmd`/`.mermaid` file and every Markdown diagram (`listFiles`, `collectDiagrams`).
+2. Reads the `%% watches:`, `%% schema:` and `%% schema-ignore:` lines of each (`directives`).
+3. **Watched files:** `gitChanges` finds the base (the pull request's target branch, `origin/main`, `main`, or `--base`), takes the merge base, and lists files changed since, committed or not. A diagram is reported when a watched file changed and the diagram didn't. For a Markdown diagram, only its own block counts: the base version's blocks are compared with it.
+4. **Schema:** `applySql` replays CREATE, ALTER and DROP TABLE statements in file order; `applyPrisma` reads models (relation fields aren't columns; `@map`/`@@map` rename). `erTables` reads the diagram, and `compareSchema` names each difference. Table names match ignoring case, underscores and a plural ending.
+5. Prints plain text, or `::error file=…,line=…::` annotations under GitHub Actions. Exit code 1 when there are problems, unless `--warn-only`.
+
+Tests: `test/check.test.js`, including a temporary Git repository with a feature branch.
+
+## Traces to sequence diagrams (`public/js/trace.js`)
+
+One plain ES module used by the `untangled trace` command, the dashboard upload (a `.json` file) and local mode's New diagram dialog.
+
+- `readSpans` reads OpenTelemetry (OTLP JSON, or the Collector's one-object-per-line file), Jaeger and Zipkin v2 into one span shape.
+- `traceToMermaid` keeps the trace with the most spans, then walks the span tree. A message is drawn only when work crosses from one participant to another: a child span in another service, or a client span to a database, queue or outside host (`remoteOf`). Work inside one service is looked through.
+- Each call gets a reply (`-->>`, or `--x` and a note when it failed) with its status and duration. Overlapping sibling calls become `par`; three or more identical calls in a row become `loop N times`.
+- Labels come from HTTP route and method, RPC method, database operation and table, or messaging destination, and are cleaned so they can't break the Mermaid line.
+
+Tests: `test/trace.test.js`; `examples/checkout-trace.json` is a sample.
+
+## Accessibility (the "accessibility" section of `editor.js`)
+
+The SVG is `aria-hidden`. Instead, `#stage` is focusable (`role="application"`) and `a11yKey` handles keys on it: arrows move between boxes (`nearestBox`) or, in a sequence diagram, between participants and messages; Enter, C, 1–9, Home, End, T and ? do what `A11Y_HELP` says. Words go to the `#a11y-live` region through `say()`.
+
+`describe()` builds the plain-language version used everywhere: the Text tab (`renderText`), "Copy as text", the canvas's label, and `accDescription()` for Mermaid's `accTitle`/`accDescr`. Those two lines are taken out before parsing (`accOf` in `build`), kept in `M.acc`, and written back after the diagram keyword by `toMermaid()`. Mermaid itself turns them into a `<title>` and `<desc>` on the SVG it draws, which is what makes the diagram readable on GitHub.
+
+When you add a diagram type to the canvas, add its words to `describe()`, `nodeSentence()` and `edgeWords()`.
 
 ## Versions
 

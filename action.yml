@@ -1,0 +1,44 @@
+# GitHub Action: fail a pull request when a Mermaid diagram is broken or out of date.
+# Runs `untangled check` (server/check.js) straight from this repository; nothing is installed from npm.
+#
+#   - uses: actions/checkout@v4
+#     with: { fetch-depth: 0 }        # the full history lets it compare with the target branch
+#   - uses: krithick/untangled@main
+#
+# Problems show up as annotations on the pull request's files.
+name: Untangle diagram check
+description: Finds Mermaid diagrams that are broken, or out of date with the code and schema they describe.
+branding:
+  icon: git-pull-request
+  color: blue
+inputs:
+  path:
+    description: Folder to check, relative to the repository root.
+    default: "."
+  base:
+    description: Branch or commit to compare with. Defaults to the pull request's target branch.
+    default: ""
+  warn-only:
+    description: Report problems as warnings without failing the check.
+    default: "false"
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-node@v4
+      with:
+        node-version: 22
+    - name: Check diagrams
+      shell: bash
+      env:
+        CHECK_PATH: ${{ inputs.path }}
+        CHECK_BASE: ${{ inputs.base }}
+        CHECK_WARN: ${{ inputs.warn-only }}
+      run: |
+        # A shallow checkout may lack the target branch; fetch it so changes can be compared.
+        if [ -n "$GITHUB_BASE_REF" ] && [ -z "$CHECK_BASE" ]; then
+          git fetch --no-tags --depth=200 origin "$GITHUB_BASE_REF" || true
+        fi
+        args=("$CHECK_PATH" --format github)
+        [ -n "$CHECK_BASE" ] && args+=(--base "$CHECK_BASE")
+        [ "$CHECK_WARN" = "true" ] && args+=(--warn-only)
+        node "$GITHUB_ACTION_PATH/bin/untangle.js" check "${args[@]}"

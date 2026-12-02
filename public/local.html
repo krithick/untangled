@@ -37,6 +37,9 @@
     <div class="field"><label for="new-name">File name</label><input class="in" id="new-name" value="docs/diagram.mmd" spellcheck="false" required><small>Relative to this folder. Folders are created if needed.</small></div>
     <p class="eyebrow">Start from</p>
     <div class="tpl-grid" id="tpls"></div>
+    <p class="eyebrow">Or from a recorded trace</p>
+    <div class="row"><button class="btn" type="button" id="trace-btn">Choose a trace file…</button><small class="hint-text">OpenTelemetry, Jaeger or Zipkin JSON becomes a sequence diagram.</small></div>
+    <input type="file" id="trace-file" accept=".json,application/json" hidden>
     <p class="msg" id="new-msg" role="alert"></p>
     <div class="row"><button class="btn" type="button" id="new-close">Cancel</button></div>
   </form>

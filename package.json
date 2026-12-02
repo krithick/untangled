@@ -34,7 +34,8 @@
     "scripts",
     "README.md",
     "docs",
-    "CONTRIBUTING.md"
+    "CONTRIBUTING.md",
+    "examples"
   ],
   "repository": {
     "type": "git",

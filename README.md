@@ -11,6 +11,8 @@ Untangle turns Mermaid diagrams into something you can move, edit, walk through 
 - **Share links:** a view-only link anyone can open, step through and export.
 - **Export:** PNG at 1×, 2× or 4×, SVG, light, dark or transparent, Markdown, or plain Mermaid. Account settings can download every diagram at once.
 - **Try without an account:** `/demo`; work stays in that browser.
+- **Accessible to keyboard and screen-reader users:** focus the canvas and use the arrow keys to move between boxes (participants and messages in a sequence diagram). Each one is described in plain language: "Pay?, decision. Comes from Cart. Leads to Charge card (Yes)". The **Text** tab gives the whole diagram as text, and one click writes a description into the file (Mermaid's `accTitle` and `accDescr`), so the diagram can be read on GitHub too.
+- **Diagrams from real traces:** upload a recorded trace (OpenTelemetry, Jaeger or Zipkin JSON) and get a sequence diagram of what actually happened: every call between services, databases and queues, in order, with replies, timings, failures, loops and parallel calls. Then step through it with Walkthrough.
 
 Layout, line bends and notes are stored as `%%` comments at the end of the Mermaid code. Mermaid ignores them, so the code still renders on GitHub, GitLab and Notion.
 
@@ -38,6 +40,39 @@ It opens in your browser at `http://localhost:4747`. Options: `--port 5000`, `--
 - If the file changes on disk while it's open (a `git pull`, another editor), Untangle asks before overwriting. In a Markdown file, changes outside the diagram's block aren't a conflict, and a block that moved because lines were added above it is found again.
 - It only answers on `localhost`, and only reads and writes `.mmd`, `.mermaid` and Markdown files inside the folder you started it in.
 - Needs Node.js 20 or newer.
+
+### Catch out-of-date diagrams in pull requests
+
+`untangled check` finds diagrams that are broken or no longer match the code. Tell a diagram what it describes with a comment line:
+
+```
+%% watches: src/payments/**, api/openapi.yaml
+%% schema: db/migrations/*.sql
+```
+
+- **`watches`:** if those files change in a pull request and the diagram doesn't, the check reports it. Any edit to the diagram counts, such as updating a `%% reviewed:` line once you've checked it's still right.
+- **`schema`** (ER diagrams): compares tables and columns with SQL migrations (applied in file order) or a Prisma schema, and names each difference: "Table refunds is in db/migrations/*.sql but not in this diagram". `%% schema-ignore: audit_log` leaves tables out.
+- It also flags diagrams that won't render at all, such as a misspelled diagram type.
+
+```bash
+npx github:krithick/untangled check
+```
+
+In GitHub Actions, problems appear as annotations on the pull request:
+
+```yaml
+- uses: actions/checkout@v4
+  with: { fetch-depth: 0 }
+- uses: krithick/untangled@main
+```
+
+### Turn a trace into a diagram
+
+```bash
+npx github:krithick/untangled trace checkout-trace.json -o docs/checkout.mmd
+```
+
+Try it with `examples/checkout-trace.json`. In local mode, the New diagram dialog also takes a trace file.
 
 ## Run the web app locally
 
@@ -129,7 +164,7 @@ public/
   js/templates.js starter diagrams
   fonts/         bundled fonts (no third-party requests)
 scripts/backup.js  database backup
-test/api.test.js, test/local.test.js, test/markdown.test.js   API and unit tests   test/e2e/smoke.cjs   browser test
+test/*.test.js   API and unit tests (api, local, markdown, check, trace)   test/e2e/smoke.cjs   browser test
 docs/              architecture, editor internals and how-to guides
 ```
 
