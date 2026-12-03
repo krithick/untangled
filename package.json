@@ -13,6 +13,7 @@
     "dev": "node --disable-warning=ExperimentalWarning --watch server/index.js",
     "test": "node --disable-warning=ExperimentalWarning --test test/*.test.js",
     "test:e2e": "node --disable-warning=ExperimentalWarning test/e2e/smoke.cjs",
+    "build:artifact": "node scripts/build-artifact.mjs",
     "backup": "node --disable-warning=ExperimentalWarning scripts/backup.js",
     "local": "node --disable-warning=ExperimentalWarning bin/untangle.js"
   },
