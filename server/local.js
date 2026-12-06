@@ -21,6 +21,8 @@ const MERMAID_FILE = require.resolve("mermaid/dist/mermaid.min.js");
 const MARKED_FILE = path.join(path.dirname(require.resolve("marked")), "marked.esm.js");
 const PURIFY_FILE = path.join(path.dirname(require.resolve("dompurify")), "purify.es.mjs");
 const IMAGE = /\.(png|jpe?g|gif|webp|avif|svg)$/i;
+/* Source files the editor may show beside a recorded run (GET /api/source): code only, never config or secrets. */
+const SOURCE = /\.(py|pyi|js|mjs|cjs|ts|tsx|jsx|go|rb|java|kt|cs|php|rs|swift|c|h|cc|cpp|hpp|scala|ex|exs|lua|sql)$/i;
 
 const EXT = /\.(mmd|mermaid)$/i, MD = /\.(md|markdown)$/i;
 const BLOCK_ID = /^(.+\.(?:md|markdown))#([1-9]\d{0,4})$/i;
@@ -91,9 +93,9 @@ export function createLocalApp({ root }) {
   });
 
   /** Turns a path from the browser into a safe absolute path inside root, or refuses. */
-  function resolveFile(rel, { mustExist = true, images = false } = {}) {
+  function resolveFile(rel, { mustExist = true, images = false, source = false } = {}) {
     rel = String(rel || "").replace(/\\/g, "/");
-    if (!rel || rel.includes("\0") || !(EXT.test(rel) || MD.test(rel) || (images && IMAGE.test(rel)))) fail(400, "Only .mmd, .mermaid and Markdown files can be opened.");
+    if (!rel || rel.includes("\0") || !(EXT.test(rel) || MD.test(rel) || (images && IMAGE.test(rel)) || (source && SOURCE.test(rel)))) fail(400, "Only .mmd, .mermaid and Markdown files can be opened.");
     if (rel.split("/").some((s) => s === ".." || s === "." || s === "" || s.startsWith("."))) fail(400, "That file path isn't allowed.");
     const full = path.resolve(root, rel);
     if (!full.startsWith(root + path.sep)) fail(400, "That file is outside this folder.");
@@ -224,6 +226,13 @@ export function createLocalApp({ root }) {
     const blocks = findMermaidBlocks(text);
     res.json({ path: file, text: withPlaceholders(text, blocks), updatedAt: Math.round(st.mtimeMs),
       blocks: blocks.map((b) => ({ index: b.index, path: `${file}#${b.index}`, title: blockTitle(file, b, blocks.length), kind: detectKind(b.source) })) });
+  }));
+  /* A source file's lines, for the code view beside a recorded run (see "code locations" in editor.js). */
+  api.get("/source/:id", wrap((req, res) => {
+    const full = resolveFile(req.params.id, { source: true });
+    if (!SOURCE.test(full)) fail(400, "Only source code files can be shown.");
+    const { text } = readText(full);
+    res.json({ path: req.params.id, lines: text.replace(/\r\n/g, "\n").split("\n") });
   }));
   api.use((req, res) => res.status(404).json({ error: "Not found." }));
   app.use("/api", api);

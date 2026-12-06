@@ -199,6 +199,15 @@ body.readonly .stage-note{display:none}
 .tpre{white-space:pre-wrap;font-family:var(--mono);font-size:12px;background:var(--canvas);border:1px solid var(--line);border-radius:8px;padding:8px;margin:0}
 .ttitle{font-family:var(--display);font-size:20px;margin:0}
 #pane-text h3.eyebrow{margin:10px 0 0}
+/* code location of a recorded message (untangled run): like a debugger's source view */
+.codebox{flex:none;border:1px solid var(--line);border-radius:8px;overflow:hidden;background:var(--canvas)} /* flex:none: the panel is a flex column and would squash it */
+.codehead{display:flex;justify-content:space-between;gap:8px;padding:6px 10px;border-bottom:1px solid var(--line);font:500 12px var(--mono);color:var(--muted);background:var(--panel)}
+.codehead span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
+.codehead b{color:var(--ink);font-weight:600;white-space:nowrap}
+.codebox pre{margin:0;padding:6px 0;overflow-x:auto;font:12px/1.55 var(--mono)}
+.codebox .cl{display:block;padding:0 10px 0 0;white-space:pre}
+.codebox .cl.cur{background:var(--accent-soft);box-shadow:inset 3px 0 0 var(--accent)}
+.codebox .ln{display:inline-block;min-width:3.2em;padding-right:10px;text-align:right;color:var(--muted);user-select:none}
 #pane-text:focus{outline:none}
 body.readonly .toolbar>.sep:first-of-type{display:none} /* the editing buttons before it are hidden */
 .alert{background:color-mix(in srgb,var(--danger) 10%,var(--panel));border:1px solid var(--danger);border-radius:10px;padding:10px 14px;font-size:13.5px;line-height:1.7}
@@ -273,6 +282,8 @@ body.nopanel aside.side{display:none}
         <button id="m-edit" aria-pressed="true">Edit</button><button id="m-mmd" aria-pressed="false">Mermaid view</button>
       </div>
       <select class="in" id="demo-tpl" aria-label="Load a sample" hidden></select>
+      <button class="btn" id="b-trace" hidden title="A trace from OpenTelemetry, Jaeger or Zipkin, or a Python run recorded with untangled run, becomes a sequence diagram">Import trace…</button>
+      <input type="file" id="trace-in" accept=".json,application/json" hidden>
       <button class="btn" id="b-history" hidden>History</button>
       <button class="btn primary" id="b-share" hidden>Share</button>
       <button class="btn primary" id="b-copy" hidden>Duplicate to my account</button>

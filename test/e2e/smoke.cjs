@@ -179,6 +179,15 @@ const ISLANDS = "erDiagram\n" + ["A", "B", "C", "D", "E", "F"].map((p) => `  ${p
     assert.match(await page.textContent("aside.side"), /step 1 of 13/i);
     await page.click("#t-walk");
   });
+  step("the demo imports a trace file and turns it into a sequence diagram", async () => {
+    const demo = await ctx.newPage(); watch(demo);
+    await demo.goto(`${B}/demo`); await demo.waitForSelector(".node");
+    const [chooser] = await Promise.all([demo.waitForEvent("filechooser"), demo.click("#b-trace")]);
+    await chooser.setFiles(path.join(root, "examples/checkout-trace.json"));
+    await demo.waitForFunction(() => document.getElementById("kind-tag").textContent === "Sequence diagram");
+    assert.equal(await demo.locator("#world .node").count(), 7);
+    await demo.close();
+  });
   step("exporting a PNG downloads a file", async () => {
     await page.click("#t-export"); await page.click('[data-x="image"]');
     await page.waitForFunction(() => !document.getElementById("x-save").disabled, null, { timeout: 15000 });
@@ -312,9 +321,27 @@ const ISLANDS = "erDiagram\n" + ["A", "B", "C", "D", "E", "F"].map((p) => `  ${p
     assert.equal(JSON.parse(await page.evaluate(() => localStorage.getItem("untangle-tidy"))).style, "organic");
     await page.evaluate(() => localStorage.removeItem("untangle-tidy"));
   });
+  step("local mode: a recorded Python run steps through like a debugger, showing the code from the file", async () => {
+    fs.mkdirSync(path.join(repo, "examples/codeflow"), { recursive: true });
+    fs.copyFileSync(path.join(root, "examples/codeflow/shop.py"), path.join(repo, "examples/codeflow/shop.py"));
+    const flow = path.join(repo, "docs/shop-flow.mmd");
+    fs.copyFileSync(path.join(root, "examples/codeflow/shop-flow.mmd"), flow);
+    await page.goto(L + "/f/docs/shop-flow.mmd"); await page.waitForSelector(".node");
+    assert.equal(await page.isHidden("#info-alert"), true, "Untangle's own code lines don't trigger the 'comments will be dropped' warning");
+    await page.click("#t-walk");
+    for (let i = 0; i < 17; i++) await page.keyboard.press("ArrowRight");
+    assert.equal(await page.textContent(".walk-now"), "reserve(name='biscuits', qty=1)");
+    await page.waitForFunction(() => document.querySelectorAll(".codebox .cl").length > 1, null, { timeout: 5000 });
+    assert.equal(await page.textContent(".codebox .cl.cur"), "64                self.inventory.reserve(name, qty)", "the current line, with the lines around it from the file");
+    assert.equal(await page.locator(".codebox .cl").count(), 9);
+    await page.click("#t-walk");
+    await page.click("#t-add"); // any edit saves; the code lines must survive it
+    await page.waitForFunction(() => document.getElementById("save-status").textContent === "Saved to file", null, { timeout: 10000 });
+    assert.equal((fs.readFileSync(flow, "utf8").match(/^%% code:/gm) || []).length, 35);
+  });
   step("no script errors and no requests to other sites", async () => {
-    assert.deepEqual(errors, []);
-    assert.deepEqual([...new Set(foreign)], []);
+    assert.deepEqual(errors, [], `script errors: ${JSON.stringify(errors)}`);
+    assert.deepEqual([...new Set(foreign)], [], `requests to other sites: ${JSON.stringify([...new Set(foreign)])}`);
   });
 
   let failed = 0;

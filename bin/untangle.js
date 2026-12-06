@@ -39,6 +39,42 @@ Then open it with: untangled diagram.mmd`);
     process.exit(0);
   } catch (e) { console.error(e.code === "ENOENT" ? `${input} doesn't exist.` : e.message); process.exit(1); }
 }
+if (args[0] === "run") {
+  // untangled run [-o out.mmd] [--python python3] [--max-calls N] [--keep-json f.json] <script.py | -m module> [args...]
+  // Runs a Python program under bin/flowtrace.py and turns the recording into a sequence diagram (public/js/trace.js).
+  const rest = args.slice(1), opts = {};
+  while (rest.length && ["-o", "--out", "--python", "--max-calls", "--keep-json"].includes(rest[0])) { opts[rest.shift()] = rest.shift(); }
+  if (!rest.length || rest[0] === "--help" || rest[0] === "-h") {
+    console.log(`untangled run [-o diagram.mmd] [--python python3] [--max-calls 3000] <script.py | -m module> [args...]
+
+Runs a Python program and records which of its functions call which: arguments, return values,
+exceptions and the line of code for each step. The recording becomes a sequence diagram; step through
+it with Walkthrough to follow the code like a debugger. Only code inside the current folder is recorded.
+
+Examples:
+  untangled run examples/codeflow/shop.py
+  untangled run -o docs/import-flow.mmd -m mypackage.importer --dry-run
+  untangled run -m unittest test_checkout`);
+    process.exit(rest.length ? 0 : 1);
+  }
+  const fs2 = await import("node:fs"), path2 = await import("node:path"), os2 = await import("node:os"), cp = await import("node:child_process");
+  const { codeFlowToMermaid } = await import("../public/js/trace.js");
+  const python = opts["--python"] || process.env.PYTHON || (process.platform === "win32" ? "python" : "python3");
+  const json = opts["--keep-json"] || path2.join(fs2.mkdtempSync(path2.join(os2.tmpdir(), "untangle-run-")), "run.json");
+  const tracer = path2.join(path2.dirname(new URL(import.meta.url).pathname), "flowtrace.py");
+  const run = cp.spawnSync(python, [tracer, "--out", json, "--root", process.cwd(), ...(opts["--max-calls"] ? ["--max-calls", opts["--max-calls"]] : []), ...rest], { stdio: "inherit" });
+  if (run.error) { console.error(run.error.code === "ENOENT" ? `Couldn't find ${python}. Install Python 3.8 or newer, or pass --python /path/to/python.` : run.error.message); process.exit(1); }
+  if (!fs2.existsSync(json)) { console.error("The program didn't produce a recording (see the output above)."); process.exit(run.status || 1); }
+  try {
+    const name = (rest[0] === "-m" ? rest[1] : path2.basename(rest[0]).replace(/\.py$/i, "")).replace(/[^\w.-]+/g, "-");
+    const dest = opts["-o"] || opts["--out"] || `${name}-flow.mmd`;
+    const { source, stats } = codeFlowToMermaid(JSON.parse(fs2.readFileSync(json, "utf8")));
+    fs2.writeFileSync(dest, source);
+    console.log(`\nWrote ${dest}: ${stats.calls} calls between ${stats.participants} participants${stats.errors ? `, ${stats.errors} raised an exception` : ""}${stats.truncated ? " (recording stopped early; see --max-calls)" : ""}.`);
+    console.log(`Step through it with: untangled ${dest}`);
+    process.exit(0);
+  } catch (e) { console.error(e.message); process.exit(1); }
+}
 if (args[0] === "check") {
   const { runCheck } = await import("../server/check.js");
   process.exit(runCheck(args.slice(1)));
@@ -52,6 +88,7 @@ Usage:
   untangled [file.mmd | file.md | folder] [--port 4747] [--no-open]
   untangled check [folder]      find diagrams that are broken or out of date (see: untangled check --help)
   untangled trace <trace.json>  turn a recorded trace into a sequence diagram (see: untangled trace --help)
+  untangled run <script.py>     record a Python program's calls and step through them (see: untangled run --help)
 
 Examples:
   untangled                   every .mmd file, and every Markdown file with a

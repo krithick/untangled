@@ -118,3 +118,78 @@ test("labels can't break the Mermaid text", () => {
   const { source } = traceToMermaid(otlp([root, child]));
   assert.match(source, /a->>b: drop, table 1 next\n/);
 });
+
+/* ---- a program's own calls, recorded by bin/flowtrace.py (untangled run) ---- */
+import { codeFlowToMermaid } from "../public/js/trace.js";
+import { spawnSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+
+const run = (calls, extra = {}) => ({ format: "untangle-code-trace", language: "python", command: ["app.py"], calls, ...extra });
+const call = (id, parent, o) => ({ id, parent, module: "__main__", cls: null, args: [], start: id, end: id + 0.5, file: "app.py", line: id * 10, ...o });
+
+test("a recorded run: classes and modules are participants, every call has its code line, self-calls without a value get no reply", () => {
+  const { source, stats } = codeFlowToMermaid(run([
+    call(1, null, { name: "<script>", qualname: "<module>" }),
+    call(2, 1, { name: "main", qualname: "main", callFile: "app.py", callLine: 40, callCode: "main()", returnLine: 33, returns: "None" }),
+    call(3, 2, { name: "__init__", cls: "Shop", qualname: "Shop.__init__", args: [["stock", "{'tea': 1}"]], callFile: "app.py", callLine: 31, callCode: "shop = Shop({'tea': 1})", returnLine: 12, returnCode: "self.stock = stock", returns: "None" }),
+    call(4, 2, { name: "buy", cls: "Shop", qualname: "Shop.buy", args: [["item", "'cake'"]], callFile: "app.py", callLine: 32, callCode: "shop.buy('cake')", returnLine: 15, returnCode: "raise KeyError(item)", error: "KeyError: 'cake'" }),
+    call(5, 4, { name: "_log", cls: "Shop", qualname: "Shop._log", args: [["msg", "<Thing>"]], callFile: "app.py", callLine: 14, callCode: "self._log(item)", returnLine: 20, returns: "None" }),
+  ]));
+  const lines = source.trim().split("\n").map((l) => l.trim());
+  assert.deepEqual(lines.slice(0, 14), [
+    "%% Recorded by Untangle: python app.py, 5 calls.",
+    "sequenceDiagram",
+    "title Run of app.py",
+    "participant app_py as app.py",
+    "participant Shop",
+    "app_py->>app_py: main()",
+    "app_py->>Shop: new Shop(stock={'tea': 1})",
+    "Shop-->>app_py: returns",
+    "app_py->>Shop: buy(item='cake')",
+    "Shop->>Shop: _log(msg=‹Thing›)",
+    "Shop--xapp_py: raises KeyError: 'cake'",
+    "%% Code locations, shown while stepping through. Mermaid ignores these lines.",
+    "%% code: 0 app.py:40 main()",
+    "%% code: 1 app.py:31 shop = Shop({'tea': 1})",
+  ], "main() and _log() return nothing, so no reply; ‹› stop Mermaid reading <Thing> as HTML");
+  assert.ok(lines.includes("%% code: 5 app.py:15 raise KeyError(item)"), "the reply points at the line that raised");
+  assert.deepEqual({ calls: stats.calls, errors: stats.errors, participants: stats.participants }, { calls: 5, errors: 1, participants: 2 });
+});
+
+test("a recorded run goes through the same upload path as service traces", () => {
+  const text = JSON.stringify(run([call(1, null, { name: "<script>" }), call(2, 1, { name: "go", qualname: "go" })]));
+  assert.match(traceToMermaid(text).source, /app_py->>app_py: go\(\)/);
+});
+
+const python = spawnSync("python3", ["--version"]).status === 0;
+test("untangled run records the example shop: loops, caught exceptions and a retry", { skip: !python && "python3 isn't installed" }, () => {
+  const out = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "untangle-run-")), "run.json");
+  const root = path.join(import.meta.dirname, "..");
+  const r = spawnSync("python3", [path.join(root, "bin/flowtrace.py"), "--out", out, "--root", root, path.join(root, "examples/codeflow/shop.py")], { encoding: "utf8" });
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /order placed/, "the program ran normally");
+  const doc = JSON.parse(fs.readFileSync(out, "utf8"));
+  const names = doc.calls.map((c) => c.qualname);
+  assert.ok(!names.some((n) => /^(OutOfStock|CardDeclined|Cart|Inventory)$/.test(n)), "class definitions aren't calls");
+  const reserve = doc.calls.filter((c) => c.qualname === "Inventory.reserve");
+  assert.deepEqual(reserve.map((c) => c.error || "ok"), ["ok", "OutOfStock: biscuits", "ok"]);
+  const charge = doc.calls.filter((c) => c.qualname === "PaymentGateway.charge");
+  assert.deepEqual(charge.map((c) => c.error || c.returns), ["CardDeclined: insufficient funds", "'txn-002'"]);
+  assert.equal(doc.calls.find((c) => c.qualname === "OrderService.__init__").args[0][1], "<Inventory>", "objects without a repr are shown by class name");
+  const { source } = codeFlowToMermaid(doc);
+  assert.match(source, /OrderService->>Inventory: reserve\(name='biscuits', qty=1\)\n\s+Inventory--xOrderService: raises OutOfStock: biscuits/);
+  assert.match(source, /%% code: \d+ examples\/codeflow\/shop\.py:64 self\.inventory\.reserve\(name, qty\)/);
+});
+
+test("untangled run -m: a module run (here unittest) records the code it calls in the current folder", { skip: !python && "python3 isn't installed" }, () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "untangle-m-"));
+  fs.writeFileSync(path.join(dir, "calc.py"), "def total(xs):\n    return sum(price(x) for x in xs)\n\ndef price(x):\n    return x * 2\n");
+  fs.writeFileSync(path.join(dir, "test_calc.py"), "import unittest\nfrom calc import total\n\nclass TestCalc(unittest.TestCase):\n    def test_total(self):\n        self.assertEqual(total([1, 2]), 6)\n");
+  const r = spawnSync("python3", [path.join(import.meta.dirname, "..", "bin/flowtrace.py"), "--out", "run.json", "-m", "unittest", "test_calc"], { cwd: dir, encoding: "utf8" });
+  assert.equal(r.status, 0, r.stderr);
+  const { source } = codeFlowToMermaid(JSON.parse(fs.readFileSync(path.join(dir, "run.json"), "utf8")));
+  assert.match(source, /participant unittest\n\s+participant TestCalc\n\s+participant calc/);
+  assert.match(source, /TestCalc->>calc: total\(xs=\[1, 2\]\)\n\s+calc->>calc: price\(x=1\)\n\s+calc-->>calc: returns 2/);
+});

@@ -38,6 +38,8 @@ npm run test:e2e
 | `npm run dev` | Runs the web app at http://localhost:3000 and restarts it when server files change |
 | `node bin/untangle.js check` | Checks this folder's diagrams for problems (see "untangled check" in ARCHITECTURE.md) |
 | `node bin/untangle.js trace file.json` | Turns a recorded trace into a sequence diagram |
+| `node bin/untangle.js run examples/codeflow/shop.py` | Records a Python run as a sequence diagram with code locations |
+| `npm run build:artifact` | Builds the single-page demo into `dist/untangle-artifact.html` |
 | `npm run local` | Runs local mode on this folder's `.mmd` files and Markdown diagrams (add a path: `npm run local -- docs/x.mmd` or `-- README.md`) |
 | `npm test` | API tests for the web app and local mode |
 | `npm run test:e2e` | Browser test. Needs Playwright once: `npm install --no-save playwright && npx playwright install chromium` |

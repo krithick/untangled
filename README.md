@@ -12,6 +12,7 @@ Untangle turns Mermaid diagrams into something you can move, edit, walk through 
 - **Export:** PNG at 1×, 2× or 4×, SVG, light, dark or transparent, Markdown, or plain Mermaid. Account settings can download every diagram at once.
 - **Try without an account:** `/demo`; work stays in that browser.
 - **Accessible to keyboard and screen-reader users:** focus the canvas and use the arrow keys to move between boxes (participants and messages in a sequence diagram). Each one is described in plain language: "Pay?, decision. Comes from Cart. Leads to Charge card (Yes)". The **Text** tab gives the whole diagram as text, and one click writes a description into the file (Mermaid's `accTitle` and `accDescr`), so the diagram can be read on GitHub too.
+- **Step through your own code like a debugger:** `untangled run app.py` runs a Python program and records which of its functions call which, with arguments, return values and exceptions. You get a sequence diagram where each step shows the line of code that ran; in local mode, with the lines around it.
 - **Diagrams from real traces:** upload a recorded trace (OpenTelemetry, Jaeger or Zipkin JSON) and get a sequence diagram of what actually happened: every call between services, databases and queues, in order, with replies, timings, failures, loops and parallel calls. Then step through it with Walkthrough.
 
 Layout, line bends and notes are stored as `%%` comments at the end of the Mermaid code. Mermaid ignores them, so the code still renders on GitHub, GitLab and Notion.
@@ -66,13 +67,23 @@ In GitHub Actions, problems appear as annotations on the pull request:
 - uses: krithick/untangled@main
 ```
 
+### Record a Python run and step through it
+
+```bash
+npx github:krithick/untangled run examples/codeflow/shop.py
+```
+
+Your program runs as usual, and `shop-flow.mmd` shows every call between your own classes and functions. `-m` runs a module the way `python -m` does, which also records test runs: `untangled run -m unittest test_checkout`. Only code inside the current folder is recorded, so the standard library and installed packages stay out. Open the diagram with `untangled shop-flow.mmd` and press Walkthrough: each step shows its arguments, return value or exception, and the code around that line.
+
+It needs Python 3.8 or newer and nothing else. It follows the main thread only, and calls that run while a module is imported aren't recorded.
+
 ### Turn a trace into a diagram
 
 ```bash
 npx github:krithick/untangled trace checkout-trace.json -o docs/checkout.mmd
 ```
 
-Try it with `examples/checkout-trace.json`. In local mode, the New diagram dialog also takes a trace file.
+Try it with `examples/checkout-trace.json`. In local mode, the New diagram dialog also takes a trace file, and the dashboard and `/demo` have an Import trace button. Both accept recorded Python runs too.
 
 ## Run the web app locally
 

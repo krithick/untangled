@@ -38,7 +38,10 @@ function slugger() {
 function render(r) {
   const html = marked.parse(r.text).replace(/<p>UNTANGLE-DIAGRAM-(\d+)<\/p>|UNTANGLE-DIAGRAM-(\d+)/g, (_, a, b) => `<div class="md-diagram" data-block="${a || b}"></div>`);
   const doc = $("doc");
-  doc.innerHTML = DOMPurify.sanitize(html);
+  // DOMPurify does the cleaning. The pre-pass only renames on…= attributes inside tags first: newer Chromium
+  // logs a Content-Security-Policy error when DOMPurify's inert parse sees an inline handler, even though
+  // nothing runs, and DOMPurify then drops the renamed attribute like any unknown one.
+  doc.innerHTML = DOMPurify.sanitize(html.replace(/(<[a-z][^>]*?\s)on([a-z]+\s*=)/gi, "$1x-on$2"));
   const slug = slugger();
   doc.querySelectorAll("h1,h2,h3,h4,h5,h6").forEach((h) => { if (!h.id) h.id = slug(h.textContent); });
   doc.querySelectorAll("a[href]").forEach((a) => {

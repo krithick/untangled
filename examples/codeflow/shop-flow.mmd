@@ -1,0 +1,79 @@
+%% Recorded by Untangle: python examples/codeflow/shop.py, 19 calls.
+sequenceDiagram
+    title Run of shop.py
+    participant shop_py as shop.py
+    participant Cart
+    participant Inventory
+    participant PaymentGateway
+    participant OrderService
+    shop_py->>shop_py: main()
+    shop_py->>Cart: add(name='tea', qty=2)
+    Cart-->>shop_py: returns
+    shop_py->>Cart: add(name='biscuits', qty=1)
+    Cart-->>shop_py: returns
+    shop_py->>Cart: add(name='milk', qty=1)
+    Cart-->>shop_py: returns
+    shop_py->>Inventory: new Inventory()
+    Inventory-->>shop_py: returns
+    shop_py->>PaymentGateway: new PaymentGateway()
+    PaymentGateway-->>shop_py: returns
+    shop_py->>OrderService: new OrderService(inventory=‹Inventory›, payments=‹PaymentGateway›)
+    OrderService-->>shop_py: returns
+    shop_py->>OrderService: checkout(cart=Cart(items=[('tea'..., 1), ('milk', 1)]))
+    OrderService->>OrderService: reserve_all(cart=Cart(items=[('tea'..., 1), ('milk', 1)]))
+    OrderService->>Inventory: reserve(name='tea', qty=2)
+    Inventory-->>OrderService: returns
+    OrderService->>Inventory: reserve(name='biscuits', qty=1)
+    Inventory--xOrderService: raises OutOfStock: biscuits
+    OrderService->>shop_py: log(message='biscuits is out of stock')
+    shop_py-->>OrderService: returns
+    OrderService->>Inventory: reserve(name='milk', qty=1)
+    Inventory-->>OrderService: returns
+    OrderService-->>OrderService: returns ['tea', 'milk']
+    OrderService->>OrderService: price(Cart(items=[('tea'..., 1), ('milk', 1)]), ['tea', 'milk'])
+    OrderService-->>OrderService: returns 285
+    OrderService->>OrderService: pay(amount=285, retries=2)
+    OrderService->>PaymentGateway: charge(amount=285)
+    PaymentGateway--xOrderService: raises CardDeclined: insufficient funds
+    OrderService->>shop_py: log(message='payment attempt 1...insufficient funds')
+    shop_py-->>OrderService: returns
+    OrderService->>PaymentGateway: charge(amount=285)
+    PaymentGateway-->>OrderService: returns 'txn-002'
+    OrderService-->>OrderService: returns 'txn-002'
+    OrderService-->>shop_py: returns {'items': ['tea', 'milk'], 'total': 285, 'txn': 'txn-002'}
+%% Code locations, shown while stepping through. Mermaid ignores these lines.
+%% code: 0 examples/codeflow/shop.py:97 main()
+%% code: 1 examples/codeflow/shop.py:88 cart.add("tea", 2)
+%% code: 2 examples/codeflow/shop.py:25 self.items.append((name, qty))
+%% code: 3 examples/codeflow/shop.py:89 cart.add("biscuits")
+%% code: 4 examples/codeflow/shop.py:25 self.items.append((name, qty))
+%% code: 5 examples/codeflow/shop.py:90 cart.add("milk")
+%% code: 6 examples/codeflow/shop.py:25 self.items.append((name, qty))
+%% code: 7 examples/codeflow/shop.py:91 service = OrderService(Inventory(), PaymentGateway())
+%% code: 8 examples/codeflow/shop.py:30 self.stock = {"tea": 5, "biscuits": 0, "milk": 9}
+%% code: 9 examples/codeflow/shop.py:91 service = OrderService(Inventory(), PaymentGateway())
+%% code: 10 examples/codeflow/shop.py:40 self.attempts = 0
+%% code: 11 examples/codeflow/shop.py:91 service = OrderService(Inventory(), PaymentGateway())
+%% code: 12 examples/codeflow/shop.py:52 self.payments = payments
+%% code: 13 examples/codeflow/shop.py:92 order = service.checkout(cart)
+%% code: 14 examples/codeflow/shop.py:55 reserved = self.reserve_all(cart)
+%% code: 15 examples/codeflow/shop.py:64 self.inventory.reserve(name, qty)
+%% code: 16 examples/codeflow/shop.py:35 self.stock[name] -= qty
+%% code: 17 examples/codeflow/shop.py:64 self.inventory.reserve(name, qty)
+%% code: 18 examples/codeflow/shop.py:34 raise OutOfStock(name)
+%% code: 19 examples/codeflow/shop.py:67 log(f"{name} is out of stock")
+%% code: 20 examples/codeflow/shop.py:83 print(message)
+%% code: 21 examples/codeflow/shop.py:64 self.inventory.reserve(name, qty)
+%% code: 22 examples/codeflow/shop.py:35 self.stock[name] -= qty
+%% code: 23 examples/codeflow/shop.py:68 return reserved
+%% code: 24 examples/codeflow/shop.py:56 total = self.price(cart, reserved)
+%% code: 25 examples/codeflow/shop.py:71 return sum(PRICES[name] * qty for name, qty in cart.items if name in reserved)
+%% code: 26 examples/codeflow/shop.py:57 txn = self.pay(total)
+%% code: 27 examples/codeflow/shop.py:76 return self.payments.charge(amount)
+%% code: 28 examples/codeflow/shop.py:45 raise CardDeclined("insufficient funds")
+%% code: 29 examples/codeflow/shop.py:78 log(f"payment attempt {attempt} declined: {e}")
+%% code: 30 examples/codeflow/shop.py:83 print(message)
+%% code: 31 examples/codeflow/shop.py:76 return self.payments.charge(amount)
+%% code: 32 examples/codeflow/shop.py:46 return f"txn-{self.attempts:03d}"
+%% code: 33 examples/codeflow/shop.py:76 return self.payments.charge(amount)
+%% code: 34 examples/codeflow/shop.py:58 return {"items": reserved, "total": total, "txn": txn}

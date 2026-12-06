@@ -7,7 +7,9 @@
      - Mermaid loads from a CDN, pinned to the version in package-lock.json, and fonts from Google Fonts
      - exports are saved through the artifact's "downloads" permission when there is one (plain download otherwise)
      - sign-up links and the demo banner are hidden, and the logo doesn't link anywhere
-     - one extra sample: a sequence diagram made from examples/checkout-trace.json by the trace importer
+     - two extra samples: a sequence diagram made from examples/checkout-trace.json by the trace importer,
+       and examples/codeflow/shop-flow.mmd, a recorded Python run (untangled run) with its code locations
+     - the trace importer (public/js/trace.js) inlined as window.UNTANGLE_TRACE, for the "Import trace…" button
    Each patch checks that the text it replaces still exists, so a change to editor.js can't silently break it. */
 import fs from "node:fs";
 import path from "node:path";
@@ -44,6 +46,13 @@ const templates = read("public/js/templates.js").replace(/\];\s*$/, `,
 ];
 `);
 if (!templates.includes('"id":"trace"')) throw new Error("build-artifact: couldn't add the trace sample to templates.js");
+const withRun = templates.replace(/\];\s*$/, `,
+  ${JSON.stringify({ id: "run", title: "Checkout run (Python)", kind: "Sequence diagram", desc: "A Python program's calls, recorded with untangled run. Walkthrough shows the code at each step.", source: read("examples/codeflow/shop-flow.mmd") })}
+];
+`);
+/* trace.js is an ES module with no imports: drop "export" and hand its functions to the editor. */
+const traceLib = read("public/js/trace.js").replace(/^export (function|const) /gm, "$1 ");
+if (/^\s*(import|export)\b/m.test(traceLib)) throw new Error("build-artifact: public/js/trace.js has imports or exports this build can't inline");
 
 const fonts = "https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,700;12..96,800&family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500;600&display=swap";
 const out = `<title>Untangle Diagram Editor</title>
@@ -58,7 +67,13 @@ const out = `<title>Untangle Diagram Editor</title>
 </style>
 ${body.trim()}
 <script>
-${templates}
+${withRun}
+</script>
+<script>
+(function(){
+${traceLib}
+window.UNTANGLE_TRACE={traceToMermaid,codeFlowToMermaid};
+})();
 </script>
 <script>
 ${editor}

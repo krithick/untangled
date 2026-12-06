@@ -85,7 +85,7 @@ export function readSpans(input) {
   if (first && Array.isArray(first.data)) return fromJaeger(first);
   if (Array.isArray(first) && first.every((s) => s && "traceId" in s && "id" in s)) return fromZipkin(first);
   if (first && first.batches) throw new Error("This looks like a Jaeger protobuf-style export. Export it as JSON from the Jaeger UI (Download → JSON) instead.");
-  throw new Error("This doesn't look like a trace. Supported: OpenTelemetry (OTLP JSON), Jaeger JSON and Zipkin v2 JSON.");
+  throw new Error("This doesn't look like a trace. Supported: OpenTelemetry (OTLP JSON), Jaeger JSON, Zipkin v2 JSON, and Python runs recorded with untangled run.");
 }
 
 /* ---------- building the diagram ---------- */
@@ -120,6 +120,9 @@ const ms = (d) => (d >= 1000 ? `${(d / 1000).toFixed(d >= 10000 ? 0 : 1)} s` : d
 
 /** Spans → Mermaid text and a summary. opts: { traceId, title, maxCalls (default 400) } */
 export function traceToMermaid(input, opts = {}) {
+  // A recording of a program's own function calls (untangled run) has its own converter below.
+  if (typeof input === "string" && input.includes('"untangle-code-trace"')) { try { input = JSON.parse(input); } catch { /* readSpans explains */ } }
+  if (input && input.format === "untangle-code-trace") return codeFlowToMermaid(input, opts);
   let spans = readSpans(input);
   if (!spans.length) throw new Error("The trace has no spans.");
   const traces = new Map();
@@ -231,4 +234,108 @@ export function traceToMermaid(input, opts = {}) {
   for (const p of order) head.push(`    ${p === CLIENT ? "actor" : "participant"} ${ids.get(p)}${ids.get(p) !== p ? ` as ${clean(p)}` : ""}`);
   if (truncated) L.push(`    Note over ${ids.get(order[0])}: Only the first ${max} calls are shown.`);
   return { source: head.concat(L).join("\n") + "\n", stats: { traceId, traces: traces.size, spans: spans.length, services: services.size, participants: order.length, calls: count, shown: emitted, errors, truncated } };
+}
+
+/* ---------- a program's own function calls (untangled run, bin/flowtrace.py) ----------
+   Input: { format: "untangle-code-trace", command, calls: [{ id, parent, module, cls, name, qualname, file, line,
+   args: [[name, repr]], returns | error, callFile, callLine, callCode, returnLine, returnCode, start, end }] }
+
+   Participants are classes (for methods) and modules (for plain functions); the script itself is the first.
+   Every call is a message, including calls inside one class (drawn as a message to itself), with its reply:
+   "returns 285", or a cross and "raises CardDeclined: insufficient funds". A call to itself that returns
+   nothing gets no reply line, to keep the diagram short. Identical calls in a row become a loop.
+
+   Each message also gets a "%% code: N file:line source" comment: the line that made the call, or the line
+   that returned. The editor shows it while stepping through with Walkthrough, like a debugger. */
+export function codeFlowToMermaid(doc, opts = {}) {
+  const calls = (doc.calls || []).filter((c) => c && c.id != null);
+  if (!calls.length) throw new Error("The recording has no calls. Was the program inside the folder being recorded?");
+  const byId = new Map(calls.map((c) => [c.id, c]));
+  const kids = new Map();
+  for (const c of calls) { const p = c.parent != null && byId.has(c.parent) ? c.parent : null; if (!kids.has(p)) kids.set(p, []); kids.get(p).push(c); }
+  for (const list of kids.values()) list.sort((a, b) => a.start - b.start || a.id - b.id);
+
+  const script = String((doc.command || []).find((a) => !String(a).startsWith("-")) || "script").split(/[\\/]/).pop();
+  /* who a call belongs to: its class, or its module ("__main__" is the script) */
+  const names = new Map([["__main__", script]]); // participant key → shown name; the script (or -m module) first
+  const keyOf = (c) => (c.name === "<script>" ? "__main__" : c.cls ? `${c.module}.${c.cls}` : c.module);
+  for (const c of calls) {
+    const k = keyOf(c);
+    if (!names.has(k)) names.set(k, k === "__main__" ? script : c.cls || String(c.module).split(".").pop());
+  }
+  const shown = [...names.values()];
+  for (const [k, v] of names) if (shown.filter((x) => x === v).length > 1) names.set(k, k.replace(/^__main__\./, `${script}.`)); // same class name in two modules
+
+  const argText = (c) => {
+    const parts = (c.args || []).map(([n, v]) => `${n}=${v}`);
+    let t = parts.join(", ");
+    if (t.length > 70) t = (c.args || []).map(([, v]) => v).join(", ");
+    return t.length > 70 ? t.slice(0, 67) + "…" : t;
+  };
+  const labelOf = (c) => (c.name === "__init__" ? `new ${c.cls || "object"}(${argText(c)})` : `${c.name}(${argText(c)})`);
+  const replyOf = (c) => (c.error ? `raises ${c.error}` : c.returns && c.returns !== "None" ? `returns ${c.returns}` : "returns");
+
+  /* the tree of messages: { from, to, call, kids, sig } */
+  const tree = (c, from) => {
+    const to = keyOf(c), node = { from, to, call: c, kids: (kids.get(c.id) || []).map((k) => tree(k, to)) };
+    node.sig = `${from}>${to}:${labelOf(c)}:${replyOf(c)}(${node.kids.map((k) => k.sig).join(",")})`;
+    return node;
+  };
+  const top = [];
+  for (const r of kids.get(null) || []) {
+    if (r.name === "<script>") top.push(...(kids.get(r.id) || []).map((k) => tree(k, "__main__")));
+    else top.push(tree(r, "__main__"));
+  }
+  if (!top.length) throw new Error("The program ran, but none of its own functions were called.");
+
+  const order = [], ids = new Map(), used = new Set();
+  const see = (k) => { if (!ids.has(k)) { let id = (names.get(k) || k).replace(/[^A-Za-z0-9_]/g, "_").replace(/^(\d)/, "_$1") || "p"; while (used.has(id)) id += "_"; used.add(id); ids.set(k, id); order.push(k); } return ids.get(k); };
+  see("__main__");
+
+  const max = opts.maxCalls || 600;
+  const L = [], code = [];
+  let msgs = 0, shownCalls = 0, errors = 0, truncated = false;
+  const ind = (d) => "    ".repeat(d + 1);
+  /* labels: Mermaid's own renderer would treat <Thing> as an HTML tag and hide it */
+  const lbl = (t) => clean(t).replace(/</g, "‹").replace(/>/g, "›");
+  const where = (file, line, src) => (file && line ? `${file}:${line}${src ? " " + clean(src) : ""}` : null);
+  function emit(n, d) {
+    if (shownCalls >= max) { truncated = true; return; }
+    shownCalls++;
+    const c = n.call, a = see(n.from), b = see(n.to);
+    L.push(`${ind(d)}${a}->>${b}: ${lbl(labelOf(c))}`);
+    const callAt = where(c.callFile, c.callLine, c.callCode) || where(c.file, c.line, c.defCode);
+    if (callAt) code.push(`%% code: ${msgs} ${callAt}`);
+    msgs++;
+    list(n.kids, d);
+    if (c.error) errors++;
+    if (n.from !== n.to || c.error || (c.returns && c.returns !== "None")) {
+      L.push(`${ind(d)}${b}${c.error ? "--x" : "-->>"}${a}: ${lbl(replyOf(c))}`);
+      const retAt = where(c.file, c.returnLine, c.returnCode);
+      if (retAt) code.push(`%% code: ${msgs} ${retAt}`);
+      msgs++;
+    }
+  }
+  function list(nodes, d) {
+    for (let i = 0; i < nodes.length; i++) {
+      let j = i;
+      while (j + 1 < nodes.length && nodes[j + 1].sig === nodes[i].sig) j++;
+      if (j - i + 1 >= 3) { L.push(`${ind(d)}loop ${j - i + 1} times`); emit(nodes[i], d + 1); L.push(`${ind(d)}end`); i = j; }
+      else emit(nodes[i], d);
+    }
+  }
+  list(top, 0);
+
+  const cmd = (doc.command || []).join(" ");
+  const head = [
+    `%% Recorded by Untangle: ${clean(doc.language || "python")} ${clean(cmd)}, ${calls.length} calls${doc.truncated ? " (recording stopped early)" : ""}.`,
+    "sequenceDiagram",
+    `    title ${clean(opts.title || `Run of ${script}`)}`,
+    ...order.map((k) => `    participant ${ids.get(k)}${ids.get(k) !== names.get(k) ? ` as ${clean(names.get(k))}` : ""}`),
+  ];
+  if (truncated) L.push(`    Note over ${ids.get("__main__")}: Only the first ${max} calls are shown.`);
+  if (doc.failure) L.push(`    Note over ${ids.get("__main__")}: The program stopped with ${clean(doc.failure)}`);
+  const tail = code.length ? ["%% Code locations, shown while stepping through. Mermaid ignores these lines.", ...code] : [];
+  return { source: head.concat(L, tail).join("\n") + "\n",
+    stats: { kind: "code", calls: calls.length, shown: shownCalls, participants: order.length, errors, truncated: truncated || !!doc.truncated, traces: 1 } };
 }

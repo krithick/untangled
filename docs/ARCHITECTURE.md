@@ -40,7 +40,8 @@ server/
   check.js    `untangled check`: broken and out-of-date diagrams (watched files, ER diagram vs schema). No dependencies
   markdown.js Finding and replacing ```mermaid blocks in Markdown files, and the viewer's markers
 bin/
-  untangle.js The `untangled` command: argument parsing, then starts local.js
+  untangle.js The `untangled` command: argument parsing, then starts local.js (or check, trace, run)
+  flowtrace.py Records a Python program's calls for `untangled run` (standard library only)
 public/
   index.html  Landing page                  js/landing.js
   signup / login / forgot / reset .html     js/auth.js   (one script, four forms)
@@ -212,6 +213,20 @@ One plain ES module used by the `untangled trace` command, the dashboard upload 
 - Labels come from HTTP route and method, RPC method, database operation and table, or messaging destination, and are cleaned so they can't break the Mermaid line.
 
 Tests: `test/trace.test.js`; `examples/checkout-trace.json` is a sample.
+
+## Recorded Python runs (`bin/flowtrace.py`, `codeFlowToMermaid` in `public/js/trace.js`)
+
+`untangled run` (bin/untangle.js) starts `python3 bin/flowtrace.py --out run.json --root <cwd> <script | -m module>`, then converts the recording.
+
+- **Recording.** `sys.settrace`, the debugger hook, calls the tracer for every new frame. Only files inside `--root` are recorded: not site-packages, and not the tracer itself. Line events are switched off (`frame.f_trace_lines = False`), so the program runs close to normal speed.
+  - Skipped: module bodies run by imports, class bodies (code without the `CO_OPTIMIZED` flag), and everything they call.
+  - Looked through: comprehensions, lambdas and generator expressions.
+- **Exceptions.** A frame's `exception` event records where it was raised (`f_lasti`). If the frame then returns at that same instruction, it didn't catch it, so the call is marked with the error.
+- **Format.** `{format: "untangle-code-trace", command, calls: [{id, parent, module, cls, name, qualname, file, line, args, returns | error, callFile, callLine, callCode, returnLine, returnCode, start, end}]}`.
+- **Converting.** `codeFlowToMermaid` makes classes, and modules for plain functions, into participants, with the script first. Every call is a message, including calls within one class, with its reply. A call to itself that returns nothing gets no reply line. Three or more identical calls in a row become a loop. `traceToMermaid` hands recordings to it, so every upload path accepts them.
+- **Code locations.** Each message gets a `%% code: N file:line source` line, numbered by message order: the call site for a call, or the line that returned or raised for a reply. The editor attaches them to the messages when parsing (`parseMeta`, then `buildModel`), keeps them on save (`seqToMermaid`), and shows them with `codeBox()` in Walkthrough, the message inspector and read-only panels. In local mode, `fillCode()` replaces the single line with the lines around it from `GET /api/source/<path>`. That route serves source code files only (by extension), inside the folder, with the usual path checks.
+
+Tests: `test/trace.test.js` (the converter, and a real run of `examples/codeflow/shop.py` when python3 is installed) and `test/local.test.js` (the source route).
 
 ## Accessibility (the "accessibility" section of `editor.js`)
 

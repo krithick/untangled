@@ -184,3 +184,19 @@ test("Markdown viewer: the document comes with diagram markers, and its page, im
   for (const bad of ["/raw/docs/flow.mmd", "/raw/../outside/secret.mmd", "/raw/link/x.png"]) assert.notEqual((await fetch(base + bad)).status, 200, bad);
   for (const v of ["/vendor/marked.esm.js", "/vendor/purify.es.mjs", "/js/md.js"]) assert.equal((await fetch(base + v)).status, 200, v);
 });
+
+test("source lines for the code view: code files inside the folder only", async () => {
+  fs.mkdirSync(path.join(root, "app"), { recursive: true });
+  fs.writeFileSync(path.join(root, "app/shop.py"), "def buy():\n    return 1\n");
+  fs.writeFileSync(path.join(root, ".env"), "SECRET=1\n");
+  fs.writeFileSync(path.join(root, "app/settings.yaml"), "password: x\n");
+  fs.writeFileSync(path.join(outside, "x.py"), "secret = 1\n");
+  const r = await call("GET", `/api/source/${id("app/shop.py")}`);
+  assert.equal(r.status, 200);
+  assert.deepEqual(r.body.lines, ["def buy():", "    return 1", ""]);
+  for (const bad of [".env", "app/settings.yaml", "../outside/x.py", "link/x.py", "missing.py"]) {
+    const res = await call("GET", `/api/source/${id(bad)}`);
+    assert.ok(res.status === 400 || res.status === 404, `${bad} gave ${res.status}`);
+    assert.doesNotMatch(JSON.stringify(res.body), /SECRET|password|secret = 1/);
+  }
+});
