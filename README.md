@@ -13,6 +13,7 @@ Untangle turns Mermaid diagrams into something you can move, edit, walk through 
 - **Try without an account:** `/demo`; work stays in that browser.
 - **Accessible to keyboard and screen-reader users:** focus the canvas and use the arrow keys to move between boxes (participants and messages in a sequence diagram). Each one is described in plain language: "Pay?, decision. Comes from Cart. Leads to Charge card (Yes)". The **Text** tab gives the whole diagram as text, and one click writes a description into the file (Mermaid's `accTitle` and `accDescr`), so the diagram can be read on GitHub too.
 - **Step through your own code like a debugger:** `untangled run app.py` runs a Python program and records which of its functions call which, with arguments, return values and exceptions. You get a sequence diagram where each step shows the line of code that ran; in local mode, with the lines around it.
+- **Follow one API hit through your microservices:** run each Python service with `untangled run --requests`, hit your API, and `untangled runs` gives one diagram per request. It starts at the client, goes through the first service's code, across each HTTP call into the next service's code, and back, with the code line at every step.
 - **Diagrams from real traces:** upload a recorded trace (OpenTelemetry, Jaeger or Zipkin JSON) and get a sequence diagram of what actually happened: every call between services, databases and queues, in order, with replies, timings, failures, loops and parallel calls. Then step through it with Walkthrough.
 
 Layout, line bends and notes are stored as `%%` comments at the end of the Mermaid code. Mermaid ignores them, so the code still renders on GitHub, GitLab and Notion.
@@ -76,6 +77,29 @@ npx github:krithick/untangled run examples/codeflow/shop.py
 Your program runs as usual, and `shop-flow.mmd` shows every call between your own classes and functions. `-m` runs a module the way `python -m` does, which also records test runs: `untangled run -m unittest test_checkout`. Only code inside the current folder is recorded, so the standard library and installed packages stay out. Open the diagram with `untangled shop-flow.mmd` and press Walkthrough: each step shows its arguments, return value or exception, and the code around that line.
 
 It needs Python 3.8 or newer and nothing else. It follows the main thread only, and calls that run while a module is imported aren't recorded.
+
+### Follow one API hit through several services
+
+Start each service under the recorder, sharing one runs folder:
+
+```bash
+cd orders && npx github:krithick/untangled run --requests --runs ../untangled-runs app.py
+```
+
+Do the same for every other service. Use your app as usual, stop the services with Ctrl+C, then:
+
+```bash
+npx github:krithick/untangled runs untangled-runs
+```
+
+You get one diagram per API hit, such as `untangled-runs/001-POST-checkout.mmd`. It shows the client calling the first service, every call inside it, the HTTP call to the next service and everything inside that, with replies, status codes, timings and the code line at each step.
+
+- **How requests are linked:** outgoing HTTP calls (made with `requests`, `urllib`, or anything else built on `http.client`) get a W3C `traceparent` header, the one OpenTelemetry uses. The next service continues that trace. You don't change your code.
+- **Which apps it works with:** WSGI apps (Flask, Django, Bottle, Pyramid, gunicorn workers) and Python's `http.server`. Every thread is followed, and each request is saved as soon as it ends.
+- **What is never recorded:** argument values and dict keys named like secrets (password, token, api_key, Authorization, cookie, session...), and the WSGI environ, which holds the server's environment variables.
+- **What it doesn't handle yet:** async frameworks (FastAPI, aiohttp), and services in other languages. For those, OpenTelemetry traces and `untangled trace` show the service-level picture.
+
+`examples/microservices` has two services to try it on. In the demo, Import trace accepts several recordings at once and joins them.
 
 ### Turn a trace into a diagram
 

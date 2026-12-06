@@ -72,7 +72,7 @@ ${withRun}
 <script>
 (function(){
 ${traceLib}
-window.UNTANGLE_TRACE={traceToMermaid,codeFlowToMermaid};
+window.UNTANGLE_TRACE={traceToMermaid,codeFlowToMermaid,stitchRecordings};
 })();
 </script>
 <script>

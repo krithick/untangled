@@ -1,0 +1,58 @@
+%% Recorded by Untangle across 2 services (orders, payments): trace 76b68e20ddf3f8dd7faa5fa12d2d5c1b, 10 calls.
+sequenceDiagram
+    title POST /checkout
+    actor Client
+    participant orders
+    participant orders__app_py as orders: app.py
+    participant orders__OrderService as orders: OrderService
+    participant orders__Inventory as orders: Inventory
+    participant orders__PaymentsClient as orders: PaymentsClient
+    participant payments
+    participant payments__Handler as payments: Handler
+    participant payments__ChargeService as payments: ChargeService
+    participant payments__FraudCheck as payments: FraudCheck
+    participant payments__CardNetwork as payments: CardNetwork
+    Client->>orders: POST /checkout
+    orders->>orders__app_py: app(environ=‹WSGI request›, start_response=‹BaseHandler.start_response›)
+    orders__app_py->>orders__OrderService: checkout(items=[('tea', 2), ('milk', 1)])
+    orders__OrderService->>orders__Inventory: reserve(item='tea', qty=2)
+    orders__Inventory-->>orders__OrderService: returns True
+    orders__OrderService->>orders__Inventory: reserve(item='milk', qty=1)
+    orders__Inventory-->>orders__OrderService: returns False
+    orders__OrderService->>orders__PaymentsClient: charge(amount=240)
+    orders__PaymentsClient->>payments: POST /charge
+    payments->>payments__Handler: do_POST()
+    payments__Handler->>payments__ChargeService: charge(amount=240)
+    payments__ChargeService->>payments__FraudCheck: score(amount=240)
+    payments__FraudCheck-->>payments__ChargeService: returns 0.1
+    payments__ChargeService->>payments__CardNetwork: authorize(amount=240)
+    payments__CardNetwork-->>payments__ChargeService: returns {'approved': True, 'code': 'A0240'}
+    payments__ChargeService-->>payments__Handler: returns {'auth': '‹hidden›', 'status': 'paid'}
+    payments__Handler->>payments__Handler: log_message()
+    payments__Handler-->>payments: returns
+    payments-->>orders__PaymentsClient: reply 200 · 5.3 ms
+    orders__PaymentsClient-->>orders__OrderService: returns {'auth': '‹hidden›', 'status': 'paid'}
+    orders__OrderService-->>orders__app_py: returns {'payment': {'auth': '‹hidden›', 'status': 'paid'}, 'rese...
+    orders__app_py-->>orders: returns [b'{"reserved": ["t... "auth": "A0240"}}']
+    orders-->>Client: reply · 17 ms
+%% Code locations, shown while stepping through. Mermaid ignores these lines.
+%% code: 1 orders/app.py:49 def app(environ, start_response):
+%% code: 2 orders/app.py:51 order = service.checkout([("tea", 2), ("milk", 1)])
+%% code: 3 orders/app.py:40 reserved = [name for name, qty in items if self.inventory.reserve(name, qty)]
+%% code: 4 orders/app.py:23 return True
+%% code: 5 orders/app.py:40 reserved = [name for name, qty in items if self.inventory.reserve(name, qty)]
+%% code: 6 orders/app.py:21 return False
+%% code: 7 orders/app.py:42 payment = self.payments.charge(total)
+%% code: 8 orders/app.py:30 with urllib.request.urlopen(req) as resp:
+%% code: 9 payments/app.py:34 def do_POST(self):
+%% code: 10 payments/app.py:36 result = charges.charge(body.get("amount", 0))
+%% code: 11 payments/app.py:24 if self.fraud.score(amount) > 0.5:
+%% code: 12 payments/app.py:10 return 0.9 if amount > 1000 else 0.1
+%% code: 13 payments/app.py:26 auth = self.network.authorize(amount)
+%% code: 14 payments/app.py:15 return {"approved": True, "code": "A%04d" % amount}
+%% code: 15 payments/app.py:27 return {"status": "paid", "auth": auth["code"]}
+%% code: 16 payments/app.py:44 def log_message(self, *args):
+%% code: 17 payments/app.py:42 self.wfile.write(data)
+%% code: 19 orders/app.py:30 with urllib.request.urlopen(req) as resp:
+%% code: 20 orders/app.py:43 return {"reserved": reserved, "total": total, "payment": payment}
+%% code: 21 orders/app.py:56 return [body]

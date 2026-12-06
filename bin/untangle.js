@@ -43,17 +43,28 @@ if (args[0] === "run") {
   // untangled run [-o out.mmd] [--python python3] [--max-calls N] [--keep-json f.json] <script.py | -m module> [args...]
   // Runs a Python program under bin/flowtrace.py and turns the recording into a sequence diagram (public/js/trace.js).
   const rest = args.slice(1), opts = {};
-  while (rest.length && ["-o", "--out", "--python", "--max-calls", "--keep-json"].includes(rest[0])) { opts[rest.shift()] = rest.shift(); }
+  while (rest.length) {
+    if (rest[0] === "--requests") { opts.requests = true; rest.shift(); }
+    else if (["-o", "--out", "--python", "--max-calls", "--keep-json", "--runs", "--service"].includes(rest[0])) opts[rest.shift()] = rest.shift();
+    else break;
+  }
   if (!rest.length || rest[0] === "--help" || rest[0] === "-h") {
     console.log(`untangled run [-o diagram.mmd] [--python python3] [--max-calls 3000] <script.py | -m module> [args...]
+untangled run --requests [--service name] [--runs untangled-runs] <server.py | -m module> [args...]
 
 Runs a Python program and records which of its functions call which: arguments, return values,
 exceptions and the line of code for each step. The recording becomes a sequence diagram; step through
 it with Walkthrough to follow the code like a debugger. Only code inside the current folder is recorded.
 
+--requests is for servers (Flask, Django and other WSGI apps, or http.server): each incoming request is
+recorded on its own, in every thread. Start each of your services this way with the same --runs folder;
+calls between them carry a traceparent header, so \`untangled runs\` can follow one API hit through all of them.
+Stop a server with Ctrl+C. Secrets (password, token, api_key... arguments and dict keys) are never recorded.
+
 Examples:
   untangled run examples/codeflow/shop.py
   untangled run -o docs/import-flow.mmd -m mypackage.importer --dry-run
+  (cd orders && untangled run --requests --runs ../untangled-runs app.py)
   untangled run -m unittest test_checkout`);
     process.exit(rest.length ? 0 : 1);
   }
@@ -62,7 +73,17 @@ Examples:
   const python = opts["--python"] || process.env.PYTHON || (process.platform === "win32" ? "python" : "python3");
   const json = opts["--keep-json"] || path2.join(fs2.mkdtempSync(path2.join(os2.tmpdir(), "untangle-run-")), "run.json");
   const tracer = path2.join(path2.dirname(new URL(import.meta.url).pathname), "flowtrace.py");
-  const run = cp.spawnSync(python, [tracer, "--out", json, "--root", process.cwd(), ...(opts["--max-calls"] ? ["--max-calls", opts["--max-calls"]] : []), ...rest], { stdio: "inherit" });
+  const extra = [...(opts["--max-calls"] ? ["--max-calls", opts["--max-calls"]] : []), ...(opts["--service"] ? ["--service", opts["--service"]] : [])];
+  if (opts.requests) {
+    const runs = opts["--runs"] || "untangled-runs";
+    const run = cp.spawnSync(python, [tracer, "--requests", "--runs", runs, "--root", process.cwd(), ...extra, ...rest], { stdio: "inherit" });
+    if (run.error) { console.error(run.error.code === "ENOENT" ? `Couldn't find ${python}. Install Python 3.8 or newer, or pass --python /path/to/python.` : run.error.message); process.exit(1); }
+    const { writeStitched } = await import("../server/runs.js");
+    try { for (const line of writeStitched(runs)) console.log(line); } catch (e) { console.log(e.message); }
+    console.log(`Recordings from other services in ${runs} are joined in too. Rejoin them any time with: untangled runs ${runs}`);
+    process.exit(run.status || 0);
+  }
+  const run = cp.spawnSync(python, [tracer, "--out", json, "--root", process.cwd(), ...extra, ...(opts["--runs"] ? ["--runs", opts["--runs"]] : []), ...rest], { stdio: "inherit" });
   if (run.error) { console.error(run.error.code === "ENOENT" ? `Couldn't find ${python}. Install Python 3.8 or newer, or pass --python /path/to/python.` : run.error.message); process.exit(1); }
   if (!fs2.existsSync(json)) { console.error("The program didn't produce a recording (see the output above)."); process.exit(run.status || 1); }
   try {
@@ -74,6 +95,21 @@ Examples:
     console.log(`Step through it with: untangled ${dest}`);
     process.exit(0);
   } catch (e) { console.error(e.message); process.exit(1); }
+}
+if (args[0] === "runs") {
+  // untangled runs [folder] [-o outdir]: joins per-request recordings from every service into one diagram per API hit
+  const rest = args.slice(1);
+  if (rest[0] === "--help" || rest[0] === "-h") {
+    console.log(`untangled runs [untangled-runs] [-o folder]
+
+Joins the recordings that \`untangled run --requests\` wrote (from one service or several) into one
+sequence diagram per API hit, following it from service to service with the code at every step.`);
+    process.exit(0);
+  }
+  const oi = rest.indexOf("-o"), out = oi >= 0 ? rest.splice(oi, 2)[1] : null;
+  const { writeStitched } = await import("../server/runs.js");
+  try { for (const line of writeStitched(rest[0] || "untangled-runs", out)) console.log(line); process.exit(0); }
+  catch (e) { console.error(e.message); process.exit(1); }
 }
 if (args[0] === "check") {
   const { runCheck } = await import("../server/check.js");
@@ -89,6 +125,7 @@ Usage:
   untangled check [folder]      find diagrams that are broken or out of date (see: untangled check --help)
   untangled trace <trace.json>  turn a recorded trace into a sequence diagram (see: untangled trace --help)
   untangled run <script.py>     record a Python program's calls and step through them (see: untangled run --help)
+  untangled runs [folder]       join per-request recordings from several services, one diagram per API hit
 
 Examples:
   untangled                   every .mmd file, and every Markdown file with a

@@ -38,10 +38,11 @@ server/
   mail.js     SMTP email (password reset)
   local.js    Local mode: the diagrams API backed by files (createLocalApp)
   check.js    `untangled check`: broken and out-of-date diagrams (watched files, ER diagram vs schema). No dependencies
+  runs.js     `untangled runs`: joins per-request recordings from several services into one diagram per API hit
   markdown.js Finding and replacing ```mermaid blocks in Markdown files, and the viewer's markers
 bin/
   untangle.js The `untangled` command: argument parsing, then starts local.js (or check, trace, run)
-  flowtrace.py Records a Python program's calls for `untangled run` (standard library only)
+  flowtrace.py Records a Python program's calls for `untangled run`, whole runs or one request at a time (standard library only)
 public/
   index.html  Landing page                  js/landing.js
   signup / login / forgot / reset .html     js/auth.js   (one script, four forms)
@@ -227,6 +228,16 @@ Tests: `test/trace.test.js`; `examples/checkout-trace.json` is a sample.
 - **Code locations.** Each message gets a `%% code: N file:line source` line, numbered by message order: the call site for a call, or the line that returned or raised for a reply. The editor attaches them to the messages when parsing (`parseMeta`, then `buildModel`), keeps them on save (`seqToMermaid`), and shows them with `codeBox()` in Walkthrough, the message inspector and read-only panels. In local mode, `fillCode()` replaces the single line with the lines around it from `GET /api/source/<path>`. That route serves source code files only (by extension), inside the folder, with the usual path checks.
 
 Tests: `test/trace.test.js` (the converter, and a real run of `examples/codeflow/shop.py` when python3 is installed) and `test/local.test.js` (the source route).
+
+### One request at a time, across services (`--requests`, `untangled runs`)
+
+- **Threads.** `threading.settrace` covers threads started after the recorder. Each thread has its own `ThreadState`: the stack of frames being run, and the request being recorded.
+- **Where a request starts** (`Recorder.entry`): at the outermost WSGI app call, meaning a function taking `environ` and `start_response`, or at `http.server`'s `handle_one_request`. A `Request` collects that thread's calls until the entry frame returns. Then `save_request` writes `<trace>-<service>-<span>.json` to the runs folder. Calls outside requests aren't recorded.
+- **Trace context.** An incoming `traceparent` sets the request's trace id and `parentSpan`; without one, a new trace starts. `install_http_hooks` wraps `http.client.HTTPConnection.putrequest` to add `traceparent` with a new span id, and `getresponse` to note the status. Each outgoing call becomes a hop `{span, method, host, path, caller (the recorded call that made it), at, end, status | error, callFile, callLine, callCode}`.
+- **Secrets.** `SafeRepr` never shows WSGI environ dicts, and hides dict values under secret-looking keys. Arguments with secret-looking names are hidden too. `SECRET` matches whole words in snake_case or camelCase.
+- **Joining** (`stitchRecordings` in trace.js, called by `server/runs.js`). It groups recordings by trace. A recording whose `parentSpan` is another recording's hop is nested under that hop. The rest are roots: a request root is drawn as Client → service. A hop to a host with no recording goes to a participant named after the host. File paths are rewritten relative to the services' common folder. Single runs and joined runs share `callNode()` and `emitSequence()`.
+
+Tests: `test/runs.test.js`. It joins hand-made recordings, then starts `examples/microservices/orders` and `payments` under the recorder, sends real checkouts, and checks the joined diagram and that environment variables never reach a recording.
 
 ## Accessibility (the "accessibility" section of `editor.js`)
 

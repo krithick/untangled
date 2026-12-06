@@ -1871,8 +1871,12 @@ code.addEventListener("blur",()=>{if(codeSnap){pushHistory(codeSnap);codeSnap=nu
 /* Demo mode: a trace (OpenTelemetry, Jaeger, Zipkin) or a recorded Python run (untangled run) becomes the
    diagram. The converter is /js/trace.js; the single-page build inlines it as window.UNTANGLE_TRACE. */
 $("b-trace").onclick=()=>$("trace-in").click();
-$("trace-in").onchange=async e=>{const f=e.target.files[0];e.target.value="";if(!f)return;
-  try{const T=window.UNTANGLE_TRACE||await import("/js/trace.js");const {source,stats}=T.traceToMermaid(await f.text(),{file:f.name});
+$("trace-in").onchange=async e=>{const fs=[...e.target.files];e.target.value="";if(!fs.length)return;const f=fs[0];
+  try{const T=window.UNTANGLE_TRACE||await import("/js/trace.js");
+    if(fs.length>1){ // recordings from several services (untangled run --requests): joined into one diagram per API hit
+      const docs=await Promise.all(fs.map(async x=>JSON.parse(await x.text())));const hits=T.stitchRecordings(docs);
+      if(applySource(hits[0].source,false)){fit();toast(`Joined ${hits[0].stats.recordings} recordings from ${hits[0].stats.services} services${hits.length>1?` (the first of ${hits.length} API hits)`:""}. Try Walkthrough.`)}return}
+    const {source,stats}=T.traceToMermaid(await f.text(),{file:f.name});
     if(applySource(source,false)){fit();toast(`${f.name}: ${stats.calls} calls between ${stats.participants} participants${stats.errors?`, ${stats.errors} ${stats.kind==="code"?"raised an exception":"failed"}`:""}. Try Walkthrough.`)}}
   catch(err){toast(err.message)}};
 function applySource(src,keep){

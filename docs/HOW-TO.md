@@ -39,6 +39,8 @@ npm run test:e2e
 | `node bin/untangle.js check` | Checks this folder's diagrams for problems (see "untangled check" in ARCHITECTURE.md) |
 | `node bin/untangle.js trace file.json` | Turns a recorded trace into a sequence diagram |
 | `node bin/untangle.js run examples/codeflow/shop.py` | Records a Python run as a sequence diagram with code locations |
+| `node bin/untangle.js run --requests --runs runs app.py` | Records each request a Python service handles (stop with Ctrl+C) |
+| `node bin/untangle.js runs runs` | Joins those recordings, from every service, into one diagram per API hit |
 | `npm run build:artifact` | Builds the single-page demo into `dist/untangle-artifact.html` |
 | `npm run local` | Runs local mode on this folder's `.mmd` files and Markdown diagrams (add a path: `npm run local -- docs/x.mmd` or `-- README.md`) |
 | `npm test` | API tests for the web app and local mode |

@@ -250,69 +250,166 @@ export function traceToMermaid(input, opts = {}) {
 export function codeFlowToMermaid(doc, opts = {}) {
   const calls = (doc.calls || []).filter((c) => c && c.id != null);
   if (!calls.length) throw new Error("The recording has no calls. Was the program inside the folder being recorded?");
-  const byId = new Map(calls.map((c) => [c.id, c]));
-  const kids = new Map();
-  for (const c of calls) { const p = c.parent != null && byId.has(c.parent) ? c.parent : null; if (!kids.has(p)) kids.set(p, []); kids.get(p).push(c); }
-  for (const list of kids.values()) list.sort((a, b) => a.start - b.start || a.id - b.id);
-
-  const script = String((doc.command || []).find((a) => !String(a).startsWith("-")) || "script").split(/[\\/]/).pop();
+  const kids = childrenOf(calls);
+  const script = scriptName(doc);
   /* who a call belongs to: its class, or its module ("__main__" is the script) */
-  const names = new Map([["__main__", script]]); // participant key → shown name; the script (or -m module) first
+  const names = new Map([["__main__", { name: script }]]); // participant key → { name, actor }
   const keyOf = (c) => (c.name === "<script>" ? "__main__" : c.cls ? `${c.module}.${c.cls}` : c.module);
-  for (const c of calls) {
-    const k = keyOf(c);
-    if (!names.has(k)) names.set(k, k === "__main__" ? script : c.cls || String(c.module).split(".").pop());
-  }
-  const shown = [...names.values()];
-  for (const [k, v] of names) if (shown.filter((x) => x === v).length > 1) names.set(k, k.replace(/^__main__\./, `${script}.`)); // same class name in two modules
+  for (const c of calls) { const k = keyOf(c); if (!names.has(k)) names.set(k, { name: c.cls || String(c.module).split(".").pop() }); }
+  const shown = [...names.values()].map((v) => v.name);
+  for (const [k, v] of names) if (shown.filter((x) => x === v.name).length > 1) v.name = k.replace(/^__main__\./, `${script}.`); // same class name in two modules
 
-  const argText = (c) => {
-    const parts = (c.args || []).map(([n, v]) => `${n}=${v}`);
-    let t = parts.join(", ");
-    if (t.length > 70) t = (c.args || []).map(([, v]) => v).join(", ");
-    return t.length > 70 ? t.slice(0, 67) + "…" : t;
-  };
-  const labelOf = (c) => (c.name === "__init__" ? `new ${c.cls || "object"}(${argText(c)})` : `${c.name}(${argText(c)})`);
-  const replyOf = (c) => (c.error ? `raises ${c.error}` : c.returns && c.returns !== "None" ? `returns ${c.returns}` : "returns");
-
-  /* the tree of messages: { from, to, call, kids, sig } */
-  const tree = (c, from) => {
-    const to = keyOf(c), node = { from, to, call: c, kids: (kids.get(c.id) || []).map((k) => tree(k, to)) };
-    node.sig = `${from}>${to}:${labelOf(c)}:${replyOf(c)}(${node.kids.map((k) => k.sig).join(",")})`;
-    return node;
-  };
+  const tree = (c, from) => { const to = keyOf(c); return callNode(c, from, to, (kids.get(c.id) || []).map((k) => tree(k, to))); };
   const top = [];
   for (const r of kids.get(null) || []) {
     if (r.name === "<script>") top.push(...(kids.get(r.id) || []).map((k) => tree(k, "__main__")));
     else top.push(tree(r, "__main__"));
   }
   if (!top.length) throw new Error("The program ran, but none of its own functions were called.");
+  const notes = doc.failure ? [`The program stopped with ${doc.failure}`] : [];
+  const out = emitSequence(top, { names, first: ["__main__"], title: opts.title || `Run of ${script}`, notes, max: opts.maxCalls,
+    comment: `%% Recorded by Untangle: ${clean(doc.language || "python")} ${clean((doc.command || []).join(" "))}, ${calls.length} calls${doc.truncated ? " (recording stopped early)" : ""}.` });
+  return { source: out.source, stats: { kind: "code", calls: calls.length, shown: out.shown, participants: out.participants, errors: out.errors, truncated: out.truncated || !!doc.truncated, traces: 1 } };
+}
 
+/* ---------- one API hit across services (untangled run --requests, then untangled runs) ----------
+   Each service writes one recording per request, with a trace id, its own span id, the span of the call that
+   reached it (parentSpan) and its outgoing HTTP calls ("hops", each with its own span and the call that made
+   it). stitchRecordings groups the recordings by trace and nests each one under the hop that reached it:
+
+     Client ->> orders: POST /checkout                       (the first service's request)
+       orders ->> orders: OrderService: checkout(...)        (its code)
+         orders: PaymentsClient ->> payments: POST /charge   (a hop)
+           payments ->> payments: ChargeService: charge(...)  (the next service's code)
+         payments -->> orders: PaymentsClient: reply 200 · 12 ms
+
+   A hop to a host that wasn't recorded (an outside API) goes to a participant named after the host.
+   File paths are made relative to the services' common folder ("orders/app.py"), so the code view finds them
+   when local mode is opened there. Returns [{ trace, name, source, stats }], oldest first. */
+export function stitchRecordings(input, opts = {}) {
+  const docs = (Array.isArray(input) ? input : [input]).filter((d) => d && d.format === "untangle-code-trace" && d.trace);
+  if (!docs.length) throw new Error("No recordings with a trace id. Record services with: untangled run --requests app.py");
+  const groups = new Map();
+  for (const d of docs) { if (!groups.has(d.trace)) groups.set(d.trace, []); groups.get(d.trace).push(d); }
+  const out = [...groups.entries()].map(([trace, group]) => ({ trace, ...stitchTrace(group, opts) }));
+  out.sort((a, b) => a.startedAt - b.startedAt);
+  return out.map((r, i) => ({ ...r, name: `${String(i + 1).padStart(3, "0")}-${r.slug}` }));
+}
+
+function stitchTrace(group, opts) {
+  const reached = new Map(); // span of an outgoing call → the recording it reached
+  for (const d of group) if (d.parentSpan) reached.set(d.parentSpan, d);
+  const hopSpans = new Set(group.flatMap((d) => (d.hops || []).map((h) => h.span)));
+  const roots = group.filter((d) => !d.parentSpan || !hopSpans.has(d.parentSpan)).sort((a, b) => (a.startedAt || 0) - (b.startedAt || 0));
+  const base = commonDir(group.map((d) => d.root).filter(Boolean));
+  const rel = (d, f) => { if (!f) return f; const pre = d.root ? relDir(base, d.root) : ""; return pre ? `${pre}/${f}` : f; };
+  const names = new Map(), svcKey = (s) => `svc|${s}`;
+  const name = (k, n, actor) => { if (!names.has(k)) names.set(k, { name: n, actor }); return k; };
+  const services = new Set(group.map((d) => d.service || "service"));
+
+  function nodesOf(d, entry) {
+    const svc = d.service || "service", calls = (d.calls || []).filter((c) => c && c.id != null), kids = childrenOf(calls);
+    const hopsBy = new Map();
+    for (const h of d.hops || []) { const k = h.caller ?? null; if (!hopsBy.has(k)) hopsBy.set(k, []); hopsBy.get(k).push(h); }
+    const keyOf = (c) => (c.name === "<script>" ? entry : name(`${svc}|${c.cls ? c.module + "." + c.cls : c.module}`,
+      `${svc}: ${c.cls || (c.module === "__main__" ? scriptName(d) : String(c.module).split(".").pop())}`));
+    const fix = (c) => ({ ...c, file: rel(d, c.file), callFile: rel(d, c.callFile) });
+    const under = (id, from) => [
+      ...(kids.get(id) || []).map((c) => ({ t: c.start, n: c.name === "<script>" ? null : node(c, from) })),
+      ...(id === null ? (kids.get(null) || []).filter((c) => c.name === "<script>").flatMap((c) => (kids.get(c.id) || []).map((k) => ({ t: k.start, n: node(k, from) }))) : []),
+      ...(hopsBy.get(id) || []).map((h) => ({ t: h.at, n: hopNode(d, h, from) })),
+    ].filter((x) => x.n).sort((a, b) => a.t - b.t).map((x) => x.n);
+    const node = (c, from) => { const to = keyOf(c); return callNode(fix(c), from, to, under(c.id, to)); };
+    return under(null, entry);
+  }
+  function hopNode(d, h, from) {
+    const target = reached.get(h.span);
+    const to = target ? name(svcKey(target.service || "service"), target.service || "service") : name(`ext|${h.host}`, h.host || "outside service");
+    const took = h.end != null && h.at != null ? ` · ${ms(h.end - h.at)}` : "";
+    const failed = !!h.error || (h.status >= 500);
+    const n = { from, to, label: `${h.method} ${h.path}`, reply: h.error ? `failed: ${h.error}` : h.status ? `reply ${h.status}${took}` : `no reply${took}`,
+      error: failed, callAt: whereAt(rel(d, h.callFile), h.callLine, h.callCode), retAt: null, quiet: false,
+      kids: target ? nodesOf(target, to) : [] };
+    n.sig = `hop:${h.span}`; // every hop is its own message, never folded into a loop
+    return n;
+  }
+
+  const top = [], first = [];
+  for (const r of roots) {
+    if (r.request) {
+      const entry = name(svcKey(r.service || "service"), r.service || "service");
+      const client = name("client", "Client", true);
+      first.push(client);
+      const n = { from: client, to: entry, label: `${r.request.method || "?"} ${r.request.path || ""}`, reply: `reply · ${ms(r.duration || 0)}`,
+        error: false, callAt: null, retAt: null, quiet: false, kids: nodesOf(r, entry) };
+      n.sig = `root:${r.span}`;
+      top.push(n);
+    } else {
+      const entry = name(`${r.service || "service"}|__main__`, `${r.service || "service"}: ${scriptName(r)}`);
+      first.push(entry);
+      top.push(...nodesOf(r, entry));
+    }
+  }
+  const root = roots[0] || group[0];
+  const what = root.request ? `${root.request.method} ${root.request.path}` : `Run of ${scriptName(root)}`;
+  const calls = group.reduce((t, d) => t + (d.calls || []).length, 0);
+  const res = emitSequence(top, { names, first, title: opts.title || what, max: opts.maxCalls,
+    comment: `%% Recorded by Untangle across ${services.size} service${services.size === 1 ? "" : "s"} (${[...services].map(clean).join(", ")}): trace ${clean(root.trace)}, ${calls} calls.` });
+  const slug = (root.request ? `${root.request.method}-${root.request.path}` : scriptName(root)).replace(/\?.*$/, "").replace(/[^\w]+/g, "-").replace(/^-|-$/g, "").slice(0, 60) || "run";
+  return { source: res.source, slug, startedAt: root.startedAt || 0,
+    stats: { kind: "code", services: services.size, recordings: group.length, calls, shown: res.shown, participants: res.participants, errors: res.errors, truncated: res.truncated } };
+}
+
+/* ---------- shared by single runs and stitched runs ---------- */
+function childrenOf(calls) {
+  const byId = new Map(calls.map((c) => [c.id, c])), kids = new Map();
+  for (const c of calls) { const p = c.parent != null && byId.has(c.parent) ? c.parent : null; if (!kids.has(p)) kids.set(p, []); kids.get(p).push(c); }
+  for (const list of kids.values()) list.sort((a, b) => a.start - b.start || a.id - b.id);
+  return kids;
+}
+const scriptName = (doc) => String((doc.command || []).find((a) => !String(a).startsWith("-")) || "script").split(/[\\/]/).pop();
+const argText = (c) => {
+  let t = (c.args || []).map(([n, v]) => `${n}=${v}`).join(", ");
+  if (t.length > 70) t = (c.args || []).map(([, v]) => v).join(", ");
+  return t.length > 70 ? t.slice(0, 67) + "…" : t;
+};
+const whereAt = (file, line, src) => (file && line ? `${file}:${line}${src ? " " + clean(src) : ""}` : null);
+/* A message for one recorded call: { from, to, label, reply, error, callAt, retAt, quiet (no reply line), kids, sig } */
+function callNode(c, from, to, kids) {
+  const hasValue = c.returns && c.returns !== "None";
+  const n = { from, to, kids, error: !!c.error,
+    label: c.name === "__init__" ? `new ${c.cls || "object"}(${argText(c)})` : `${c.name}(${argText(c)})`,
+    reply: c.error ? `raises ${c.error}` : hasValue ? `returns ${c.returns}` : "returns",
+    callAt: whereAt(c.callFile, c.callLine, c.callCode) || whereAt(c.file, c.line, c.defCode),
+    retAt: whereAt(c.file, c.returnLine, c.returnCode),
+    quiet: from === to && !c.error && !hasValue }; // a call to itself that returns nothing: no reply line
+  n.sig = `${from}>${to}:${n.label}:${n.reply}(${kids.map((k) => k.sig).join(",")})`;
+  return n;
+}
+/* Writes a tree of messages as a Mermaid sequence diagram with "%% code:" locations. names: key → { name, actor }. */
+function emitSequence(top, o) {
   const order = [], ids = new Map(), used = new Set();
-  const see = (k) => { if (!ids.has(k)) { let id = (names.get(k) || k).replace(/[^A-Za-z0-9_]/g, "_").replace(/^(\d)/, "_$1") || "p"; while (used.has(id)) id += "_"; used.add(id); ids.set(k, id); order.push(k); } return ids.get(k); };
-  see("__main__");
-
-  const max = opts.maxCalls || 600;
-  const L = [], code = [];
-  let msgs = 0, shownCalls = 0, errors = 0, truncated = false;
+  const see = (k) => {
+    if (!ids.has(k)) { let id = ((o.names.get(k) || {}).name || k).replace(/[^A-Za-z0-9_]/g, "_").replace(/^(\d)/, "_$1") || "p"; while (used.has(id)) id += "_"; used.add(id); ids.set(k, id); order.push(k); }
+    return ids.get(k);
+  };
+  (o.first || []).forEach(see);
+  const max = o.max || 600, L = [], code = [];
+  let msgs = 0, shown = 0, errors = 0, truncated = false;
   const ind = (d) => "    ".repeat(d + 1);
-  /* labels: Mermaid's own renderer would treat <Thing> as an HTML tag and hide it */
-  const lbl = (t) => clean(t).replace(/</g, "‹").replace(/>/g, "›");
-  const where = (file, line, src) => (file && line ? `${file}:${line}${src ? " " + clean(src) : ""}` : null);
+  const lbl = (t) => clean(t).replace(/</g, "‹").replace(/>/g, "›"); // Mermaid would read <Thing> as an HTML tag
   function emit(n, d) {
-    if (shownCalls >= max) { truncated = true; return; }
-    shownCalls++;
-    const c = n.call, a = see(n.from), b = see(n.to);
-    L.push(`${ind(d)}${a}->>${b}: ${lbl(labelOf(c))}`);
-    const callAt = where(c.callFile, c.callLine, c.callCode) || where(c.file, c.line, c.defCode);
-    if (callAt) code.push(`%% code: ${msgs} ${callAt}`);
+    if (shown >= max) { truncated = true; return; }
+    shown++;
+    const a = see(n.from), b = see(n.to);
+    L.push(`${ind(d)}${a}->>${b}: ${lbl(n.label)}`);
+    if (n.callAt) code.push(`%% code: ${msgs} ${n.callAt}`);
     msgs++;
     list(n.kids, d);
-    if (c.error) errors++;
-    if (n.from !== n.to || c.error || (c.returns && c.returns !== "None")) {
-      L.push(`${ind(d)}${b}${c.error ? "--x" : "-->>"}${a}: ${lbl(replyOf(c))}`);
-      const retAt = where(c.file, c.returnLine, c.returnCode);
-      if (retAt) code.push(`%% code: ${msgs} ${retAt}`);
+    if (n.error) errors++;
+    if (!n.quiet) {
+      L.push(`${ind(d)}${b}${n.error ? "--x" : "-->>"}${a}: ${lbl(n.reply)}`);
+      if (n.retAt) code.push(`%% code: ${msgs} ${n.retAt}`);
       msgs++;
     }
   }
@@ -325,17 +422,20 @@ export function codeFlowToMermaid(doc, opts = {}) {
     }
   }
   list(top, 0);
-
-  const cmd = (doc.command || []).join(" ");
-  const head = [
-    `%% Recorded by Untangle: ${clean(doc.language || "python")} ${clean(cmd)}, ${calls.length} calls${doc.truncated ? " (recording stopped early)" : ""}.`,
-    "sequenceDiagram",
-    `    title ${clean(opts.title || `Run of ${script}`)}`,
-    ...order.map((k) => `    participant ${ids.get(k)}${ids.get(k) !== names.get(k) ? ` as ${clean(names.get(k))}` : ""}`),
-  ];
-  if (truncated) L.push(`    Note over ${ids.get("__main__")}: Only the first ${max} calls are shown.`);
-  if (doc.failure) L.push(`    Note over ${ids.get("__main__")}: The program stopped with ${clean(doc.failure)}`);
+  const firstId = ids.get(order[0]);
+  if (truncated) L.push(`    Note over ${firstId}: Only the first ${max} calls are shown.`);
+  for (const t of o.notes || []) L.push(`    Note over ${firstId}: ${clean(t)}`);
+  const head = [o.comment, "sequenceDiagram", `    title ${clean(o.title)}`,
+    ...order.map((k) => { const v = o.names.get(k) || { name: k }; return `    ${v.actor ? "actor" : "participant"} ${ids.get(k)}${ids.get(k) !== v.name ? ` as ${clean(v.name)}` : ""}`; })];
   const tail = code.length ? ["%% Code locations, shown while stepping through. Mermaid ignores these lines.", ...code] : [];
-  return { source: head.concat(L, tail).join("\n") + "\n",
-    stats: { kind: "code", calls: calls.length, shown: shownCalls, participants: order.length, errors, truncated: truncated || !!doc.truncated, traces: 1 } };
+  return { source: head.concat(L, tail).join("\n") + "\n", shown, errors, truncated, participants: order.length };
 }
+/* Folder helpers that work in the browser too ("/" or "\" separators). */
+const segs = (p) => String(p).replace(/\\/g, "/").replace(/\/+$/, "").split("/");
+function commonDir(paths) {
+  if (!paths.length) return "";
+  let common = segs(paths[0]);
+  for (const p of paths.slice(1)) { const s = segs(p); let i = 0; while (i < common.length && i < s.length && common[i] === s[i]) i++; common = common.slice(0, i); }
+  return common.join("/");
+}
+const relDir = (base, dir) => segs(dir).slice(segs(base).length).join("/");
