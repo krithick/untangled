@@ -51,6 +51,16 @@ test("recordings of one trace are joined: each service's code sits under the HTT
 
 const python = spawnSync("python3", ["--version"]).status === 0;
 const freePort = () => 20000 + Math.floor(Math.random() * 20000);
+/* Ctrl+C, after the servers have finished the last request (wsgiref's request handler swallows a Ctrl+C that
+   lands while it is still closing a request), with a hard stop if one still doesn't exit, so a test can't hang. */
+const stopAll = async (procs) => {
+  await new Promise((r) => setTimeout(r, 400));
+  const exited = procs.map((p) => new Promise((r) => (p.exitCode !== null ? r() : p.on("exit", r))));
+  for (const p of procs) p.kill("SIGINT");
+  const timer = setTimeout(() => procs.forEach((p) => p.exitCode === null && p.kill("SIGKILL")), 8000);
+  await Promise.all(exited);
+  clearTimeout(timer);
+};
 const waitFor = async (url) => { for (let i = 0; i < 60; i++) { try { await fetch(url); return; } catch { await new Promise((r) => setTimeout(r, 100)); } } throw new Error(`${url} didn't start`); };
 
 test("two real services: one checkout is followed from orders into payments, and secrets stay out", { skip: !python && "python3 isn't installed", timeout: 30000 }, async () => {
@@ -66,8 +76,7 @@ test("two real services: one checkout is followed from orders into payments, and
       assert.equal((await res.json()).payment.status, "paid");
     }
   } finally {
-    for (const p of procs) p.kill("SIGINT"); // Ctrl+C
-    await Promise.all(procs.map((p) => new Promise((r) => p.on("exit", r))));
+    await stopAll(procs);
   }
   const files = fs.readdirSync(runs).filter((f) => f.endsWith(".json"));
   const raw = files.map((f) => fs.readFileSync(path.join(runs, f), "utf8")).join("\n");
@@ -85,4 +94,49 @@ test("two real services: one checkout is followed from orders into payments, and
   assert.match(src, /app\(environ=‹WSGI request›/, "the WSGI environ is never shown");
   assert.match(src, /%% code: \d+ orders\/app\.py:30 with urllib\.request\.urlopen\(req\) as resp:/);
   assert.match(src, /%% code: \d+ payments\/app\.py:36 result = charges\.charge/);
+});
+
+/* FastAPI: asyncio, httpx, asyncio.gather and a sync endpoint in the thread pool. Needs fastapi, uvicorn and httpx
+   in the Python used (CI installs them; locally: pip install fastapi uvicorn httpx, or set UNTANGLE_TEST_PYTHON). */
+const py = process.env.UNTANGLE_TEST_PYTHON || "python3";
+const hasFastapi = spawnSync(py, ["-c", "import fastapi, uvicorn, httpx"]).status === 0;
+test("FastAPI: five concurrent checkouts stay separate, each linked to its own payment", { skip: !hasFastapi && "fastapi, uvicorn and httpx aren't installed", timeout: 60000 }, async () => {
+  const runs = fs.mkdtempSync(path.join(os.tmpdir(), "untangle-fastapi-"));
+  const pay = freePort(), shop = pay + 1;
+  const start = (svc, port, env = {}) => spawn(py, [path.join(root, "bin/flowtrace.py"), "--requests", "--runs", runs, "--service", svc,
+    "-m", "uvicorn", "app:app", "--port", String(port), "--log-level", "warning"],
+    { cwd: path.join(root, "examples/fastapi", svc), env: { ...process.env, ...env }, stdio: ["ignore", "ignore", "pipe"] });
+  const procs = [start("payments", pay), start("shop", shop, { PAYMENTS_URL: `http://127.0.0.1:${pay}` })];
+  try {
+    await waitFor(`http://127.0.0.1:${pay}/docs`); await waitFor(`http://127.0.0.1:${shop}/docs`);
+    const amounts = [101, 202, 303, 404, 505];
+    const results = await Promise.all(amounts.map((a) => fetch(`http://127.0.0.1:${shop}/checkout?amount=${a}`, { method: "POST" }).then((r) => r.json())));
+    assert.deepEqual(results.map((r) => r.payment.amount), amounts.map((a) => a * 2));
+    assert.deepEqual(await (await fetch(`http://127.0.0.1:${shop}/health`)).json(), { ok: true });
+  } finally {
+    await stopAll(procs);
+  }
+  const docs = fs.readdirSync(runs).filter((f) => f.endsWith(".json")).map((f) => JSON.parse(fs.readFileSync(path.join(runs, f), "utf8")));
+  const checkouts = docs.filter((d) => d.service === "shop" && d.request.path.startsWith("/checkout"));
+  const charges = new Map(docs.filter((d) => d.service === "payments" && d.request.path === "/charge").map((d) => [d.parentSpan, d]));
+  assert.equal(checkouts.length, 5);
+  for (const d of checkouts) {
+    const amount = Number(d.request.path.split("=")[1]);
+    const byId = new Map(d.calls.map((c) => [c.id, c]));
+    const tree = d.calls.map((c) => `${c.qualname}<${c.parent ? byId.get(c.parent).qualname : "-"}`).sort();
+    assert.deepEqual(tree, ["Inventory.check<checkout", "PaymentsClient.charge<checkout", "Pricing.quote<checkout", "checkout<-", "get_cart<-"],
+      "only this request's calls; the gathered coroutines belong to checkout");
+    assert.equal(d.calls.find((c) => c.qualname === "Pricing.quote").returns, String(amount * 2), "a coroutine's result, not the None of its pauses");
+    assert.equal(d.hops.length, 1);
+    assert.equal(byId.get(d.hops[0].caller).qualname, "PaymentsClient.charge", "the httpx call is attributed to the method that made it");
+    const charge = charges.get(d.hops[0].span);
+    assert.ok(charge, "the payments recording continues this request's trace");
+    assert.equal(charge.trace, d.trace);
+    assert.equal(charge.calls.find((c) => c.qualname === "CardNetwork.authorize").args[0][1], String(amount * 2), "and is the one that charged this amount");
+  }
+  const health = docs.find((d) => d.request.path === "/health");
+  assert.deepEqual(health.calls.map((c) => c.qualname), ["health"], "a sync endpoint, run in FastAPI's thread pool, is recorded");
+  writeStitched(runs);
+  const one = fs.readFileSync(path.join(runs, fs.readdirSync(runs).find((f) => /POST-checkout/.test(f) && f.endsWith(".mmd"))), "utf8");
+  assert.match(one, /shop__PaymentsClient->>payments: POST \/charge\n\s+payments->>payments__app: charge\(body=Charge\(amount=\d+\)\)\n\s+payments__app->>payments__FraudCheck: score/);
 });

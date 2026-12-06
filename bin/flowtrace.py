@@ -11,7 +11,8 @@ tracer for every function call; we only record functions whose file is inside --
 standard library and installed packages are left out. Line-by-line events are switched off, so the program
 runs at close to normal speed.
 
-Requests (--requests). A request starts when a WSGI app is called (a function taking environ and start_response:
+Requests (--requests). A request starts when an ASGI app is called (a function taking scope, receive and send,
+with an http scope: FastAPI, Starlette, Django async), when a WSGI app is called (environ and start_response:
 Flask, Django, Bottle, Pyramid, wsgiref; the outermost one wins) or when Python's own http.server handles
 one. Everything the request calls, in that thread, goes into its own recording, written to the --runs folder
 as soon as the request ends. Code outside requests (start-up, background jobs) isn't recorded.
@@ -19,16 +20,21 @@ as soon as the request ends. Code outside requests (start-up, background jobs) i
 Across services. Every recording has a trace id and a span id (the W3C traceparent format OpenTelemetry uses).
 An incoming request with a `traceparent` header continues that trace. Outgoing HTTP calls made through
 http.client (urllib, requests, urllib3 and most clients built on them) get a traceparent header added, and are
-saved as "hops" with the call and the line of your code that made them. `untangled runs` then joins the
+saved as "hops" with the call and the line of your code that made them. httpx (sync and async) is covered too. `untangled runs` then joins the
 recordings of one trace, from every service, into one diagram (stitchRecordings in public/js/trace.js).
+
+asyncio (FastAPI, Starlette, any ASGI app under uvicorn). Requests are told apart with a context variable, as
+each runs in its own task; who called whom comes from the frame chain, which follows awaits; a coroutine run in
+its own task (asyncio.gather, create_task) is attached to the call that created it; and a request ends when its
+task does. FastAPI's sync endpoints run in a thread pool that copies the context, so they are attached too.
 
 What is skipped, on purpose:
   - code that runs while a module is imported, and class bodies (definitions, not behaviour)
   - comprehensions, lambdas and generator expressions: calls inside them are shown as made by the enclosing function
-  - asyncio: coroutines of many requests share one thread, so their calls can't be told apart this way
 Only the standard library is used, so it works on any Python 3.8 or newer. The output format is described in
 docs/ARCHITECTURE.md ("Recorded Python runs"). """
 import argparse
+import contextvars
 import http.client
 import itertools
 import json
@@ -113,15 +119,15 @@ class Request:
     """One recording: an incoming HTTP request (--requests), or the whole run."""
 
     def __init__(self, kind, frame=None):
-        self.kind = kind                  # "run", "wsgi" or "http.server"
-        self.frame = frame                # the frame whose return ends the request
-        self.root_rec = None              # set when that frame is the project's own function (a WSGI app in the project)
-        self.calls, self.hops = [], []
+        self.kind = kind                  # "run", "wsgi", "http.server" or "asgi"
+        self.frame = frame                # the entry frame: a request ends when it returns (or, for asgi, when its task ends)
+        self.root_rec = None              # set when that frame is the project's own function (an app in the project)
+        self.calls, self.hops, self.frames = [], [], []
         self.ids = itertools.count(1)
         self.t0, self.wall = time.perf_counter(), now_ms()
         self.method = self.path = self.trace = self.parent_span = None
         self.span = new_id(8)
-        self.truncated = False
+        self.truncated = self.done = False
 
     def fill(self, method, path, traceparent):
         self.method, self.path = method, path
@@ -138,18 +144,26 @@ class Request:
         return round((t - self.t0) * 1000, 3)
 
 
-class ThreadState:
-    """Per thread: the frames being run (innermost last) and the request being recorded."""
-    __slots__ = ("stack", "req")
-
-    def __init__(self):
-        self.stack, self.req = [], None
-
-
-SKIP = object()  # a frame whose calls are not recorded (imports, class bodies)
+# The request being recorded. A context variable, not a thread-local: under asyncio many requests share one
+# thread, each in its own task with its own context, and Starlette copies the context into the thread pool
+# that runs FastAPI's sync endpoints. New threads start with an empty context.
+CURRENT = contextvars.ContextVar("untangle_request", default=None)
+# The recorded call running right now, as (request, record). asyncio.gather and create_task copy the context
+# when they create a task, so a coroutine run in a new task can still find the call that started it.
+RUNNING = contextvars.ContextVar("untangle_running", default=None)
+SKIP = object()         # a frame whose calls are not recorded (imports, class bodies)
+TRANSPARENT = object()  # comprehensions, lambdas, generator expressions: their calls belong to the enclosing function
+GEN = 0x20 | 0x80 | 0x100 | 0x200  # CO_GENERATOR, CO_COROUTINE, CO_ITERABLE_COROUTINE, CO_ASYNC_GENERATOR
+AWAIT_MACHINERY = (StopIteration, StopAsyncIteration, GeneratorExit)  # raised by Python itself at every await
 
 
 class Recorder:
+    """Who called whom comes from the live frame chain (frame.f_back), not a stack per thread: when coroutine A
+    awaits B, B's frame points back to A's while it runs. self.frames maps every frame being followed to its
+    record (or SKIP, TRANSPARENT, or the Request whose entry it is). Generators and coroutines pause and resume:
+    a resume calls the tracer again with the same frame, so it is recognised instead of counted as a new call,
+    and their result is whatever the last "return" event said by the time the request ends."""
+
     def __init__(self, root, max_calls, main_file, service, requests=False, on_request=None):
         self.root = os.path.realpath(root)
         self.max_calls = max_calls
@@ -158,18 +172,12 @@ class Recorder:
         self.requests = requests
         self.on_request = on_request
         self.run = None if requests else Request("run")
-        self._tl = threading.local()
+        self.frames = {}
         self._inside = {}  # file name -> is it part of the project?
 
     # ---- helpers ----
-    def state(self):
-        s = getattr(self._tl, "s", None)
-        if s is None:
-            s = self._tl.s = ThreadState()
-        return s
-
-    def current(self, s):
-        return s.req if self.requests else self.run
+    def current(self):
+        return CURRENT.get() if self.requests else self.run
 
     def inside(self, filename):
         hit = self._inside.get(filename)
@@ -187,23 +195,43 @@ class Recorder:
     def code_line(filename, line):
         return linecache.getline(filename, line).strip()[:160] if line else ""
 
-    @staticmethod
-    def parent(s):
-        """The nearest recorded frame still running in this thread: who made this call."""
-        for rec in reversed(s.stack):
-            if isinstance(rec, dict):
-                return rec
-            if rec is SKIP:
-                return SKIP
-            if isinstance(rec, Request):
-                return None
+    def parent(self, frame):
+        """The nearest followed frame up the chain: the call that made this one (None at a request's edge)."""
+        f, n = frame, 0
+        while f is not None and n < 300:
+            m = self.frames.get(f)
+            if m is not None and m is not TRANSPARENT:
+                if isinstance(m, dict):
+                    return m
+                return SKIP if m is SKIP else None  # a Request: the edge of the request
+            f, n = f.f_back, n + 1
         return None
+
+    def follow(self, frame, marker, req):
+        self.frames[frame] = marker
+        if req is not None:
+            req.frames.append(frame)
+        frame.f_trace_lines = False
+        return self.local
 
     @staticmethod
     def entry(frame, code):
         """Is this frame the start of an HTTP request? Returns a Request, or None."""
         names = code.co_varnames[:code.co_argcount]
-        if "start_response" in names and ("environ" in names or "env" in names):  # a WSGI app: app(environ, start_response)
+        if "scope" in names and "receive" in names and "send" in names:  # an ASGI app: FastAPI, Starlette, Django async...
+            scope = frame.f_locals.get("scope")
+            if isinstance(scope, dict) and scope.get("type") == "http":
+                req = Request("asgi", frame)
+                headers = {}
+                for pair in scope.get("headers") or []:
+                    try:
+                        headers[bytes(pair[0]).decode("latin-1").lower()] = bytes(pair[1]).decode("latin-1")
+                    except Exception:
+                        pass
+                query = scope.get("query_string") or b""
+                req.fill(scope.get("method"), (scope.get("path") or "/") + ("?" + query.decode("latin-1") if query else ""), headers.get("traceparent"))
+                return req
+        elif "start_response" in names and ("environ" in names or "env" in names):  # a WSGI app: app(environ, start_response)
             env = frame.f_locals.get("environ", frame.f_locals.get("env"))
             if isinstance(env, dict) and "REQUEST_METHOD" in env and "PATH_INFO" in env:
                 req = Request("wsgi", frame)
@@ -214,47 +242,64 @@ class Recorder:
             return Request("http.server", frame)  # method and path are known once the handler runs (see record)
         return None
 
+    def watch_task(self, req):
+        """An ASGI request ends when the asyncio task running it does (uvicorn runs each request in its own task)."""
+        try:
+            import asyncio
+            task = asyncio.current_task()
+        except Exception:
+            task = None
+        if task is not None:
+            task.add_done_callback(lambda _t: self.finish(req))
+
     # ---- the trace functions ----
     def tracer(self, frame, event, arg):
-        """Global trace function: Python calls it for every new frame (event "call")."""
+        """Global trace function: Python calls it for every new frame, and again each time a generator or
+        coroutine resumes (event "call")."""
         if event != "call":
             return None
+        known = self.frames.get(frame)
+        if known is not None:  # a coroutine or generator resuming
+            if isinstance(known, dict):
+                RUNNING.set((self.current(), known))
+            frame.f_trace_lines = False
+            return self.local
         code = frame.f_code
-        s = self.state()
-        if self.requests and s.req is None:
+        if self.requests and CURRENT.get() is None:
             req = self.entry(frame, code)
             if req is not None:
-                s.req = req
+                CURRENT.set(req)
+                if req.kind == "asgi":
+                    self.watch_task(req)
                 if not self.inside(code.co_filename):
-                    s.stack.append(req)  # the server's own frame: its return ends the request
-                    frame.f_trace_lines = False
-                    return self.local
+                    return self.follow(frame, req, req)  # the server's own frame
         if not self.inside(code.co_filename):
             return None
-        req = self.current(s)
-        if req is None:
+        req = self.current()
+        if req is None or req.done:
             return None  # --requests: code outside a request isn't recorded
         name = code.co_name
         is_main = not self.requests and name == "<module>" and os.path.realpath(code.co_filename) == self.main_file
-        parent = self.parent(s)
+        parent = self.parent(frame.f_back)
+        if parent is None:  # nothing up the frame chain: a coroutine in its own task (gather, create_task)?
+            running = RUNNING.get()
+            if running is not None and running[0] is req:
+                parent = running[1]
         # Skipped: imports running a module's top level, class bodies, and anything they call.
         # A class body, like a module, is code that isn't an optimized function (no CO_OPTIMIZED flag).
         if parent is SKIP or (name == "<module>" and not is_main) or (name != "<module>" and not code.co_flags & CO_OPTIMIZED):
-            s.stack.append(SKIP)
-            return self.local
-        # Comprehensions, lambdas, generator expressions: transparent.
+            return self.follow(frame, SKIP, req)
         if name.startswith("<") and not is_main:
-            s.stack.append(None)
-            return self.local
+            return self.follow(frame, TRANSPARENT, req)
         if len(req.calls) >= self.max_calls:
             req.truncated = True
             return None
         rec = self.record(frame, parent, is_main, req)
+        rec["_parent"] = parent if isinstance(parent, dict) else None
+        RUNNING.set((req, rec))
         if req.frame is frame:
             req.root_rec = rec
-        s.stack.append(rec)
-        frame.f_trace_lines = False
-        return self.local
+        return self.follow(frame, rec, req)
 
     def record(self, frame, parent, is_main, req):
         code = frame.f_code
@@ -270,7 +315,7 @@ class Recorder:
         qualname = getattr(code, "co_qualname", None) or (cls + "." + code.co_name if cls else code.co_name)
         rec = {
             "id": next(req.ids),
-            "parent": parent["id"] if parent else None,
+            "parent": parent["id"] if isinstance(parent, dict) else None,
             "module": frame.f_globals.get("__name__", "?"),
             "cls": cls,
             "name": "<script>" if is_main else code.co_name,
@@ -280,45 +325,67 @@ class Recorder:
             "args": args,
             "start": time.perf_counter(),
         }
-        if caller is not None and self.inside(caller.f_code.co_filename):
-            rec["callFile"] = self.rel(caller.f_code.co_filename)
-            rec["callLine"] = caller.f_lineno
-            rec["callCode"] = self.code_line(caller.f_code.co_filename, caller.f_lineno)
+        if code.co_flags & 0x80:
+            rec["async"] = True
+        # the line that made the call: the nearest project frame up the chain (for a coroutine, the one awaiting it)
+        f = caller
+        while f is not None and not self.inside(f.f_code.co_filename):
+            f = f.f_back
+        if f is not None and (parent is not None or f is caller):
+            rec["callFile"] = self.rel(f.f_code.co_filename)
+            rec["callLine"] = f.f_lineno
+            rec["callCode"] = self.code_line(f.f_code.co_filename, f.f_lineno)
         rec["defCode"] = self.code_line(code.co_filename, code.co_firstlineno)
         req.calls.append(rec)
         return rec
 
     def local(self, frame, event, arg):
-        """Local trace function of a frame we follow: exceptions and the return."""
-        s = self.state()
-        top = s.stack[-1] if s.stack else None
+        """Local trace function of a frame we follow: exceptions and returns (for a coroutine, also its pauses)."""
+        m = self.frames.get(frame)
         if event == "exception":
-            if isinstance(top, dict):
+            if isinstance(m, dict) and not issubclass(arg[0], AWAIT_MACHINERY):
                 # Remember where it was raised; if the frame ends at this same instruction, it didn't catch it.
-                top["_raised"] = (frame.f_lasti, describe_error(arg[0], arg[1]))
+                m["_raised"] = (frame.f_lasti, describe_error(arg[0], arg[1]))
         elif event == "return":
-            if not s.stack:
-                return None
-            rec = s.stack.pop()
-            if isinstance(rec, Request):
-                self.finish(rec, s)
-            elif isinstance(rec, dict):
-                rec["end"] = time.perf_counter()
-                rec["returnLine"] = frame.f_lineno
-                rec["returnCode"] = self.code_line(frame.f_code.co_filename, frame.f_lineno)
-                raised = rec.pop("_raised", None)
+            gen = frame.f_code.co_flags & GEN
+            if isinstance(m, Request):
+                if not gen:
+                    self.frames.pop(frame, None)
+                    self.finish(m)  # a sync entry; an async one ends with its task
+            elif isinstance(m, dict):
+                RUNNING.set((self.current(), m.get("_parent")) if m.get("_parent") else None)  # back to the caller
+                m["end"] = time.perf_counter()
+                m["returnLine"] = frame.f_lineno
+                m["returnCode"] = self.code_line(frame.f_code.co_filename, frame.f_lineno)
+                raised = m.get("_raised")
                 if raised and raised[0] == frame.f_lasti and arg is None:
-                    rec["error"] = raised[1]
-                elif rec["name"] != "<script>":
-                    rec["returns"] = short(arg)
-                if self.requests and s.req is not None and rec is s.req.root_rec:
-                    self.finish(s.req, s)
+                    m["error"] = raised[1]
+                    m.pop("returns", None)
+                else:
+                    m.pop("error", None)
+                    if m["name"] != "<script>":
+                        m["returns"] = short(arg)  # for a paused coroutine this is overwritten when it resumes and returns
+                if not gen:
+                    m.pop("_raised", None)
+                    self.frames.pop(frame, None)
+                    req = self.current()
+                    if self.requests and req is not None and m is req.root_rec:
+                        self.finish(req)
+            elif not gen:
+                self.frames.pop(frame, None)
         return self.local
 
-    def finish(self, req, s):
-        s.req = None
+    def finish(self, req):
+        if req.done:
+            return
+        req.done = True
+        if req.kind != "asgi" and CURRENT.get() is req:
+            CURRENT.set(None)  # sync requests: the thread may serve the next one (an asgi task's context ends with it)
+        for f in req.frames:
+            self.frames.pop(f, None)
+        req.frames = []
         if req.method is None and not req.calls:
-            return  # not a request after all (a connection that sent nothing, a health probe outside the project)
+            return  # not a request after all (a connection that sent nothing)
         if self.on_request:
             try:
                 self.on_request(req)
@@ -326,30 +393,45 @@ class Recorder:
                 traceback.print_exc()
 
     # ---- outgoing HTTP calls (see install_http_hooks) ----
-    def outgoing(self, conn, method, url):
-        s = self.state()
-        req = self.current(s)
-        if req is None:
-            return
+    def start_hop(self, method, host, path, set_header):
+        """An outgoing HTTP call: adds traceparent, notes who made it and from which line. Returns a handle or None."""
+        req = self.current()
+        if req is None or req.done:
+            return None
         span = new_id(8)
-        conn.putheader("traceparent", "00-%s-%s-01" % (req.trace_id(), span))
-        caller = next((r for r in reversed(s.stack) if isinstance(r, dict)), None)
-        f = sys._getframe(1)
-        while f is not None and not self.inside(f.f_code.co_filename):  # the line of the project's code that made the call
+        set_header("traceparent", "00-%s-%s-01" % (req.trace_id(), span))
+        f = sys._getframe(2)
+        caller, line_frame = None, None
+        while f is not None and (caller is None or line_frame is None):
+            m = self.frames.get(f)
+            if caller is None and isinstance(m, dict):
+                caller = m
+            if line_frame is None and self.inside(f.f_code.co_filename):
+                line_frame = f
             f = f.f_back
-        port = getattr(conn, "port", None)
-        hop = {"span": span, "method": method, "host": "%s%s" % (conn.host, ":%s" % port if port else ""),
-               "path": url if url.startswith("/") else (re.sub(r"^[a-z]+://[^/]+", "", url) or "/"),
+        hop = {"span": span, "method": method, "host": host, "path": path or "/",
                "caller": caller["id"] if caller else None, "at": req.since(time.perf_counter())}
-        if f is not None:
-            hop.update(callFile=self.rel(f.f_code.co_filename), callLine=f.f_lineno, callCode=self.code_line(f.f_code.co_filename, f.f_lineno))
+        if line_frame is not None:
+            hop.update(callFile=self.rel(line_frame.f_code.co_filename), callLine=line_frame.f_lineno,
+                       callCode=self.code_line(line_frame.f_code.co_filename, line_frame.f_lineno))
         req.hops.append(hop)
-        conn._untangle = (req, hop)
+        return req, hop
+
+    @staticmethod
+    def end_hop(pending, status=None, error=None):
+        if pending:
+            req, hop = pending
+            hop["end"] = req.since(time.perf_counter())
+            if error is not None:
+                hop["error"] = describe_error(type(error), error)
+            else:
+                hop["status"] = status
 
     def to_doc(self, req, command, end=None):
         end = end or time.perf_counter()
         for c in req.calls:  # milliseconds since the request (or run) started; anything still open ended now
             c.pop("_raised", None)
+            c.pop("_parent", None)
             c["start"] = req.since(c["start"])
             c["end"] = req.since(c.get("end", end))
         return {"format": "untangle-code-trace", "version": 2, "language": "python", "python": sys.version.split()[0],
@@ -361,32 +443,74 @@ class Recorder:
 
 
 def install_http_hooks(rec):
-    """Adds traceparent to outgoing http.client requests and records each one as a hop. HTTPS connections,
-    urllib, requests and urllib3 all go through HTTPConnection.putrequest and getresponse."""
+    """Adds traceparent to outgoing HTTP calls and records each one as a hop:
+       - http.client: HTTPS connections, urllib, requests and urllib3 all go through HTTPConnection.putrequest
+       - httpx (what FastAPI services usually use), sync and async, through its transports' handle_request"""
     conn_cls = http.client.HTTPConnection
     orig_put, orig_get = conn_cls.putrequest, conn_cls.getresponse
 
     def putrequest(self, method, url, *args, **kwargs):
         orig_put(self, method, url, *args, **kwargs)
         try:
-            rec.outgoing(self, method, url)
+            port = getattr(self, "port", None)
+            host = "%s%s" % (self.host, ":%s" % port if port else "")
+            path = url if url.startswith("/") else (re.sub(r"^[a-z]+://[^/]+", "", url) or "/")
+            self._untangle = rec.start_hop(method, host, path, self.putheader)
         except Exception:
-            pass  # never break the program's own request
+            self._untangle = None  # never break the program's own request
 
     def getresponse(self, *args, **kwargs):
-        pending = getattr(self, "_untangle", None)
-        self._untangle = None
+        pending, self._untangle = getattr(self, "_untangle", None), None
         try:
             resp = orig_get(self, *args, **kwargs)
         except BaseException as e:
-            if pending:
-                pending[1].update(end=pending[0].since(time.perf_counter()), error=describe_error(type(e), e))
+            rec.end_hop(pending, error=e)
             raise
-        if pending:
-            pending[1].update(end=pending[0].since(time.perf_counter()), status=resp.status)
+        rec.end_hop(pending, status=resp.status)
         return resp
 
     conn_cls.putrequest, conn_cls.getresponse = putrequest, getresponse
+
+    try:
+        import httpx
+    except Exception:
+        return
+
+    def begin(request):
+        try:
+            url = request.url
+            host = url.host + (":%s" % url.port if url.port else "")
+            path = url.raw_path.decode("ascii", "replace") if isinstance(url.raw_path, bytes) else str(url.raw_path)
+            return rec.start_hop(request.method, host, path, lambda k, v: request.headers.__setitem__(k, v))
+        except Exception:
+            return None
+
+    sync_orig = httpx.HTTPTransport.handle_request
+
+    def handle_request(self, request):
+        pending = begin(request)
+        try:
+            resp = sync_orig(self, request)
+        except BaseException as e:
+            rec.end_hop(pending, error=e)
+            raise
+        rec.end_hop(pending, status=resp.status_code)
+        return resp
+
+    async_orig = httpx.AsyncHTTPTransport.handle_async_request
+
+    async def handle_async_request(self, request):
+        pending = begin(request)
+        try:
+            resp = await async_orig(self, request)
+        except BaseException as e:
+            rec.end_hop(pending, error=e)
+            raise
+        rec.end_hop(pending, status=resp.status_code)
+        return resp
+
+    httpx.HTTPTransport.handle_request = handle_request
+    httpx.AsyncHTTPTransport.handle_async_request = handle_async_request
 
 
 def write_json(path, doc):

@@ -10,6 +10,11 @@ jobs:
           node-version: 22
           cache: npm
       - run: npm ci
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Python packages for the FastAPI recording test
+        run: pip install fastapi==0.115.6 uvicorn==0.32.1 httpx==0.28.1
       - run: npm test
       - name: Browser smoke test
         run: |

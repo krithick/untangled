@@ -231,13 +231,20 @@ Tests: `test/trace.test.js` (the converter, and a real run of `examples/codeflow
 
 ### One request at a time, across services (`--requests`, `untangled runs`)
 
-- **Threads.** `threading.settrace` covers threads started after the recorder. Each thread has its own `ThreadState`: the stack of frames being run, and the request being recorded.
-- **Where a request starts** (`Recorder.entry`): at the outermost WSGI app call, meaning a function taking `environ` and `start_response`, or at `http.server`'s `handle_one_request`. A `Request` collects that thread's calls until the entry frame returns. Then `save_request` writes `<trace>-<service>-<span>.json` to the runs folder. Calls outside requests aren't recorded.
-- **Trace context.** An incoming `traceparent` sets the request's trace id and `parentSpan`; without one, a new trace starts. `install_http_hooks` wraps `http.client.HTTPConnection.putrequest` to add `traceparent` with a new span id, and `getresponse` to note the status. Each outgoing call becomes a hop `{span, method, host, path, caller (the recorded call that made it), at, end, status | error, callFile, callLine, callCode}`.
+- **Threads and asyncio.** `threading.settrace` covers threads started after the recorder.
+  - **Which request a call belongs to:** a context variable, `CURRENT`. Under asyncio each request runs in its own task with its own context, and Starlette copies the context into the thread pool for sync endpoints.
+  - **Who called whom:** `Recorder.parent` walks `frame.f_back`, which follows awaits. `self.frames` maps each followed frame to its record, `SKIP`, `TRANSPARENT`, or the `Request` it starts.
+  - **Pauses:** a coroutine that resumes calls the tracer again with the same frame, which is recognised, not recorded again. Its result is whatever its last return event said. `StopIteration` from the await machinery isn't counted as an error.
+  - **New tasks:** a coroutine in its own task (`asyncio.gather`, `create_task`) has nothing up its frame chain. The `RUNNING` context variable, copied when the task was created, names the call that started it.
+- **Where a request starts** (`Recorder.entry`): at the outermost ASGI app call (`scope`, `receive`, `send` with an http scope), the outermost WSGI app call (`environ`, `start_response`), or `http.server`'s `handle_one_request`. A sync request ends when its entry frame returns; an ASGI request ends when its asyncio task finishes (`watch_task`). Then `save_request` writes `<trace>-<service>-<span>.json` to the runs folder. Calls outside requests aren't recorded.
+- **Trace context.** An incoming `traceparent` sets the request's trace id and `parentSpan`; without one, a new trace starts. `install_http_hooks` adds `traceparent` with a new span id to outgoing calls and notes the status. For http.client it wraps `HTTPConnection.putrequest` and `getresponse`; for httpx, `HTTPTransport.handle_request` and `AsyncHTTPTransport.handle_async_request`. Each outgoing call becomes a hop `{span, method, host, path, caller (the recorded call that made it), at, end, status | error, callFile, callLine, callCode}`.
 - **Secrets.** `SafeRepr` never shows WSGI environ dicts, and hides dict values under secret-looking keys. Arguments with secret-looking names are hidden too. `SECRET` matches whole words in snake_case or camelCase.
 - **Joining** (`stitchRecordings` in trace.js, called by `server/runs.js`). It groups recordings by trace. A recording whose `parentSpan` is another recording's hop is nested under that hop. The rest are roots: a request root is drawn as Client → service. A hop to a host with no recording goes to a participant named after the host. File paths are rewritten relative to the services' common folder. Single runs and joined runs share `callNode()` and `emitSequence()`.
 
-Tests: `test/runs.test.js`. It joins hand-made recordings, then starts `examples/microservices/orders` and `payments` under the recorder, sends real checkouts, and checks the joined diagram and that environment variables never reach a recording.
+Tests: `test/runs.test.js`.
+- It joins hand-made recordings.
+- It starts `examples/microservices/orders` and `payments` under the recorder, sends real checkouts, and checks the joined diagram and that environment variables never reach a recording.
+- When FastAPI, uvicorn and httpx are installed (CI installs them), it runs `examples/fastapi` under uvicorn, sends five concurrent checkouts, and checks that each recording holds only its own calls and links to the payment for its own amount.
 
 ## Accessibility (the "accessibility" section of `editor.js`)
 
