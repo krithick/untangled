@@ -283,7 +283,9 @@ export function codeFlowToMermaid(doc, opts = {}) {
            payments ->> payments: ChargeService: charge(...)  (the next service's code)
          payments -->> orders: PaymentsClient: reply 200 · 12 ms
 
-   A hop to a host that wasn't recorded (an outside API) goes to a participant named after the host.
+   A hop to a host that wasn't recorded (an outside API) goes to a participant named after the host. gRPC calls
+   are hops too (kind "grpc", path "/package.Service/Method", status a gRPC code name such as "NOT_FOUND"), and a
+   service's recording of an incoming gRPC call has request.method "GRPC" and request.status.
    File paths are made relative to the services' common folder ("orders/app.py"), so the code view finds them
    when local mode is opened there. Returns [{ trace, name, source, stats }], oldest first. */
 export function stitchRecordings(input, opts = {}) {
@@ -348,8 +350,12 @@ function stitchTrace(group, opts) {
     const target = (reached.get(h.span) || [])[0];
     const to = target ? name(svcKey(target.service || "service"), target.service || "service") : name(`ext|${h.host}`, h.host || "outside service");
     const took = h.end != null && h.at != null ? ` · ${ms(h.end - h.at)}` : "";
-    const failed = !!h.error || (h.status >= 500);
-    const n = { from, to, label: `${h.method} ${h.path}`, reply: h.error ? `failed: ${h.error}` : h.status ? `reply ${h.status}${took}` : `no reply${took}`,
+    const grpc = h.kind === "grpc"; // status is a gRPC code name ("OK", "NOT_FOUND"), not an HTTP number
+    const failed = !!h.error || (grpc ? !!h.status && h.status !== "OK" : h.status >= 500);
+    const label = grpc ? `${rpcName(h.path)} (gRPC${h.streaming ? `, ${h.streaming}` : ""})` : `${h.method} ${h.path}`;
+    const reply = h.error ? `failed: ${h.error}` : grpc && h.status ? `${h.status}${h.detail && h.status !== "OK" ? `: ${h.detail}` : ""}${took}`
+      : h.status ? `reply ${h.status}${took}` : `no reply${took}`;
+    const n = { from, to, label, reply,
       error: failed, callAt: whereAt(rel(d, h.callFile), h.callLine, h.callCode), retAt: null, quiet: false,
       kids: target ? nodesOf(target, to) : [] };
     n.sig = `hop:${h.span}`; // every hop is its own message, never folded into a loop
@@ -366,8 +372,10 @@ function stitchTrace(group, opts) {
       const entry = name(svcKey(r.service || "service"), r.service || "service");
       const client = name("client", "Client", true);
       first.push(client);
-      const n = { from: client, to: entry, label: `${r.request.method || "?"} ${r.request.path || ""}`, reply: `reply · ${ms(r.duration || 0)}`,
-        error: false, callAt: null, retAt: null, quiet: false, kids: nodesOf(r, entry) };
+      const q = r.request, grpc = q.method === "GRPC", failed = grpc && !!q.status && q.status !== "OK";
+      const n = { from: client, to: entry, label: grpc ? `${rpcName(q.path)} (gRPC)` : `${q.method || "?"} ${q.path || ""}`,
+        reply: grpc ? `${q.status || "OK"}${failed && q.error ? `: ${q.error}` : ""} · ${ms(r.duration || 0)}` : `reply · ${ms(r.duration || 0)}`,
+        error: failed, callAt: null, retAt: null, quiet: false, kids: nodesOf(r, entry) };
       n.sig = `root:${r.span}`;
       top.push(n);
     } else {
@@ -377,7 +385,8 @@ function stitchTrace(group, opts) {
     }
   }
   const root = roots[0] || group[0];
-  const what = root.messaging ? `Message on ${root.messaging.topic}` : root.request ? `${root.request.method} ${root.request.path}` : `Run of ${scriptName(root)}`;
+  const what = root.messaging ? `Message on ${root.messaging.topic}` : !root.request ? `Run of ${scriptName(root)}`
+    : root.request.method === "GRPC" ? `gRPC ${String(root.request.path || "").replace(/^\//, "")}` : `${root.request.method} ${root.request.path}`;
   const calls = group.reduce((t, d) => t + (d.calls || []).length, 0);
   const res = emitSequence(top, { names, first, title: opts.title || what, max: opts.maxCalls,
     comment: `%% Recorded by Untangle across ${services.size} service${services.size === 1 ? "" : "s"} (${[...services].map(clean).join(", ")}): trace ${clean(root.trace)}, ${calls} calls.` });
@@ -399,6 +408,8 @@ const argText = (c) => {
   if (t.length > 70) t = (c.args || []).map(([, v]) => v).join(", ");
   return t.length > 70 ? t.slice(0, 67) + "…" : t;
 };
+/* "/shop.Inventory/Reserve" → "Inventory/Reserve": a gRPC method without its package. */
+const rpcName = (path) => { const [svc, method] = String(path || "").replace(/^\//, "").split("/"); return method ? `${svc.split(".").pop()}/${method}` : svc || "?"; };
 const whereAt = (file, line, src) => (file && line ? `${file}:${line}${src ? " " + clean(src) : ""}` : null);
 /* A message for one recorded call: { from, to, label, reply, error, callAt, retAt, quiet (no reply line), kids, sig };
    arrow is optional ("->>" by default; Kafka uses "-)", an async message). */

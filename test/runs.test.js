@@ -246,3 +246,116 @@ print(json.dumps(describe()))
   const stand = JSON.parse(spawnSync(realPy, ["-c", probe.replace("import inspect, json, sys", "import inspect, json, sys, os\nos.environ['UNTANGLE_TEST_BROKER'] = '/dev/null'")], { encoding: "utf8", env: { ...process.env, PYTHONPATH: standins } }).stdout);
   assert.deepEqual(stand, real);
 });
+
+/* ---- gRPC ----
+   Real grpcio servers and clients (no broker needed), skipped when grpcio isn't installed in the Python used
+   (CI installs it; locally: pip install grpcio, or set UNTANGLE_TEST_PYTHON). */
+const hasGrpc = spawnSync(py, ["-c", "import grpc"]).status === 0;
+const waitForLine = (proc, text) => new Promise((resolve, reject) => {
+  let seen = "";
+  const timer = setTimeout(() => reject(new Error(`no "${text}" from the server: ${seen.slice(-300)}`)), 15000);
+  const look = (d) => { seen += d; if (seen.includes(text)) { clearTimeout(timer); resolve(); } };
+  proc.stdout.on("data", look);
+  proc.stderr.on("data", (d) => { seen += d; });
+});
+const runToEnd = (proc) => new Promise((resolve) => { let out = ""; proc.stdout.on("data", (d) => { out += d; }); proc.on("exit", (code) => resolve({ code, out })); });
+
+test("gRPC: three clients at once, each followed through inventory (asyncio) into catalog (sync), statuses included", { skip: !hasGrpc && "grpcio isn't installed", timeout: 60000 }, async () => {
+  const runs = fs.mkdtempSync(path.join(os.tmpdir(), "untangle-grpc-"));
+  const cat = freePort(), inv = cat + 1;
+  const env = { ...process.env, CATALOG_PORT: String(cat), INVENTORY_PORT: String(inv), CATALOG_ADDR: `127.0.0.1:${cat}`, INVENTORY_ADDR: `127.0.0.1:${inv}` };
+  const start = (svc) => runPy(py, ["--requests", "--runs", runs, "--service", svc, "server.py"], { cwd: path.join(root, "examples/grpc", svc), env, stdio: ["ignore", "pipe", "pipe"] });
+  const procs = [start("catalog"), start("inventory")];
+  try {
+    await Promise.all(procs.map((p) => waitForLine(p, "listening")));
+    const clients = await Promise.all([1, 2, 3].map(() => runToEnd(runPy(py, ["--out", path.join(runs, `client-${Math.random()}.out`), "--runs", runs, "--service", "client", "client.py"],
+      { cwd: path.join(root, "examples/grpc"), env, stdio: ["ignore", "pipe", "pipe"] }))));
+    for (const r of clients) {
+      assert.equal(r.code, 0);
+      assert.match(r.out, /'error': 'NOT_FOUND', 'detail': 'no item sku-404'/, "the catalog's NOT_FOUND reaches the client through inventory");
+    }
+  } finally {
+    await stopAll(procs);
+  }
+  const docs = fs.readdirSync(runs).filter((f) => f.endsWith(".json")).map((f) => JSON.parse(fs.readFileSync(path.join(runs, f), "utf8")));
+  const of = (svc) => docs.filter((d) => d.service === svc);
+  assert.equal(of("client").length, 3); assert.equal(of("inventory").length, 9); assert.equal(of("catalog").length, 6);
+  const bySpan = new Map(docs.map((d) => [d.span, d]));
+  const spanOfHop = new Map(docs.flatMap((d) => d.hops.map((h) => [h.span, { doc: d, hop: h }])));
+  for (const client of of("client")) {
+    assert.deepEqual(client.hops.map((h) => [h.kind, h.path, h.streaming || null, h.status]), [
+      ["grpc", "/shop.Inventory/Reserve", null, "OK"], ["grpc", "/shop.Inventory/Reserve", null, "NOT_FOUND"], ["grpc", "/shop.Inventory/WatchStock", "server stream", "OK"]]);
+    assert.equal(client.hops[1].detail, "no item sku-404");
+    assert.ok(client.hops.every((h) => h.callFile === "client.py" && h.end >= h.at), "each hop has the line that made it, and its timing");
+  }
+  for (const d of [...of("inventory"), ...of("catalog")]) {
+    const from = spanOfHop.get(d.parentSpan);
+    assert.ok(from, `${d.service} ${d.request.path} continues the trace of the call that reached it`);
+    assert.equal(from.doc.trace, d.trace);
+    assert.equal(from.hop.path, d.request.path);
+    assert.equal(from.hop.status, d.request.status, "the client saw the status the server ended with");
+  }
+  const failed = of("catalog").find((d) => d.request.status === "NOT_FOUND");
+  assert.equal(failed.calls.find((c) => c.qualname === "Catalog.get_item").error, "context.abort NOT_FOUND: no item sku-404");
+  const reserve = of("inventory").find((d) => d.request.status === "OK" && d.request.path.endsWith("/Reserve"));
+  assert.deepEqual(reserve.calls.map((c) => c.qualname).sort(), ["CatalogClient.get_item", "Inventory.reserve", "Inventory.take"]);
+  const line = fs.readFileSync(path.join(root, "examples/grpc/inventory/server.py"), "utf8").split("\n").findIndex((l) => l.includes("return await self.get_item_rpc")) + 1;
+  assert.deepEqual([reserve.hops[0].callFile, reserve.hops[0].callLine], ["server.py", line], "an asyncio client call points at the line that awaits it");
+  assert.equal(reserve.calls.find((c) => c.id === reserve.hops[0].caller).qualname, "CatalogClient.get_item");
+  assert.ok(bySpan.size === docs.length);
+
+  const lines = writeStitched(runs);
+  assert.match(lines.at(-1), /^3 API hits\./);
+  const src = fs.readFileSync(path.join(runs, fs.readdirSync(runs).find((f) => f.endsWith(".mmd"))), "utf8");
+  assert.match(src, /^%% Recorded by Untangle across 3 services \(catalog, client, inventory\)/);
+  assert.match(src, /client__client_py->>inventory: Inventory\/Reserve \(gRPC\)\n\s+inventory->>inventory__Inventory: reserve\(/);
+  assert.match(src, /inventory__CatalogClient->>catalog: Catalog\/GetItem \(gRPC\)/);
+  assert.match(src, /catalog--xinventory__CatalogClient: NOT_FOUND: no item sku-404 · /);
+  assert.match(src, /inventory--xclient__client_py: NOT_FOUND: no item sku-404 · /);
+  assert.match(src, /client__client_py->>inventory: Inventory\/WatchStock \(gRPC, server stream\)/);
+  assert.match(src, new RegExp(`%% code: \\d+ inventory/server\\.py:${line} return await self\\.get_item_rpc`));
+});
+
+test("gRPC: all four call shapes, on a sync and an asyncio server, called by sync and asyncio clients", { skip: !hasGrpc && "grpcio isn't installed", timeout: 60000 }, async () => {
+  const dir = path.join(root, "test/grpc-shapes");
+  for (const mode of ["sync", "aio"]) {
+    const runs = fs.mkdtempSync(path.join(os.tmpdir(), `untangle-grpc-${mode}-`));
+    const port = String(freePort());
+    const server = runPy(py, ["--requests", "--runs", runs, "--service", "shapes", "server.py", mode, port], { cwd: dir, stdio: ["ignore", "pipe", "pipe"] });
+    let client;
+    try {
+      await waitForLine(server, "listening");
+      client = await runToEnd(runPy(py, ["--out", path.join(runs, "client.out"), "--service", "caller", "client.py", port, mode], { cwd: dir, stdio: ["ignore", "pipe", "pipe"] }));
+    } finally {
+      await stopAll([server]);
+    }
+    assert.equal(client.code, 0);
+    const expected = [{ n: 2 }, [0, 2, 4], { n: 6 }, [10, 12]];
+    assert.deepEqual(JSON.parse(client.out).slice(0, 4), expected, `${mode}: the program's results are unchanged`);
+    const run = JSON.parse(fs.readFileSync(path.join(runs, "client.out"), "utf8"));
+    const last = mode === "aio" ? ["INVALID_ARGUMENT", "negative"] : ["OK", undefined];
+    assert.deepEqual(run.hops.map((h) => [h.path.split("/").pop(), h.streaming || null, h.status, h.detail]), [
+      ["One", null, "OK", undefined], ["Many", "server stream", "OK", undefined], ["Total", "client stream", "OK", undefined],
+      ["Echo", "bidi stream", "OK", undefined], ["One", null, ...last]], `${mode} client`);
+    const docs = fs.readdirSync(runs).filter((f) => f.endsWith(".json")).map((f) => JSON.parse(fs.readFileSync(path.join(runs, f), "utf8")));
+    const byParent = new Map(docs.map((d) => [d.parentSpan, d]));
+    const served = run.hops.map((h) => byParent.get(h.span));
+    assert.ok(served.every(Boolean), `${mode}: every call was recorded by the server, continuing the client's trace`);
+    const doubles = served.map((d) => d.calls.filter((c) => c.qualname === "double").length);
+    assert.deepEqual(doubles.slice(0, 4), [1, 3, 2, 2], `${mode}: each recording has the calls made while serving it, streams included`);
+    assert.deepEqual(served.map((d) => d.request.status), ["OK", "OK", "OK", "OK", last[0]]);
+  }
+});
+
+test("gRPC recordings are labelled by method and status, and a non-OK status counts as failed", () => {
+  const catalog = rec("catalog", "s1", null, { method: "GRPC", path: "/shop.Catalog/GetItem", status: "NOT_FOUND", error: "no item x" }, [
+    c(1, null, { name: "get_item", cls: "Catalog", qualname: "Catalog.get_item", error: "context.abort NOT_FOUND: no item x" }),
+  ], [{ span: "h1", kind: "grpc", method: "GRPC", host: "prices:50051", path: "/prices.v1.Prices/Watch", streaming: "server stream", caller: 1, at: 1, end: 3, status: "UNAVAILABLE", detail: "connection refused" }]);
+  const [r] = stitchRecordings([catalog]);
+  assert.equal(r.name, "001-GRPC-shop-Catalog-GetItem");
+  assert.match(r.source, /title gRPC shop\.Catalog\/GetItem/);
+  assert.match(r.source, /Client->>catalog: Catalog\/GetItem \(gRPC\)/);
+  assert.match(r.source, /catalog__Catalog->>prices_50051: Prices\/Watch \(gRPC, server stream\)\n\s+prices_50051--xcatalog__Catalog: UNAVAILABLE: connection refused · 2\.0 ms/);
+  assert.match(r.source, /catalog--xClient: NOT_FOUND: no item x · 20 ms/);
+  assert.equal(r.stats.errors, 3, "the call to prices, the handler and the reply to the client");
+});

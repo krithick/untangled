@@ -56,9 +56,10 @@ Runs a Python program and records which of its functions call which: arguments, 
 exceptions and the line of code for each step. The recording becomes a sequence diagram; step through
 it with Walkthrough to follow the code like a debugger. Only code inside the current folder is recorded.
 
---requests is for servers (Flask, Django and other WSGI apps, or http.server): each incoming request is
-recorded on its own, in every thread. Start each of your services this way with the same --runs folder;
-calls between them carry a traceparent header, so \`untangled runs\` can follow one API hit through all of them.
+--requests is for servers (FastAPI and other ASGI apps, Flask, Django and other WSGI apps, http.server, gRPC
+servers, Kafka consumers): each incoming request, gRPC call or message is recorded on its own, in every thread.
+Start each of your services this way with the same --runs folder; calls between them carry a traceparent
+header, so \`untangled runs\` can follow one API hit through all of them.
 Stop a server with Ctrl+C. Secrets (password, token, api_key... arguments and dict keys) are never recorded.
 
 Examples:

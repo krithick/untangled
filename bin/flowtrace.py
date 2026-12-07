@@ -27,6 +27,9 @@ hop. With --requests, each message a consumer receives becomes its own recording
 consumer asks for the next one, continuing the trace that published it (install_kafka_hooks). `untangled runs` then joins the
 recordings of one trace, from every service, into one diagram (stitchRecordings in public/js/trace.js).
 
+gRPC (grpcio, sync and grpc.aio). Channels add traceparent to each call's metadata and record a "grpc" hop with
+its status code; with --requests, every call a grpc server handles is its own recording (install_grpc_hooks).
+
 asyncio (FastAPI, Starlette, any ASGI app under uvicorn). Requests are told apart with a context variable, as
 each runs in its own task; who called whom comes from the frame chain, which follows awaits; a coroutine run in
 its own task (asyncio.gather, create_task) is attached to the call that created it; and a request ends when its
@@ -104,9 +107,15 @@ def short(value):
 def describe_error(exc_type, exc):
     """ "CardDeclined: insufficient funds", from the exception's message rather than its repr."""
     try:
-        message = str(exc)
+        code, details = getattr(exc, "code", None), getattr(exc, "details", None)
+        if callable(code) and callable(details) and type(exc).__name__.endswith("RpcError"):  # grpc: its status
+            code = code()
+            message = "%s %s" % (getattr(code, "name", code), details() or "")
+        else:
+            message = str(exc)
     except Exception:
         message = ""
+    message = " ".join(message.split())
     message = message if len(message) <= 80 else message[:77] + "..."
     return "%s: %s" % (exc_type.__name__, message) if message else exc_type.__name__
 
@@ -123,7 +132,7 @@ class Request:
     """One recording: an incoming HTTP request (--requests), or the whole run."""
 
     def __init__(self, kind, frame=None):
-        self.kind = kind                  # "run", "wsgi", "http.server" or "asgi"
+        self.kind = kind                  # "run", "wsgi", "http.server", "asgi", "kafka" or "grpc"
         self.frame = frame                # the entry frame: a request ends when it returns (or, for asgi, when its task ends)
         self.root_rec = None              # set when that frame is the project's own function (an app in the project)
         self.calls, self.hops, self.frames = [], [], []
@@ -133,6 +142,7 @@ class Request:
         self.span = new_id(8)
         self.truncated = self.done = False
         self.messaging = None             # for a Kafka message: {system, topic, partition, offset, key, group, count}
+        self.status = self.error = None   # for a gRPC call: its status code ("OK", "NOT_FOUND"...) and what failed
 
     def fill(self, method, path, traceparent):
         self.method, self.path = method, path
@@ -181,6 +191,7 @@ class Recorder:
         self.run = None if requests else Request("run")
         self.frames = {}
         self.open_messages = set()  # Kafka message recordings still being processed (finished at exit)
+        self.stopped = False        # set at exit: threads still running (grpc's, a server's) must stop calling in
         self._inside = {}  # file name -> is it part of the project?
 
     # ---- helpers ----
@@ -217,8 +228,8 @@ class Recorder:
 
     def follow(self, frame, marker, req):
         self.frames[frame] = marker
-        if req is not None:
-            req.frames.append(frame)
+        if req is not None and frame.f_code.co_flags & GEN:
+            req.frames.append(frame)  # paused generators and coroutines, let go of when the request ends (others: on return)
         frame.f_trace_lines = False
         return self.local
 
@@ -264,7 +275,7 @@ class Recorder:
     def tracer(self, frame, event, arg):
         """Global trace function: Python calls it for every new frame, and again each time a generator or
         coroutine resumes (event "call")."""
-        if event != "call":
+        if event != "call" or self.stopped:
             return None
         known = self.frames.get(frame)
         if known is OUTSIDE:
@@ -293,10 +304,11 @@ class Recorder:
         name = code.co_name
         is_main = not self.requests and name == "<module>" and os.path.realpath(code.co_filename) == self.main_file
         parent = self.parent(frame.f_back)
+        from_task = False
         if parent is None:  # nothing up the frame chain: a coroutine in its own task (gather, create_task)?
             running = RUNNING.get()
             if running is not None and running[0] is req:
-                parent = running[1]
+                parent, from_task = running[1], isinstance(running[1], dict)
         # Skipped: imports running a module's top level, class bodies, and anything they call.
         # A class body, like a module, is code that isn't an optimized function (no CO_OPTIMIZED flag).
         if parent is SKIP or (name == "<module>" and not is_main) or (name != "<module>" and not code.co_flags & CO_OPTIMIZED):
@@ -306,14 +318,14 @@ class Recorder:
         if len(req.calls) >= self.max_calls:
             req.truncated = True
             return None
-        rec = self.record(frame, parent, is_main, req)
+        rec = self.record(frame, parent, is_main, req, from_task)
         rec["_parent"] = parent if isinstance(parent, dict) else None
         RUNNING.set((req, rec))
         if req.frame is frame:
             req.root_rec = rec
         return self.follow(frame, rec, req)
 
-    def record(self, frame, parent, is_main, req):
+    def record(self, frame, parent, is_main, req, from_task=False):
         code = frame.f_code
         caller = frame.f_back
         locs = frame.f_locals
@@ -339,10 +351,13 @@ class Recorder:
         }
         if code.co_flags & 0x80:
             rec["async"] = True
-        # the line that made the call: the nearest project frame up the chain (for a coroutine, the one awaiting it)
-        f = caller
-        while f is not None and not self.inside(f.f_code.co_filename):
-            f = f.f_back
+        # the line that made the call: the nearest project frame up the chain (for a coroutine, the one awaiting it);
+        # in a task of its own, the frame of the call that created the task, paused at that line
+        f = self.frame_of(parent) if from_task else None
+        if f is None:
+            f = caller
+            while f is not None and not self.inside(f.f_code.co_filename):
+                f = f.f_back
         if f is not None and (parent is not None or f is caller):
             rec["callFile"] = self.rel(f.f_code.co_filename)
             rec["callLine"] = f.f_lineno
@@ -353,6 +368,8 @@ class Recorder:
 
     def local(self, frame, event, arg):
         """Local trace function of a frame we follow: exceptions and returns (for a coroutine, also its pauses)."""
+        if self.stopped:
+            return None
         m = self.frames.get(frame)
         if event == "exception":
             if isinstance(m, dict) and not issubclass(arg[0], AWAIT_MACHINERY):
@@ -404,14 +421,12 @@ class Recorder:
             except Exception:
                 traceback.print_exc()
 
-    # ---- outgoing HTTP calls (see install_http_hooks) ----
-    def start_hop(self, method, host, path, set_header):
-        """An outgoing HTTP call: adds traceparent, notes who made it and from which line. Returns a handle or None."""
-        req = self.current()
-        if req is None or req.done:
-            return None
-        span = new_id(8)
-        set_header("traceparent", "00-%s-%s-01" % (req.trace_id(), span))
+    # ---- outgoing calls (see install_http_hooks, install_kafka_hooks, install_grpc_hooks) ----
+    def callsite(self, req):
+        """Who is making an outgoing call: the nearest recorded call up the stack, and the nearest frame in the
+        project (the line of your code). grpc.aio runs client interceptors in a task of their own, with no
+        project frames above them; there the call running when that task was created (RUNNING) is used, and
+        its frame, paused at the line that awaits the call."""
         f = sys._getframe(2)
         caller, line_frame = None, None
         while f is not None and (caller is None or line_frame is None):
@@ -421,13 +436,38 @@ class Recorder:
             if line_frame is None and self.inside(f.f_code.co_filename):
                 line_frame = f
             f = f.f_back
-        hop = {"span": span, "method": method, "host": host, "path": path or "/",
-               "caller": caller["id"] if caller else None, "at": req.since(time.perf_counter())}
+        if caller is None:
+            running = RUNNING.get()
+            if running is not None and running[0] is req and isinstance(running[1], dict):
+                caller = running[1]
+                # a project frame found above this task is whatever started the event loop (asyncio.run), not the call
+                line_frame = self.frame_of(caller) or line_frame
+        return caller, line_frame
+
+    def frame_of(self, rec):
+        return next((f for f, m in list(self.frames.items()) if m is rec), None)
+
+    def new_hop(self, req, fields):
+        caller, line_frame = self.callsite(req)
+        hop = dict(fields, caller=caller["id"] if caller else None, at=req.since(time.perf_counter()))
         if line_frame is not None:
             hop.update(callFile=self.rel(line_frame.f_code.co_filename), callLine=line_frame.f_lineno,
                        callCode=self.code_line(line_frame.f_code.co_filename, line_frame.f_lineno))
         req.hops.append(hop)
-        return req, hop
+        return hop
+
+    def start_hop(self, method, host, path, set_header, kind=None):
+        """An outgoing HTTP (or gRPC) call: adds traceparent, notes who made it and from which line. Returns a
+        handle for end_hop, or None."""
+        req = self.current()
+        if req is None or req.done:
+            return None
+        span = new_id(8)
+        set_header("traceparent", "00-%s-%s-01" % (req.trace_id(), span))
+        fields = {"span": span, "method": method, "host": host, "path": path or "/"}
+        if kind:
+            fields = dict(kind=kind, **fields)
+        return req, self.new_hop(req, fields)
 
     @staticmethod
     def end_hop(pending, status=None, error=None):
@@ -446,23 +486,10 @@ class Recorder:
         if req is None or req.done:
             return None
         span = new_id(8)
-        f = sys._getframe(2)
-        caller, line_frame = None, None
-        while f is not None and (caller is None or line_frame is None):
-            m = self.frames.get(f)
-            if caller is None and isinstance(m, dict):
-                caller = m
-            if line_frame is None and self.inside(f.f_code.co_filename):
-                line_frame = f
-            f = f.f_back
-        now = req.since(time.perf_counter())
-        hop = {"span": span, "kind": "kafka", "topic": str(topic), "caller": caller["id"] if caller else None, "at": now, "end": now}
+        hop = self.new_hop(req, {"span": span, "kind": "kafka", "topic": str(topic)})
+        hop["end"] = hop["at"]
         if key is not None:
             hop["key"] = key_text(key)
-        if line_frame is not None:
-            hop.update(callFile=self.rel(line_frame.f_code.co_filename), callLine=line_frame.f_lineno,
-                       callCode=self.code_line(line_frame.f_code.co_filename, line_frame.f_lineno))
-        req.hops.append(hop)
         return "00-%s-%s-01" % (req.trace_id(), span)
 
     def message_done(self, consumer):
@@ -496,6 +523,17 @@ class Recorder:
         self.open_messages.add(req)
         CURRENT.set(req)
 
+    @staticmethod
+    def request_doc(req):
+        if req.kind == "run":
+            return None
+        doc = {"method": req.method, "path": req.path}
+        if req.status is not None:
+            doc["status"] = req.status
+        if req.error:
+            doc["error"] = req.error
+        return doc
+
     def to_doc(self, req, command, end=None):
         end = end or time.perf_counter()
         for c in req.calls:  # milliseconds since the request (or run) started; anything still open ended now
@@ -506,7 +544,7 @@ class Recorder:
         return {"format": "untangle-code-trace", "version": 2, "language": "python", "python": sys.version.split()[0],
                 "service": self.service, "root": self.root, "command": command,
                 "trace": req.trace_id(), "span": req.span, "parentSpan": req.parent_span,
-                "request": {"method": req.method, "path": req.path} if req.kind != "run" else None,
+                "request": self.request_doc(req),
                 "startedAt": req.wall, "duration": req.since(end), "truncated": req.truncated,
                 "messaging": req.messaging, "hops": req.hops, "calls": req.calls}
 
@@ -801,6 +839,297 @@ def install_kafka_hooks(rec):
         pass
 
 
+def install_grpc_hooks(rec):
+    """gRPC (grpcio), if installed, through its own interceptor API, for sync and asyncio code alike:
+       - channels (grpc.insecure_channel, grpc.secure_channel and the grpc.aio ones) get a client interceptor that
+         adds a traceparent metadata entry and records a "grpc" hop: the method, the line of your code that made
+         the call, the status code and the timing. Generated stubs use these channels, so they are covered.
+       - servers (grpc.server, grpc.aio.server) get a server interceptor: with --requests, each call it handles
+         is recorded on its own, continuing the caller's trace, with the status the handler ended with.
+    All four call shapes (unary, server streaming, client streaming, bidirectional) are handled."""
+    try:
+        import grpc
+    except Exception:
+        return
+    import collections
+    import functools
+    import inspect
+    STREAMING = {"unary_unary": None, "unary_stream": "server stream", "stream_unary": "client stream", "stream_stream": "bidi stream"}
+
+    def text(value):
+        return value.decode("utf-8", "replace") if isinstance(value, (bytes, bytearray)) else str(value or "")
+
+    def code_name(code):
+        return getattr(code, "name", None) or str(code)
+
+    def with_entry(metadata, value):
+        return [tuple(p) for p in (metadata or ()) if tuple(p)[0] != "traceparent"] + [("traceparent", value)]
+
+    def begin(target, details, streaming):
+        """Records the hop; returns (handle for done, metadata to send instead, or None)."""
+        try:
+            sent = []
+            pending = rec.start_hop("GRPC", target, text(details.method), lambda k, v: sent.append(v), kind="grpc")
+            if not pending:
+                return None, None
+            if streaming:
+                pending[1]["streaming"] = streaming
+            return pending, with_entry(details.metadata, sent[0])
+        except Exception:
+            return None, None
+
+    def done(pending, code, details=None):
+        if pending:
+            rec.end_hop(pending, status=code_name(code) if code is not None else "OK")
+            if details and code is not None and code_name(code) != "OK":
+                pending[1]["detail"] = short(text(details)).strip("'\"")
+
+    # ---- client, sync ----
+    class Details(collections.namedtuple("Details", ("method", "timeout", "metadata", "credentials", "wait_for_ready", "compression")),
+                  grpc.ClientCallDetails):
+        pass
+
+    class ClientHook(grpc.UnaryUnaryClientInterceptor, grpc.UnaryStreamClientInterceptor,
+                     grpc.StreamUnaryClientInterceptor, grpc.StreamStreamClientInterceptor):
+        def __init__(self, target):
+            self.target = target
+
+        def call(self, continuation, details, request, streaming):
+            pending, metadata = begin(self.target, details, streaming)
+            if pending:
+                details = Details(details.method, details.timeout, metadata, details.credentials,
+                                  getattr(details, "wait_for_ready", None), getattr(details, "compression", None))
+            try:
+                call = continuation(details, request)
+            except BaseException as e:
+                rec.end_hop(pending, error=e)
+                raise
+            if pending:
+                try:  # runs at once for a finished unary call, or when a streaming call ends
+                    call.add_done_callback(lambda c: done(pending, c.code(), c.details()))
+                except Exception:
+                    done(pending, None)
+            return call
+
+        def intercept_unary_unary(self, continuation, client_call_details, request):
+            return self.call(continuation, client_call_details, request, None)
+
+        def intercept_unary_stream(self, continuation, client_call_details, request):
+            return self.call(continuation, client_call_details, request, STREAMING["unary_stream"])
+
+        def intercept_stream_unary(self, continuation, client_call_details, request_iterator):
+            return self.call(continuation, client_call_details, request_iterator, STREAMING["stream_unary"])
+
+        def intercept_stream_stream(self, continuation, client_call_details, request_iterator):
+            return self.call(continuation, client_call_details, request_iterator, STREAMING["stream_stream"])
+
+    def wrap_channel(orig):
+        @functools.wraps(orig)
+        def channel(target, *args, **kwargs):
+            ch = orig(target, *args, **kwargs)
+            try:
+                return grpc.intercept_channel(ch, ClientHook(text(target)))
+            except Exception:
+                return ch
+        return channel
+
+    def add_interceptor(orig, make, first=False):
+        """orig(..., interceptors=None, ...) with ours added to the list (servers: first, so it sees every call)."""
+        sig = inspect.signature(orig)
+
+        @functools.wraps(orig)
+        def wrapped(*args, **kwargs):
+            try:
+                bound = sig.bind(*args, **kwargs)
+                mine = make(bound.arguments)
+                given = list(bound.arguments.get("interceptors") or [])
+                bound.arguments["interceptors"] = mine + given if first else given + mine
+                args, kwargs = bound.args, bound.kwargs
+            except Exception:
+                pass
+            return orig(*args, **kwargs)
+        return wrapped
+
+    # ---- server, sync and asyncio ----
+    def start_request(method, traceparent):
+        req = Request("grpc")
+        req.fill("GRPC", method, traceparent)
+        return req, CURRENT.set(req)
+
+    def end_request(req, token, context, error):
+        try:
+            code = context.code()
+        except Exception:
+            code = None
+        if code is not None:
+            req.status = code_name(code)
+        elif error is None:
+            req.status = "OK"
+        else:
+            req.status = "CANCELLED" if isinstance(error, GeneratorExit) or type(error).__name__ == "CancelledError" else "UNKNOWN"
+        if req.status != "OK":
+            try:
+                detail = context.details()
+            except Exception:
+                detail = None
+            req.error = short(text(detail)).strip("'\"") if detail else (describe_error(type(error), error) if error is not None else None)
+            if code is not None:  # context.abort() raises a bare Exception (an AbortError in grpc.aio): say what it was
+                aborted = "context.abort %s%s" % (req.status, ": " + req.error if req.error else "")
+                for c in req.calls:
+                    if c.get("error") == "Exception" or str(c.get("error", "")).startswith("AbortError"):
+                        c["error"] = aborted
+        rec.finish(req)
+        try:
+            CURRENT.reset(token)
+        except Exception:
+            CURRENT.set(None)
+
+    def wrap_behavior(fn, method, traceparent, response_streaming):
+        if inspect.isasyncgenfunction(fn):
+            @functools.wraps(fn)
+            async def behavior(request, context):
+                req, token = start_request(method, traceparent)
+                error = None
+                try:
+                    async for item in fn(request, context):
+                        yield item
+                except BaseException as e:
+                    error = e
+                    raise
+                finally:
+                    end_request(req, token, context, error)
+        elif inspect.iscoroutinefunction(fn):
+            @functools.wraps(fn)
+            async def behavior(request, context):
+                req, token = start_request(method, traceparent)
+                error = None
+                try:
+                    return await fn(request, context)
+                except BaseException as e:
+                    error = e
+                    raise
+                finally:
+                    end_request(req, token, context, error)
+        elif response_streaming or inspect.isgeneratorfunction(fn):
+            @functools.wraps(fn)
+            def behavior(request, context):  # the server iterates it in the same thread, right after calling it
+                req, token = start_request(method, traceparent)
+                error = None
+                try:
+                    for item in fn(request, context) or ():
+                        yield item
+                except BaseException as e:
+                    error = e
+                    raise
+                finally:
+                    end_request(req, token, context, error)
+        else:
+            @functools.wraps(fn)
+            def behavior(request, context):
+                req, token = start_request(method, traceparent)
+                error = None
+                try:
+                    return fn(request, context)
+                except BaseException as e:
+                    error = e
+                    raise
+                finally:
+                    end_request(req, token, context, error)
+        return behavior
+
+    def wrap_handler(handler, call_details):
+        if handler is None or not rec.requests:
+            return handler
+        try:
+            method = text(call_details.method)
+            traceparent = header_value(call_details.invocation_metadata)
+            for field in STREAMING:
+                fn = getattr(handler, field, None)
+                if fn is not None:
+                    return handler._replace(**{field: wrap_behavior(fn, method, traceparent, handler.response_streaming)})
+        except Exception:
+            pass
+        return handler
+
+    class ServerHook(grpc.ServerInterceptor):
+        def intercept_service(self, continuation, handler_call_details):
+            return wrap_handler(continuation(handler_call_details), handler_call_details)
+
+    grpc.insecure_channel = wrap_channel(grpc.insecure_channel)
+    grpc.secure_channel = wrap_channel(grpc.secure_channel)
+    grpc.server = add_interceptor(grpc.server, lambda a: [ServerHook()], first=True)
+
+    # ---- asyncio (grpc.aio) ----
+    try:
+        import grpc.aio as aio
+    except Exception:
+        return
+
+    def aio_done(pending, call):
+        """call.code() is a coroutine; once the call has finished it completes without waiting."""
+        try:
+            results = []
+            for name in ("code", "details"):
+                coro = getattr(call, name)()
+                try:
+                    coro.send(None)
+                    coro.close()
+                    results.append(None)
+                except StopIteration as stop:
+                    results.append(stop.value)
+            done(pending, results[0], results[1])
+        except Exception:
+            done(pending, None)
+
+    class AioClientHook:
+        def __init__(self, target):
+            self.target = target
+
+        async def call(self, continuation, details, request, streaming):
+            pending, metadata = begin(self.target, details, streaming)
+            if pending:
+                details = details._replace(metadata=aio.Metadata(*metadata))
+            try:
+                call = await continuation(details, request)
+            except BaseException as e:
+                rec.end_hop(pending, error=e)
+                raise
+            if pending:
+                try:
+                    call.add_done_callback(lambda c: aio_done(pending, c))
+                except Exception:
+                    done(pending, None)
+            return call
+
+    # grpc.aio files each interceptor under one call type only, so there is one class per type
+    class AioUnaryUnary(AioClientHook, aio.UnaryUnaryClientInterceptor):
+        async def intercept_unary_unary(self, continuation, client_call_details, request):
+            return await self.call(continuation, client_call_details, request, None)
+
+    class AioUnaryStream(AioClientHook, aio.UnaryStreamClientInterceptor):
+        async def intercept_unary_stream(self, continuation, client_call_details, request):
+            return await self.call(continuation, client_call_details, request, STREAMING["unary_stream"])
+
+    class AioStreamUnary(AioClientHook, aio.StreamUnaryClientInterceptor):
+        async def intercept_stream_unary(self, continuation, client_call_details, request_iterator):
+            return await self.call(continuation, client_call_details, request_iterator, STREAMING["stream_unary"])
+
+    class AioStreamStream(AioClientHook, aio.StreamStreamClientInterceptor):
+        async def intercept_stream_stream(self, continuation, client_call_details, request_iterator):
+            return await self.call(continuation, client_call_details, request_iterator, STREAMING["stream_stream"])
+
+    def aio_hooks(target):
+        return [cls(text(target)) for cls in (AioUnaryUnary, AioUnaryStream, AioStreamUnary, AioStreamStream)]
+
+    class AioServerHook(aio.ServerInterceptor):
+        async def intercept_service(self, continuation, handler_call_details):
+            return wrap_handler(await continuation(handler_call_details), handler_call_details)
+
+    for name in ("insecure_channel", "secure_channel"):
+        setattr(aio, name, add_interceptor(getattr(aio, name), lambda a: aio_hooks(a.get("target"))))
+    aio.server = add_interceptor(aio.server, lambda a: [AioServerHook()], first=True)
+
+
 def write_json(path, doc):
     tmp = "%s.%d.tmp" % (path, os.getpid())
     with open(tmp, "w", encoding="utf-8") as f:
@@ -862,6 +1191,7 @@ def main(argv):
     rec = Recorder(opts.root, opts.max_calls, main_file, service, opts.requests, save_request)
     install_http_hooks(rec)
     install_kafka_hooks(rec)
+    install_grpc_hooks(rec)
     status, failure = 0, None
     threading.settrace(rec.tracer)
     sys.settrace(rec.tracer)
@@ -877,10 +1207,16 @@ def main(argv):
         status, failure = 1, "%s: %s" % (type(e).__name__, e)
         traceback.print_exc()
     finally:
+        rec.stopped = True
         sys.settrace(None)
         threading.settrace(None)
+        if hasattr(threading, "settrace_all_threads"):  # Python 3.12+: also threads that are still running
+            threading.settrace_all_threads(None)
         for req in list(rec.open_messages):  # the message being processed when the consumer stopped
             rec.finish(req)
+        rec.frames.clear()  # let go of paused coroutines and generators, so their objects are freed before shutdown
+        if rec.run is not None:
+            rec.run.frames = []
 
     if opts.requests:
         sys.stderr.write("untangled: %d request%s recorded in %s\n" % (count[0], "" if count[0] == 1 else "s", opts.runs))
