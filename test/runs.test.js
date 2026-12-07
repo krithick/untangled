@@ -430,10 +430,20 @@ test("Celery: each task sent is followed into the worker process that ran it, fa
   assert.equal(failed[0].request.error, "OutOfStock: no mug left");
   assert.equal(failed[0].calls.find((c) => c.qualname === "Warehouse.reserve").error, "OutOfStock: no mug left");
   assert.deepEqual(work.map((d) => d.request.status).sort(), ["FAILURE", "SUCCESS", "SUCCESS", "SUCCESS"]);
+  // the arguments each task was sent with, named after its parameters, as sent and as run; and what it returned
+  assert.deepEqual(api.hops.map((h) => h.args), [
+    [["order_id", "1001"], ["item", "'tea'"], ["qty", "2"]], [["order_id", "1001"], ["email", "'sam@example.com'"]],
+    [["order_id", "1002"], ["item", "'mug'"], ["qty", "5"]], [["order_id", "1002"], ["email", "'sam@example.com'"]]]);
+  for (const d of work) assert.deepEqual(d.messaging.args, api.hops.find((h) => h.span === d.parentSpan).args);
+  assert.deepEqual(work.map((d) => [d.messaging.task.split(".").pop(), d.messaging.args[0][1], d.messaging.result ?? null]).sort(),
+    [["reserve_stock", "1001", "8"], ["reserve_stock", "1002", null], ["send_receipt", "1001", "'sent'"], ["send_receipt", "1002", "'sent'"]]);
 
   const [r] = stitchRecordings(docs);
   assert.match(r.source, /api__send_py-\)celery__Celery_queue_: send task reserve_stock\n\s+celery__Celery_queue_-\)worker: run reserve_stock · [\d.]+ ms later\n\s+worker->>worker__tasks: reserve_stock\(order_id=1001, item='tea', qty=2\)/);
   assert.match(r.source, /worker--xcelery__Celery_queue_: FAILURE: OutOfStock: no mug left/);
+  assert.match(r.source, /worker-->>celery__Celery_queue_: SUCCESS · returns 8\n/);
+  assert.match(r.source, /%% sql: \d+ \{"k":"celery","q":"tasks\.reserve_stock","d":"sent","id":"[^"]+","queue":"celery","a":\[\["order_id","1001"\],\["item","'tea'"\],\["qty","2"\]\]\}/);
+  assert.match(r.source, /%% sql: \d+ \{"k":"celery","q":"tasks\.reserve_stock","d":"ran",[^\n]*"st":"FAILURE","e":"OutOfStock: no mug left"\}/);
   assert.match(r.source, /participant celery__Celery_queue_ as celery \(Celery queue\)/);
 });
 

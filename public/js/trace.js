@@ -379,11 +379,13 @@ function stitchTrace(group, opts) {
     const lag = publishedAt != null && c.startedAt != null ? c.startedAt - publishedAt : null;
     const later = lag != null && lag >= 0 ? ` · ${ms(lag)} later` : "";
     const q = c.request || {}, failed = m.system === "celery" && !!q.status && q.status !== "SUCCESS";
-    const n = { from, to: entry, arrow: "-)", quiet: !failed, error: failed, callAt: null, retAt: null,
+    const ran = m.system === "celery" && q.status === "SUCCESS" && m.result != null; // what the task returned
+    const n = { from, to: entry, arrow: "-)", quiet: !failed && !ran, error: failed, callAt: null, retAt: null,
       label: m.system === "celery" ? `run ${String(m.task || "task").split(".").pop()}${m.retries ? ` (retry ${m.retries})` : ""}${later}`
         : `consume${c.viaOutbox && m.topic ? ` from ${m.topic}` : ""}${m.count > 1 ? ` ${m.count} messages` : ""}${m.group ? ` (group ${m.group})` : ""}${later}`,
-      reply: failed ? `${q.status}${q.error ? `: ${q.error}` : ""}` : "",
+      reply: failed ? `${q.status}${q.error ? `: ${q.error}` : ""}` : ran ? `SUCCESS${m.result !== "None" ? ` · returns ${m.result.length > 50 ? m.result.slice(0, 49) + "…" : m.result}` : ""}` : "",
       kids: nodesOf(c, entry) };
+    if (m.system === "celery" && (m.args || m.result != null || failed)) n.sql = celeryDetail({ ...m, state: q.status, error: q.error }, "ran");
     if (m.system === "kafka" && (m.payload || m.headers)) n.sql = kafkaDetail({ topic: m.topic, key: m.key, payload: m.payload, headers: m.headers, partition: m.partition, offset: m.offset, count: m.count }, "received");
     n.sig = `consume:${c.span}`;
     return n;
@@ -404,6 +406,7 @@ function stitchTrace(group, opts) {
         label: h.kind === "celery" ? `send task ${String(h.task || "task").split(".").pop()}` : `publish${h.key != null ? ` key=${h.key}` : ""}`, callAt: whereAt(rel(d, h.callFile), h.callLine, h.callCode),
         kids: (reached.get(h.span) || []).map((c) => consumeNode(c, to, publishedAt)) };
       if (h.kind === "kafka" && (h.payload || h.headers)) n.sql = kafkaDetail(h, "sent");
+      if (h.kind === "celery" && h.args) n.sql = celeryDetail(h, "sent");
       n.sig = `hop:${h.span}`;
       return n;
     }
@@ -559,6 +562,12 @@ function httpNode(h, from, to, callAt, kids = []) {
     ...(h.responseHeaders ? { sh: h.responseHeaders } : {}), ...(h.responseBody ? { sb: h.responseBody } : {}) };
   n.sig = `${from}>${to}:http:${h.method} ${h.path}:${callAt}`;
   return n;
+}
+/* A Celery task's details for the editor: the task, its id, queue and arguments; where it ran, its result or error. */
+function celeryDetail(t, dir) {
+  return { k: "celery", q: String(t.task || ""), d: dir, ...(t.id ? { id: t.id } : {}), ...(t.queue ? { queue: t.queue } : {}),
+    ...(t.args ? { a: t.args } : {}), ...(t.eta ? { eta: t.eta } : {}), ...(t.retries ? { retries: t.retries } : {}),
+    ...(t.state ? { st: t.state } : {}), ...(t.result != null ? { r: t.result } : {}), ...(t.error ? { e: t.error } : {}) };
 }
 /* A Kafka message's details for the editor: topic, key, headers and payload ("%% sql: N {k: "kafka", ...}"). */
 function kafkaDetail(m, dir) {

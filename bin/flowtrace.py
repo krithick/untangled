@@ -1910,6 +1910,16 @@ def install_celery_hooks(rec):
         return
     running = {}  # task id -> (request, context token)
 
+    def task_args(task, args, kwargs):
+        """[[name, value], ...]: named after the task function's parameters, secret-looking ones hidden."""
+        args, kwargs = list(args or ()), dict(kwargs or {})
+        try:
+            import inspect
+            items = list(inspect.signature(task.run).bind_partial(*args, **kwargs).arguments.items())
+        except Exception:
+            items = [("arg%d" % i, a) for i, a in enumerate(args)] + list(kwargs.items())
+        return [[n, "<hidden>" if SECRET.search(n) else var_text(v)] for n, v in items]
+
     def published(sender=None, headers=None, body=None, routing_key=None, **kw):
         try:
             req = rec.current()
@@ -1923,6 +1933,19 @@ def install_celery_hooks(rec):
             if task_id:
                 hop["id"] = str(task_id)
             headers["traceparent"] = "00-%s-%s-01" % (req.trace_id(), span)
+            if BODIES:  # what it was sent with: the message body is (args, kwargs, embed), or a dict (protocol 1)
+                try:
+                    if isinstance(body, (tuple, list)) and len(body) >= 2:
+                        args, kwargs = body[0], body[1]
+                    else:
+                        args, kwargs = body.get("args"), body.get("kwargs")
+                    from celery import current_app
+                    hop["args"] = task_args(current_app.tasks.get(str(task)), args, kwargs)
+                except Exception:
+                    pass
+            for k in ("eta", "expires"):
+                if headers.get(k):
+                    hop[k] = str(headers[k])
         except Exception:
             pass
 
@@ -1940,6 +1963,11 @@ def install_celery_hooks(rec):
             info = getattr(r, "delivery_info", None) or {}
             req.messaging = {"system": "celery", "task": task.name, "id": str(task_id), "queue": info.get("routing_key"),
                              "retries": getattr(r, "retries", 0) or 0}
+            if BODIES:
+                try:
+                    req.messaging["args"] = task_args(task, kw.get("args"), kw.get("kwargs"))
+                except Exception:
+                    pass
             running[task_id] = (req, CURRENT.set(req))
         except Exception:
             pass
@@ -1955,6 +1983,11 @@ def install_celery_hooks(rec):
             return
         req, token = hit
         req.status = state or "SUCCESS"
+        if BODIES and req.status == "SUCCESS" and req.messaging is not None:
+            try:
+                req.messaging["result"] = var_text(kw.get("retval"))
+            except Exception:
+                pass
         rec.finish(req)
         try:
             CURRENT.reset(token)
