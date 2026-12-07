@@ -138,7 +138,8 @@ function drawHops() {
     if ((h.kind === "sql" && !h.outbox) || h.kind === "redis") { parts.push(sqlHtml(h)); continue; }
     const to = recs.filter((x) => hopSpans(h).includes(x.doc.parentSpan));
     if (h.outbox) { parts.push(sqlHtml(h).replace(/<\/div>$/, `${to.map((x) => `<br><button class="btn" data-go="${x.n}">Step into ${esc(recName(x))}</button>`).join("")}</div>`)); continue; }
-    parts.push(`<div class="hop">${esc(D.hopText(h))}${to.map((x) => `<br><button class="btn" data-go="${x.n}">Step into ${esc(recName(x))}</button>`).join("")}</div>`);
+    const outside = !to.length && (!h.kind || h.kind === "grpc") ? `<br><small>${esc([took(h), `${h.host || "That service"} wasn't recorded (an outside API, or a service not started with Untangle)`].filter(Boolean).join(" · "))}</small>` : "";
+    parts.push(`<div class="hop">${esc(D.hopText(h))}${outside}${to.map((x) => `<br><button class="btn" data-go="${x.n}">Step into ${esc(recName(x))}</button>`).join("")}</div>`);
   }
   // reached from another recording: a way back to the line that called it
   const from = recs.map((x) => ({ x, h: (x.doc.hops || []).find((h) => hopSpans(h).includes(cur.doc.parentSpan)) })).find((y) => y.h);
@@ -162,16 +163,17 @@ function sqlHtml(h) {
   const events = ((h.outbox && h.outbox.events) || []).map((e) => `<div class="event-row"><b>event ${esc(e.type || "?")}</b>${e.topic ? ` → ${esc(e.topic)}` : ""}${e.key ? ` · key ${esc(e.key)}` : ""}${e.payload ? `<pre>${esc(e.payload)}</pre>` : ""}</div>`).join("");
   return `<div class="hop sql">${events ? `<small>Written to the outbox table ${esc(h.outbox.table)}:</small>${events}` : ""}<small>${esc(facts)}</small><pre>${esc(String(h.statement || "").replace(SQL_BREAK, "\n  "))}</pre>${h.params ? `<small>Parameters: ${esc(h.params)}</small>` : ""}${h.error ? `<div class="bad">${esc(h.error)}</div>` : ""}</div>`;
 }
-/* Every query of this recording, in order: click one to go to the line that ran it. */
+/* Every query, Redis command and HTTP call of this recording, in order: click one to go to the line that made it. */
+const listed = (h) => h.kind === "sql" || h.kind === "redis" || !h.kind || h.kind === "grpc";
 function drawSql() {
-  const m = cur.m, list = (cur.doc.hops || []).filter((h) => h.kind === "sql" || h.kind === "redis");
+  const m = cur.m, list = (cur.doc.hops || []).filter(listed);
   $("sql-panel").hidden = !list.length;
   $("sql-count").textContent = `${list.length}${cur.doc.sqlSkipped ? ` (+${cur.doc.sqlSkipped} not kept)` : ""}`;
   $("sql").innerHTML = list.map((h, n) => `<li><button data-n="${n}" title="${esc(h.statement || "")}"><span class="m${h.error ? " bad" : ""}">${esc(D.hopText(h))}</span><small>${esc([h.rows != null ? `${h.rows} row${h.rows === 1 ? "" : "s"}` : "", took(h), h.callFile ? `${h.callFile}:${h.callLine}` : ""].filter(Boolean).join(" · "))}</small></button></li>`).join("");
   $("sql").querySelectorAll("button").forEach((b) => (b.onclick = () => go(D.stepOfHop(m, list[+b.dataset.n]))));
 }
 function markSql() {
-  const list = (cur.doc.hops || []).filter((h) => h.kind === "sql" || h.kind === "redis"), here = new Set(D.hopsAt(cur.m, idx));
+  const list = (cur.doc.hops || []).filter(listed), here = new Set(D.hopsAt(cur.m, idx));
   $("sql").querySelectorAll("button").forEach((b) => b.classList.toggle("on", here.has(list[+b.dataset.n])));
 }
 

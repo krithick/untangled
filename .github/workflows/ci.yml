@@ -14,7 +14,7 @@ jobs:
         with:
           python-version: "3.12"
       - name: Python packages for the FastAPI, Kafka and gRPC recording tests
-        run: pip install fastapi==0.115.6 uvicorn==0.32.1 httpx==0.28.1 aiokafka==0.12.0 kafka-python==2.3.3 confluent-kafka==2.6.1 grpcio==1.68.1 celery==5.4.0 kombu==5.4.2 sqlalchemy==2.0.36 aiosqlite==0.20.0 greenlet==3.1.1 redis==5.2.1 fakeredis==2.26.2
+        run: pip install fastapi==0.115.6 uvicorn==0.32.1 httpx==0.28.1 aiokafka==0.12.0 kafka-python==2.3.3 confluent-kafka==2.6.1 grpcio==1.68.1 celery==5.4.0 kombu==5.4.2 sqlalchemy==2.0.36 aiosqlite==0.20.0 greenlet==3.1.1 redis==5.2.1 fakeredis==2.26.2 requests==2.32.3 aiohttp==3.11.11
       - name: Python 3.14 for the attach test (sys.remote_exec)
         id: py314
         uses: actions/setup-python@v5

@@ -259,14 +259,18 @@ export function codeFlowToMermaid(doc, opts = {}) {
   const shown = [...names.values()].map((v) => v.name);
   for (const [k, v] of names) if (shown.filter((x) => x === v.name).length > 1) v.name = k.replace(/^__main__\./, `${script}.`); // same class name in two modules
 
-  const sqlBy = new Map(); // the queries each call ran (SQLAlchemy, Django), drawn as messages to the database
-  for (const h of doc.hops || []) if (h.kind === "sql" || h.kind === "redis") { const k = h.caller ?? null; if (!sqlBy.has(k)) sqlBy.set(k, []); sqlBy.get(k).push(h); }
-  for (const h of doc.hops || []) if (h.kind === "sql" || h.kind === "redis") { const [k, v] = storeOf(h); if (!names.has(k)) names.set(k, { name: v }); }
+  /* what each call sent out: queries (SQLAlchemy, Django), Redis commands and HTTP calls, as messages to the database,
+     the Redis server or the host */
+  const drawn = (h) => h.kind === "sql" || h.kind === "redis" || isHttp(h);
+  const whereTo = (h) => (isHttp(h) ? outsideOf(h) : storeOf(h));
+  const sqlBy = new Map();
+  for (const h of doc.hops || []) if (drawn(h)) { const k = h.caller ?? null; if (!sqlBy.has(k)) sqlBy.set(k, []); sqlBy.get(k).push(h); }
+  for (const h of doc.hops || []) if (drawn(h)) { const [k, v] = whereTo(h); if (!names.has(k)) names.set(k, { name: v }); }
   const tree = (c, from) => {
     const to = keyOf(c);
     const kidsOf = [...(kids.get(c.id) || []).map((k) => ({ t: k.start, n: () => tree(k, to) })),
-      ...(sqlBy.get(c.id) || []).map((h) => ({ t: h.at, n: () => { const at = whereAt(h.callFile, h.callLine, h.callCode), [k] = storeOf(h);
-        return h.outbox ? eventNodes(h, to, k, at) : [(h.kind === "redis" ? redisNode : sqlNode)(h, to, k, at)]; } }))]
+      ...(sqlBy.get(c.id) || []).map((h) => ({ t: h.at, n: () => { const at = whereAt(h.callFile, h.callLine, h.callCode), [k] = whereTo(h);
+        return isHttp(h) ? [httpNode(h, to, k, at)] : h.outbox ? eventNodes(h, to, k, at) : [(h.kind === "redis" ? redisNode : sqlNode)(h, to, k, at)]; } }))]
       .sort((a, b) => (a.t ?? 0) - (b.t ?? 0)).flatMap((x) => [].concat(x.n()));
     return callNode(c, from, to, kidsOf);
   };
@@ -402,16 +406,8 @@ function stitchTrace(group, opts) {
       return n;
     }
     const target = (reached.get(h.span) || [])[0];
-    const to = target ? name(svcKey(target.service || "service"), target.service || "service") : name(`ext|${h.host}`, h.host || "outside service");
-    const took = h.end != null && h.at != null ? ` · ${ms(h.end - h.at)}` : "";
-    const grpc = h.kind === "grpc"; // status is a gRPC code name ("OK", "NOT_FOUND"), not an HTTP number
-    const failed = !!h.error || (grpc ? !!h.status && h.status !== "OK" : h.status >= 500);
-    const label = grpc ? `${rpcName(h.path)} (gRPC${h.streaming ? `, ${h.streaming}` : ""})` : `${h.method} ${h.path}`;
-    const reply = h.error ? `failed: ${h.error}` : grpc && h.status ? `${h.status}${h.detail && h.status !== "OK" ? `: ${h.detail}` : ""}${took}`
-      : h.status ? `reply ${h.status}${took}` : `no reply${took}`;
-    const n = { from, to, label, reply,
-      error: failed, callAt: whereAt(rel(d, h.callFile), h.callLine, h.callCode), retAt: null, quiet: false,
-      kids: target ? nodesOf(target, to) : [] };
+    const to = target ? name(svcKey(target.service || "service"), target.service || "service") : name(...outsideOf(h));
+    const n = httpNode(h, from, to, whereAt(rel(d, h.callFile), h.callLine, h.callCode), target ? nodesOf(target, to) : []);
     n.sig = `hop:${h.span}`; // every hop is its own message, never folded into a loop
     return n;
   }
@@ -542,6 +538,26 @@ function redisNode(h, from, to, callAt) {
   n.sig = `${from}>${to}:redis:${h.command} ${h.args}:${callAt}`;
   return n;
 }
+/* An HTTP or gRPC call as a message: "POST /v1/charges" answered "reply 200 · 84 ms" (or "failed: ..."). Click it
+   for the whole URL. */
+function httpNode(h, from, to, callAt, kids = []) {
+  const took = h.end != null && h.at != null ? ` · ${ms(h.end - h.at)}` : "";
+  const grpc = h.kind === "grpc"; // status is a gRPC code name ("OK", "NOT_FOUND"), not an HTTP number
+  const failed = !!h.error || (grpc ? !!h.status && h.status !== "OK" : h.status >= 500);
+  const label = grpc ? `${rpcName(h.path)} (gRPC${h.streaming ? `, ${h.streaming}` : ""})` : `${h.method} ${shortPath(h.path)}`;
+  const reply = h.error ? `failed: ${h.error}` : grpc && h.status ? `${h.status}${h.detail && h.status !== "OK" ? `: ${h.detail}` : ""}${took}`
+    : h.status ? `reply ${h.status}${took}` : `no reply${took}`;
+  const n = { from, to, label, reply, error: failed, callAt, retAt: null, quiet: false, kids };
+  if (!grpc) n.sql = { k: "http", q: `${h.method} ${h.scheme ? `${h.scheme}://` : ""}${h.host || ""}${h.path || "/"}`,
+    ...(h.status != null ? { s: h.status } : {}), ...(h.end != null && h.at != null ? { ms: ms(h.end - h.at) } : {}), ...(h.error ? { e: h.error } : {}) };
+  n.sig = `${from}>${to}:http:${h.method} ${h.path}:${callAt}`;
+  return n;
+}
+/* The path without its query string, which the message's details show in full. */
+const shortPath = (p) => { const t = String(p || "/").split("?")[0]; return t.length > 60 ? t.slice(0, 59) + "…" : t; };
+/* A host nobody recorded (an outside API): [participant key, name]. */
+const outsideOf = (h) => [`ext|${h.host}`, h.host || "outside service"];
+const isHttp = (h) => !h.kind || h.kind === "grpc";
 /* Where a store call (SQL, outbox, Redis) goes: [participant key, name]. */
 const storeOf = (h) => (h.kind === "redis" ? [`redis|${h.db}`, h.db || "redis"] : h.outbox ? [`outbox|${h.db}|${h.outbox.table}`, outboxName(h)] : [`db|${dbName(h)}`, dbName(h)]);
 const outboxName = (h) => `${h.outbox.table} (${String(h.db || "database").split(" (")[0]})`;

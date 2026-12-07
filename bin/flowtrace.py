@@ -72,6 +72,7 @@ import threading
 import time
 import traceback
 import types
+import urllib.parse
 
 THIS = os.path.realpath(__file__)
 CO_OPTIMIZED = 0x0001  # set on functions, comprehensions and lambdas; not on module or class bodies
@@ -601,7 +602,7 @@ class Recorder:
         req.hops.append(hop)
         return hop
 
-    def start_hop(self, method, host, path, set_header, kind=None):
+    def start_hop(self, method, host, path, set_header, kind=None, scheme=None):
         """An outgoing HTTP (or gRPC) call: adds traceparent, notes who made it and from which line. Returns a
         handle for end_hop, or None."""
         req = self.current()
@@ -612,6 +613,8 @@ class Recorder:
         fields = {"span": span, "method": method, "host": host, "path": path or "/"}
         if kind:
             fields = dict(kind=kind, **fields)
+        if scheme:
+            fields["scheme"] = scheme
         return req, self.new_hop(req, fields)
 
     @staticmethod
@@ -699,20 +702,59 @@ class Recorder:
                 **({"steps": req.steps, "sources": req.sources, "stepsTruncated": req.steps_truncated} if self.lines else {})}
 
 
+# Query parameters whose values are hidden, besides secret-looking names: API keys (?key=), signatures, OAuth codes.
+QUERY_SECRETS = {"key", "sig", "code", "appid", "x-amz-credential"}
+DEFAULT_PORTS = {"http": 80, "https": 443}
+
+
+def hide_query(path):
+    """A request target with the values of secret-looking query parameters replaced: /v1/x?api_key=<hidden>&q=1"""
+    path = str(path or "/")
+    base, sep, query = path.partition("?")
+    if not sep:
+        return path
+    parts = []
+    for item in query.split("&"):
+        name, eq, value = item.partition("=")
+        bare = urllib.parse.unquote_plus(name)
+        parts.append("%s=<hidden>" % name if eq and value and (SECRET.search(bare) or bare.lower() in QUERY_SECRETS) else item)
+    return base + "?" + "&".join(parts)
+
+
+def http_where(scheme, host, port, target):
+    """(scheme, "host[:port]", path with secrets hidden) of a request. target may be a whole URL (a request sent
+    to a proxy); default ports are left out, and so is any user:password in it."""
+    if target and not target.startswith("/") and "://" in target:
+        u = urllib.parse.urlsplit(target)
+        scheme, host, port = u.scheme or scheme, u.hostname or host, u.port
+        target = (u.path or "/") + ("?" + u.query if u.query else "")
+    host = str(host or "").rsplit("@", 1)[-1]
+    if ":" in host and not host.startswith("["):
+        host = "[%s]" % host  # IPv6
+    shown = host + (":%s" % port if port and port != DEFAULT_PORTS.get(scheme) else "")
+    return scheme, shown, hide_query(target or "/")
+
+
 def install_http_hooks(rec):
     """Adds traceparent to outgoing HTTP calls and records each one as a hop:
        - http.client: HTTPS connections, urllib, requests and urllib3 all go through HTTPConnection.putrequest
-       - httpx (what FastAPI services usually use), sync and async, through its transports' handle_request"""
+       - httpx (what FastAPI services usually use, and SDKs such as OpenAI's), sync and async, through its
+         transports' handle_request
+       - aiohttp, through ClientSession._request"""
     conn_cls = http.client.HTTPConnection
     orig_put, orig_get = conn_cls.putrequest, conn_cls.getresponse
+    https_cls = getattr(http.client, "HTTPSConnection", None)
 
     def putrequest(self, method, url, *args, **kwargs):
         orig_put(self, method, url, *args, **kwargs)
         try:
-            port = getattr(self, "port", None)
-            host = "%s%s" % (self.host, ":%s" % port if port else "")
-            path = url if url.startswith("/") else (re.sub(r"^[a-z]+://[^/]+", "", url) or "/")
-            self._untangle = rec.start_hop(method, host, path, self.putheader)
+            scheme = "https" if https_cls is not None and isinstance(self, https_cls) else "http"
+            if getattr(self, "_tunnel_host", None):  # HTTPS through a proxy: the real host, not the proxy
+                host, port = self._tunnel_host, getattr(self, "_tunnel_port", None)
+            else:
+                host, port = self.host, getattr(self, "port", None)
+            scheme, host, path = http_where(scheme, host, port, url)
+            self._untangle = rec.start_hop(method, host, path, self.putheader, scheme=scheme)
         except Exception:
             self._untangle = None  # never break the program's own request
 
@@ -726,7 +768,17 @@ def install_http_hooks(rec):
         rec.end_hop(pending, status=resp.status)
         return resp
 
-    conn_cls.putrequest, conn_cls.getresponse = putrequest, getresponse
+    orig_end = conn_cls.endheaders
+
+    def endheaders(self, *args, **kwargs):
+        try:
+            return orig_end(self, *args, **kwargs)  # connects and sends: where a refused connection fails
+        except BaseException as e:
+            pending, self._untangle = getattr(self, "_untangle", None), None
+            rec.end_hop(pending, error=e)
+            raise
+
+    conn_cls.putrequest, conn_cls.getresponse, conn_cls.endheaders = putrequest, getresponse, endheaders
 
     try:
         import httpx
@@ -736,9 +788,9 @@ def install_http_hooks(rec):
     def begin(request):
         try:
             url = request.url
-            host = url.host + (":%s" % url.port if url.port else "")
             path = url.raw_path.decode("ascii", "replace") if isinstance(url.raw_path, bytes) else str(url.raw_path)
-            return rec.start_hop(request.method, host, path, lambda k, v: request.headers.__setitem__(k, v))
+            scheme, host, path = http_where(url.scheme, url.host, url.port, path)
+            return rec.start_hop(request.method, host, path, lambda k, v: request.headers.__setitem__(k, v), scheme=scheme)
         except Exception:
             return None
 
@@ -768,6 +820,47 @@ def install_http_hooks(rec):
 
     httpx.HTTPTransport.handle_request = handle_request
     httpx.AsyncHTTPTransport.handle_async_request = handle_async_request
+
+
+def install_aiohttp_hooks(rec):
+    """aiohttp's client: every request goes through ClientSession._request (session.get(), .post(), ...)."""
+    try:
+        import aiohttp
+        from multidict import CIMultiDict
+        from yarl import URL
+    except Exception:
+        return
+    cls = aiohttp.ClientSession
+    if getattr(cls._request, "_untangle", False):
+        return
+    orig = cls._request
+
+    async def _request(self, method, str_or_url, *args, **kwargs):
+        pending = None
+        try:
+            url = URL(str_or_url) if not isinstance(str_or_url, URL) else str_or_url
+            base = getattr(self, "_base_url", None)
+            if base is not None and not url.is_absolute():
+                url = base.join(url)
+            if kwargs.get("params"):
+                url = url.extend_query(kwargs["params"])
+            headers = CIMultiDict(kwargs.get("headers") or {})  # a copy: the caller's headers stay as they were
+            scheme, host, path = http_where(url.scheme, url.host, url.port, url.raw_path_qs)
+            pending = rec.start_hop(str(method).upper(), host, path, headers.__setitem__, scheme=scheme)
+            if pending is not None:
+                kwargs["headers"] = headers
+        except Exception:
+            pending = None
+        try:
+            resp = await orig(self, method, str_or_url, *args, **kwargs)
+        except BaseException as e:
+            rec.end_hop(pending, error=e)
+            raise
+        rec.end_hop(pending, status=resp.status)
+        return resp
+
+    _request._untangle = True
+    cls._request = _request
 
 
 def key_text(key):
@@ -1757,6 +1850,7 @@ def start_attached(o):
         rec = Recorder(root, o.get("max_calls") or 3000, None, service, True, save, bool(o.get("lines")), o.get("max_steps") or 20000)
         rec.host_root = o.get("host_root")
         install_http_hooks(rec)
+        install_aiohttp_hooks(rec)
         install_kafka_hooks(rec)
         install_grpc_hooks(rec)
         install_celery_hooks(rec)
@@ -1981,6 +2075,7 @@ def main(argv):
     rec = Recorder(opts.root, opts.max_calls, main_file, service, opts.requests, save_request, opts.lines, opts.max_steps)
     rec.host_root = opts.host_root
     install_http_hooks(rec)
+    install_aiohttp_hooks(rec)
     install_kafka_hooks(rec)
     install_grpc_hooks(rec)
     install_celery_hooks(rec)

@@ -387,7 +387,8 @@ const ISLANDS = "erDiagram\n" + ["A", "B", "C", "D", "E", "F"].map((p) => `  ${p
     assert.match(await page.textContent("#vars"), /amount\s*240/);
     assert.match(await page.textContent("#stack"), /PaymentsClient\.charge[\s\S]*checkout/);
     assert.match(await page.textContent("#sql"), /SQL INSERT INTO orders \(total\)[\s\S]*1 row · 0\.5 ms · app\.py:11/);
-    await page.click("#sql button"); // to the line that ran it
+    assert.match(await page.textContent("#sql"), /POST payments[^\s]*\/charge → 200/, "HTTP calls are listed too");
+    await page.click("#sql button:has-text('SQL')"); // to the line that ran it
     assert.equal(await page.textContent("#pos"), "step 1 of 4");
     assert.match(await page.textContent("#hops"), /orders \(postgresql\) · 1 row[\s\S]*INSERT INTO orders \(total\)\s+VALUES[\s\S]*Parameters: \{'total': 240\}/);
     await page.keyboard.press("ArrowRight");

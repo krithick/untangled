@@ -220,6 +220,35 @@ test("Redis: commands and pipelines are recorded on the line that ran them, sess
   assert.match(source, /redis__cache_6379_0_--xcache_py: failed: ResponseError/);
 });
 
+/* Calls to outside APIs: urllib, requests, httpx (sync and async) and aiohttp, against a stand-in API in its own
+   process. Each is a message to the host, with secret query values hidden, and a refused connection is an error. */
+const hasHttpLibs = python && spawnSync(py, ["-c", "import requests, httpx, aiohttp"]).status === 0;
+test("HTTP: calls to outside APIs from every client library, with secret query values hidden", { skip: !hasHttpLibs && "requests, httpx and aiohttp aren't installed", timeout: 30000 }, async () => {
+  const dir = tmp("http");
+  for (const f of ["api.py", "client.py"]) fs.copyFileSync(path.join(root, "test/http", f), path.join(dir, f));
+  const out = path.join(dir, "run.json");
+  const r = spawnSync(py, [tracer, "--out", out, "--root", dir, "client.py"], { cwd: dir, encoding: "utf8" });
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /True 200 429 \(200, True\) down/); // the program worked as before, aiohttp's headers included
+  const doc = JSON.parse(fs.readFileSync(out, "utf8"));
+  const hops = doc.hops.map((h) => [h.method, h.host.replace(/:\d+$/, (p) => (p === ":9" ? p : ":PORT")), h.path, h.status ?? null, h.error ? h.error.split(":")[0] : null, h.callLine]);
+  assert.deepEqual(hops, [
+    ["GET", "localhost:PORT", "/v1/weather?q=Pune&appid=<hidden>&api_key=<hidden>", 200, null, 18], // urllib
+    ["POST", "localhost:PORT", "/v1/charges?token=<hidden>", 200, null, 24], // requests
+    ["GET", "localhost:PORT", "/v1/limited", 429, null, 27], // httpx
+    ["GET", "localhost:PORT", "/v1/geocode?city=Pune", 200, null, 32], // httpx async, base_url
+    ["GET", "localhost:PORT", "/v1/places?near=Pune&key=<hidden>", 200, null, 34], // aiohttp, params
+    ["GET", "localhost:9", "/v1/down", null, "NewConnectionError", 41],
+  ]);
+  assert.ok(doc.hops.every((h) => h.end != null && h.scheme === "http"));
+  assert.doesNotMatch(JSON.stringify(doc.hops.map((h) => h.path)), /s3cret|tok_123|AIza/); // (callCode is the source line itself)
+  const { codeFlowToMermaid } = await import("../public/js/trace.js");
+  const { source } = codeFlowToMermaid(doc);
+  assert.match(source, /Payments->>localhost_\d+: POST \/v1\/charges\n\s+localhost_\d+-->>Payments: reply 200 · /);
+  assert.match(source, /localhost_9--xclient_py: failed: NewConnectionError/);
+  assert.match(source, /%% sql: \d+ \{"k":"http","q":"POST http:\/\/localhost:\d+\/v1\/charges\?token=<hidden>","s":200,/);
+});
+
 /* Attaching needs a Python with sys.remote_exec (3.14+), and permission to attach (Linux: kernel.yama.ptrace_scope 0,
    or root). UNTANGLE_TEST_PY314 names one; otherwise python3.14, or the test Python itself, is tried. */
 const py314 = [process.env.UNTANGLE_TEST_PY314, "python3.14", py].find((p) => p && spawnSync(p, ["-c", "import sys; assert hasattr(sys, 'remote_exec')"]).status === 0);
