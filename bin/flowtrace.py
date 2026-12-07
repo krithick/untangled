@@ -177,6 +177,7 @@ class Request:
         self.truncated = self.done = False
         self.messaging = None             # Kafka: {system, topic, partition, offset, key, group, count}; Celery: {system, task, id, queue, retries}
         self.status = self.error = None   # gRPC: its status code ("OK", "NOT_FOUND"...); Celery: the task's state; and what failed
+        self.sql_count, self.sql_skipped = 0, 0  # SQL queries recorded as hops, and those past MAX_SQL
         self.steps = []                   # --lines: {c: call id, l: line, v?: changed variables, x?: raised, r?/p?: returned or paused}
         self.sources = {}                 # --lines: file -> {line: its text}, for the lines that ran
         self.steps_truncated = False
@@ -692,6 +693,7 @@ class Recorder:
                 "request": self.request_doc(req),
                 "startedAt": req.wall, "duration": req.since(end), "truncated": req.truncated,
                 "messaging": req.messaging, "hops": req.hops, "calls": req.calls,
+                **({"sqlSkipped": req.sql_skipped} if req.sql_skipped else {}),
                 **({"steps": req.steps, "sources": req.sources, "stepsTruncated": req.steps_truncated} if self.lines else {})}
 
 
@@ -981,6 +983,128 @@ def install_kafka_hooks(rec):
         Consumer.__name__ = Consumer.__qualname__ = "Consumer"
         Producer.__module__ = Consumer.__module__ = getattr(base_producer, "__module__", "confluent_kafka")
         confluent_kafka.Producer, confluent_kafka.Consumer = Producer, Consumer
+    except Exception:
+        pass
+
+
+MAX_SQL = 1000  # queries kept per request; more are counted (sqlSkipped)
+
+
+def sql_text(statement):
+    """A statement on one line, at most 4000 characters."""
+    text = " ".join(str(statement).split())
+    return text if len(text) <= 4000 else text[:3999] + "…"
+
+
+def sql_params(params, many=False):
+    """Query parameters as text, with values under secret-looking names hidden (as for variables)."""
+    try:
+        if many and isinstance(params, (list, tuple)):
+            return "%d rows, first: %s" % (len(params), var_text(params[0])) if params else "[]"
+        return var_text(params) if params not in (None, (), [], {}) else None
+    except Exception:
+        return "?"
+
+
+def start_sql(rec, db, statement, params, many=False):
+    """A query about to run: a "sql" hop {kind, db, statement, params} on the line of your code that ran it."""
+    req = rec.current()
+    if req is None or req.done:
+        return None
+    if req.sql_count >= MAX_SQL:
+        req.sql_skipped += 1
+        return None
+    req.sql_count += 1
+    hop = rec.new_hop(req, {"kind": "sql", "db": db, "statement": sql_text(statement)})
+    p = sql_params(params, many)
+    if p is not None:
+        hop["params"] = p
+    return req, hop
+
+
+def end_sql(pending, rows=None, error=None):
+    if pending:
+        req, hop = pending
+        hop["end"] = req.since(time.perf_counter())
+        if error is not None:
+            hop["error"] = describe_error(type(error), error)
+        elif isinstance(rows, int) and rows >= 0:
+            hop["rows"] = rows
+
+
+def install_sql_hooks(rec):
+    """SQL queries, from SQLAlchemy (any database and driver, sync or asyncio, Core or ORM: its engine events, on
+    every engine) and Django (CursorWrapper, which every query goes through)."""
+    try:
+        from sqlalchemy import event
+        from sqlalchemy.engine import Engine
+
+        def db_name(conn):
+            try:
+                url = conn.engine.url
+                return "%s (%s)" % (url.database or url.host or "database", conn.dialect.name)
+            except Exception:
+                return "database"
+
+        def named(parameters, context):
+            """Positional parameters (sqlite ?, asyncpg $1) with their names, so secret-looking ones are hidden."""
+            names = getattr(getattr(context, "compiled", None), "positiontup", None)
+            if names and isinstance(parameters, (tuple, list)) and len(names) == len(parameters) and not isinstance(parameters[0] if parameters else None, (tuple, list, dict)):
+                return dict(zip(names, parameters))
+            return parameters
+
+        def before(conn, cursor, statement, parameters, context, executemany):
+            try:
+                pending = start_sql(rec, db_name(conn), statement, parameters if executemany else named(parameters, context), executemany)
+                if pending and context is not None:
+                    context._untangle_sql = pending
+            except Exception:
+                pass
+
+        def after(conn, cursor, statement, parameters, context, executemany):
+            try:
+                pending = getattr(context, "_untangle_sql", None)
+                if pending:
+                    context._untangle_sql = None
+                    end_sql(pending, rows=getattr(cursor, "rowcount", None))
+            except Exception:
+                pass
+
+        def failed(ctx):
+            try:
+                context = ctx.execution_context
+                pending = getattr(context, "_untangle_sql", None)
+                if pending:
+                    context._untangle_sql = None
+                    end_sql(pending, error=ctx.original_exception)
+            except Exception:
+                pass
+
+        event.listen(Engine, "before_cursor_execute", before)
+        event.listen(Engine, "after_cursor_execute", after)
+        event.listen(Engine, "handle_error", failed)
+    except Exception:
+        pass
+    try:
+        from django.db.backends import utils as dj
+        original = dj.CursorWrapper._execute_with_wrappers
+
+        def execute(self, sql, params, many, executor):
+            try:
+                settings = self.db.settings_dict
+                name = "%s (%s)" % (settings.get("NAME") or self.db.alias, self.db.vendor)
+            except Exception:
+                name = "database"
+            pending = start_sql(rec, name, sql, params, many)
+            try:
+                result = original(self, sql, params, many, executor)
+            except BaseException as e:
+                end_sql(pending, error=e)
+                raise
+            end_sql(pending, rows=getattr(self.cursor, "rowcount", None))
+            return result
+
+        dj.CursorWrapper._execute_with_wrappers = execute
     except Exception:
         pass
 
@@ -1386,6 +1510,7 @@ def start_attached(o):
         install_kafka_hooks(rec)
         install_grpc_hooks(rec)
         install_celery_hooks(rec)
+        install_sql_hooks(rec)
         threading.settrace(rec.tracer)              # threads started from now on
         threading.settrace_all_threads(rec.tracer)  # and every thread already running (calls they make from now on)
         ATTACHED = rec
@@ -1608,6 +1733,7 @@ def main(argv):
     install_kafka_hooks(rec)
     install_grpc_hooks(rec)
     install_celery_hooks(rec)
+    install_sql_hooks(rec)
     if os.getpid() == 1:
         # The first process of a container ignores SIGTERM unless it handles it, so `docker compose stop` would wait
         # and then kill it. Exit cleanly instead (servers like uvicorn and celery put their own handler here, and

@@ -404,3 +404,27 @@ test("Celery: each task sent is followed into the worker process that ran it, fa
   assert.match(r.source, /worker--xcelery__Celery_queue_: FAILURE: OutOfStock: no mug left/);
   assert.match(r.source, /participant celery__Celery_queue_ as celery \(Celery queue\)/);
 });
+
+test("SQL queries are messages to their database, with the query, parameters and line kept for the editor", () => {
+  const sql = (at, statement, o = {}) => ({ kind: "sql", db: "time (postgresql)", statement, caller: 2, at, end: at + 1.5, callFile: "repo.py", callLine: 9, callCode: "conn.execute(q)", ...o });
+  const time = rec("time", "a1", null, { method: "POST", path: "/weeks/submit" }, [
+    c(1, null, { name: "submit", cls: "Weeks", qualname: "Weeks.submit", returns: "'ok'" }),
+    c(2, 1, { name: "entries", cls: "EntryRepo", qualname: "EntryRepo.entries", returns: "[]", callFile: "app.py", callLine: 4 }),
+  ], [
+    sql(2.1, "SELECT time_entries.id, time_entries.minutes FROM time_entries WHERE time_entries.week = %(week_1)s", { params: "{'week_1': 12}", rows: 3 }),
+    ...[3, 4, 5].map((t) => sql(t, "SELECT set_config(%(name)s, %(value)s, true)", { rows: 1 })),
+    sql(6, "UPDATE weeks SET state=%(state)s", { error: "UniqueViolation: duplicate key" }),
+  ]);
+  const [r] = stitchRecordings([time]);
+  const lines = r.source.split("\n").map((l) => l.trim());
+  assert.ok(lines.includes("participant time__postgresql_ as time (postgresql)"), r.source);
+  assert.ok(lines.includes("time__EntryRepo->>time__postgresql_: SELECT time_entries"));
+  assert.ok(lines.includes("time__postgresql_-->>time__EntryRepo: 3 rows · 1.5 ms"));
+  assert.ok(lines.includes("loop 3 times"), "the same query from the same line, three times in a row");
+  assert.ok(lines.includes("time__postgresql_--xtime__EntryRepo: failed: UniqueViolation: duplicate key"));
+  const meta = lines.filter((l) => l.startsWith("%% sql:")).map((l) => JSON.parse(l.replace(/^%% sql: \d+ /, "")));
+  assert.equal(meta[0].q, "SELECT time_entries.id, time_entries.minutes FROM time_entries WHERE time_entries.week = %(week_1)s");
+  assert.equal(meta[0].p, "{'week_1': 12}");
+  assert.equal(meta[0].rows, 3);
+  assert.equal(meta.at(-1).e, "UniqueViolation: duplicate key");
+});

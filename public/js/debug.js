@@ -50,6 +50,7 @@ function open(rec, at) {
   if (rec.doc.stepsTruncated) notes.push("Recording stopped early (too many steps; see --max-steps).");
   msg(notes.join(" "));
   drawCalls();
+  drawSql();
   go(Math.min(at, Math.max(0, n - 1)));
 }
 
@@ -126,6 +127,7 @@ function draw() {
   $("stack").innerHTML = stack.map((x, n) => `<li><button data-n="${n}" class="${n === frame ? "on" : ""}"><span class="m">${esc(x.call.qualname || x.call.name)}</span><small>${esc(x.call.file)}:${x.line ?? "?"}</small></button></li>`).join("");
   $("stack").querySelectorAll("button").forEach((b) => (b.onclick = () => { frame = +b.dataset.n; draw(); }));
   drawHops();
+  markSql();
   markCalls(stack);
   drawSource(f, ev, stack);
 }
@@ -133,6 +135,7 @@ function draw() {
 function drawHops() {
   const m = cur.m, hops = D.hopsAt(m, idx), parts = [];
   for (const h of hops) {
+    if (h.kind === "sql") { parts.push(sqlHtml(h)); continue; }
     const to = recs.filter((x) => x.doc.parentSpan === h.span);
     parts.push(`<div class="hop">${esc(D.hopText(h))}${to.map((x) => `<br><button class="btn" data-go="${x.n}">Step into ${esc(recName(x))}</button>`).join("")}</div>`);
   }
@@ -140,10 +143,30 @@ function drawHops() {
   const from = recs.map((x) => ({ x, h: (x.doc.hops || []).find((h) => h.span === cur.doc.parentSpan) })).find((y) => y.h);
   if (from && idx === 0) parts.push(`<div class="hop">Called by ${esc(from.x.doc.service || "service")}: ${esc(D.hopText(from.h))}<br><button class="btn" data-back="${from.x.n}">Go to the caller</button></div>`);
   $("hops-panel").hidden = !parts.length;
-  $("hops-title").textContent = hops.length ? "This line calls" : "Called by";
+  $("hops-title").textContent = !hops.length ? "Called by" : hops.every((h) => h.kind === "sql") ? "This line ran" : "This line calls";
   $("hops").innerHTML = parts.join("");
   $("hops").querySelectorAll("[data-go]").forEach((b) => (b.onclick = () => { trail.push({ rec: cur, at: idx }); open(recs[+b.dataset.go], 0); }));
   $("hops").querySelectorAll("[data-back]").forEach((b) => (b.onclick = () => { const x = recs[+b.dataset.back]; trail = []; open(x, D.stepOfHop(x.m, from.h)); }));
+}
+
+/* A query in full: the statement a clause a line, its parameters, rows, time, error. */
+const SQL_BREAK = /\s+(?=(?:FROM|WHERE|GROUP BY|ORDER BY|HAVING|LIMIT|OFFSET|RETURNING|VALUES|SET|ON CONFLICT|(?:LEFT |RIGHT |INNER |FULL |CROSS )?(?:OUTER )?JOIN|UNION(?: ALL)?)\b)/g;
+const took = (h) => (h.end != null && h.at != null ? `${(h.end - h.at).toFixed(h.end - h.at >= 10 ? 0 : 1)} ms` : "");
+function sqlHtml(h) {
+  const facts = [h.db, h.rows != null ? `${h.rows} row${h.rows === 1 ? "" : "s"}` : "", took(h)].filter(Boolean).join(" · ");
+  return `<div class="hop sql"><small>${esc(facts)}</small><pre>${esc(String(h.statement || "").replace(SQL_BREAK, "\n  "))}</pre>${h.params ? `<small>Parameters: ${esc(h.params)}</small>` : ""}${h.error ? `<div class="bad">${esc(h.error)}</div>` : ""}</div>`;
+}
+/* Every query of this recording, in order: click one to go to the line that ran it. */
+function drawSql() {
+  const m = cur.m, list = (cur.doc.hops || []).filter((h) => h.kind === "sql");
+  $("sql-panel").hidden = !list.length;
+  $("sql-count").textContent = `${list.length}${cur.doc.sqlSkipped ? ` (+${cur.doc.sqlSkipped} not kept)` : ""}`;
+  $("sql").innerHTML = list.map((h, n) => `<li><button data-n="${n}" title="${esc(h.statement || "")}"><span class="m${h.error ? " bad" : ""}">${esc(D.hopText(h))}</span><small>${esc([h.rows != null ? `${h.rows} row${h.rows === 1 ? "" : "s"}` : "", took(h), h.callFile ? `${h.callFile}:${h.callLine}` : ""].filter(Boolean).join(" · "))}</small></button></li>`).join("");
+  $("sql").querySelectorAll("button").forEach((b) => (b.onclick = () => go(D.stepOfHop(m, list[+b.dataset.n]))));
+}
+function markSql() {
+  const list = (cur.doc.hops || []).filter((h) => h.kind === "sql"), here = new Set(D.hopsAt(cur.m, idx));
+  $("sql").querySelectorAll("button").forEach((b) => b.classList.toggle("on", here.has(list[+b.dataset.n])));
 }
 
 function drawCalls() {
@@ -167,7 +190,7 @@ async function sourceOf(rec, file) {
   if (!srcCache.has(key)) {
     srcCache.set(key, (async () => {
       if (rec.base !== null) {
-        try { return { lines: (await api(`/api/source/${encodeURIComponent(rec.base ? `${rec.base}/${file}` : file)}`)).lines, full: true }; } catch { /* not here: use what was recorded */ }
+        try { const r = await api(`/api/source/${encodeURIComponent(rec.base ? `${rec.base}/${file}` : file)}`); return { lines: r.lines, full: true, abs: r.abs }; } catch { /* not here: use what was recorded */ }
       }
       const kept = rec.m.sources[file] || {}, max = Math.max(0, ...Object.keys(kept).map(Number));
       return { lines: Array.from({ length: max }, (_, n) => kept[n + 1] ?? null), full: false };
@@ -178,8 +201,11 @@ async function sourceOf(rec, file) {
 
 async function drawSource(f, ev, stack) {
   const rec = cur, file = f.call.file, line = f.line;
-  const { lines, full } = await sourceOf(rec, file);
+  const { lines, full, abs } = await sourceOf(rec, file);
   if (rec !== cur) return;
+  const ext = $("vscode"); // the same line in VS Code on this computer
+  ext.hidden = !abs;
+  if (abs) ext.href = `vscode://file/${String(abs).replace(/\\/g, "/").replace(/^\/+/, "")}:${line || 1}`;
   const box = $("src"), counts = rec.m.counts[file] || {};
   if (shownFile !== `${rec.n}|${file}`) {
     shownFile = `${rec.n}|${file}`;

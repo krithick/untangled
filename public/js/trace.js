@@ -259,7 +259,16 @@ export function codeFlowToMermaid(doc, opts = {}) {
   const shown = [...names.values()].map((v) => v.name);
   for (const [k, v] of names) if (shown.filter((x) => x === v.name).length > 1) v.name = k.replace(/^__main__\./, `${script}.`); // same class name in two modules
 
-  const tree = (c, from) => { const to = keyOf(c); return callNode(c, from, to, (kids.get(c.id) || []).map((k) => tree(k, to))); };
+  const sqlBy = new Map(); // the queries each call ran (SQLAlchemy, Django), drawn as messages to the database
+  for (const h of doc.hops || []) if (h.kind === "sql") { const k = h.caller ?? null; if (!sqlBy.has(k)) sqlBy.set(k, []); sqlBy.get(k).push(h); }
+  for (const h of doc.hops || []) if (h.kind === "sql" && !names.has(`db|${dbName(h)}`)) names.set(`db|${dbName(h)}`, { name: dbName(h) });
+  const tree = (c, from) => {
+    const to = keyOf(c);
+    const kidsOf = [...(kids.get(c.id) || []).map((k) => ({ t: k.start, n: () => tree(k, to) })),
+      ...(sqlBy.get(c.id) || []).map((h) => ({ t: h.at, n: () => sqlNode(h, to, `db|${dbName(h)}`, whereAt(h.callFile, h.callLine, h.callCode)) }))]
+      .sort((a, b) => (a.t ?? 0) - (b.t ?? 0)).map((x) => x.n());
+    return callNode(c, from, to, kidsOf);
+  };
   const top = [];
   for (const r of kids.get(null) || []) {
     if (r.name === "<script>") top.push(...(kids.get(r.id) || []).map((k) => tree(k, "__main__")));
@@ -351,6 +360,7 @@ function stitchTrace(group, opts) {
     return n;
   }
   function hopNode(d, h, from) {
+    if (h.kind === "sql") return sqlNode(h, from, name(`db|${dbName(h)}`, dbName(h)), whereAt(rel(d, h.callFile), h.callLine, h.callCode));
     if (h.kind === "kafka" || h.kind === "celery") {
       const to = h.kind === "celery" ? queueKey(h.queue || "celery") : topicKey(h.topic);
       const publishedAt = d.startedAt != null && h.at != null ? d.startedAt + h.at : null;
@@ -460,6 +470,33 @@ const argText = (c) => {
 };
 /* "/shop.Inventory/Reserve" → "Inventory/Reserve": a gRPC method without its package. */
 const rpcName = (path) => { const [svc, method] = String(path || "").replace(/^\//, "").split("/"); return method ? `${svc.split(".").pop()}/${method}` : svc || "?"; };
+/* A query in a few words: "SELECT tasks", "INSERT time_entries", "UPDATE tasks", "BEGIN". */
+export function sqlSummary(statement) {
+  const t = String(statement || "").trim().replace(/\s+/g, " ");
+  const verb = (t.match(/^\(?\s*(\w+)/) || [, "SQL"])[1].toUpperCase();
+  const name = "([\"`\\[]?[\\w.$]+[\"`\\]]?)";
+  const pick = (re) => { const m = t.match(re); return m ? m[1].replace(/["`[\]]/g, "") : ""; };
+  const table = verb === "SELECT" || verb === "WITH" ? pick(new RegExp(`\\bFROM\\s+${name}`, "i"))
+    : verb === "INSERT" ? pick(new RegExp(`\\bINTO\\s+${name}`, "i"))
+    : verb === "UPDATE" ? pick(new RegExp(`^UPDATE\\s+(?:ONLY\\s+)?${name}`, "i"))
+    : verb === "DELETE" ? pick(new RegExp(`\\bFROM\\s+${name}`, "i"))
+    : verb === "CREATE" || verb === "DROP" || verb === "ALTER" ? pick(new RegExp(`^\\w+\\s+(?:\\w+\\s+)*?(?:TABLE|INDEX|VIEW|SEQUENCE)\\s+(?:IF\\s+(?:NOT\\s+)?EXISTS\\s+)?${name}`, "i")) : "";
+  if (verb === "SELECT" && !table) { const f = t.match(/^SELECT\s+([\w.]+)\s*\(/i); return f ? `SELECT ${f[1]}()` : "SELECT"; }
+  return table ? `${verb} ${table.split(".").pop()}` : verb;
+}
+/* A query as a message to its database: "SELECT tasks", answered "3 rows · 2.1 ms". Identical queries from
+   the same line in a row fold into a loop. */
+function sqlNode(h, from, to, callAt) {
+  const took = h.end != null && h.at != null ? ` · ${ms(h.end - h.at)}` : "";
+  const label = sqlSummary(h.statement);
+  const n = { from, to, label, error: !!h.error, callAt, retAt: null, quiet: false, kids: [],
+    reply: h.error ? `failed: ${h.error}` : h.rows != null ? `${h.rows} row${h.rows === 1 ? "" : "s"}${took}` : `done${took}` };
+  n.sql = { q: h.statement || "", ...(h.params ? { p: h.params } : {}), ...(h.db ? { db: h.db } : {}), ...(h.rows != null ? { rows: h.rows } : {}),
+    ...(h.end != null && h.at != null ? { ms: ms(h.end - h.at) } : {}), ...(h.error ? { e: h.error } : {}) };
+  n.sig = `${from}>${to}:sql:${h.statement}:${callAt}`;
+  return n;
+}
+const dbName = (h) => `${h.db || "database"}`;
 const whereAt = (file, line, src) => (file && line ? `${file}:${line}${src ? " " + clean(src) : ""}` : null);
 /* A message for one recorded call: { from, to, label, reply, error, callAt, retAt, quiet (no reply line), kids, sig };
    arrow is optional ("->>" by default; Kafka uses "-)", an async message). */
@@ -492,6 +529,7 @@ function emitSequence(top, o) {
     const a = see(n.from), b = see(n.to);
     L.push(`${ind(d)}${a}${n.arrow || "->>"}${b}: ${lbl(n.label)}`);
     if (n.callAt) code.push(`%% code: ${msgs} ${n.callAt}`);
+    if (n.sql) code.push(`%% sql: ${msgs} ${JSON.stringify(n.sql)}`);
     msgs++;
     list(n.kids, d);
     if (n.error) errors++;

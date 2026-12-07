@@ -237,7 +237,7 @@ export function createLocalApp({ root, runs, services = null }) {
     const full = resolveFile(req.params.id, { source: true });
     if (!SOURCE.test(full)) fail(400, "Only source code files can be shown.");
     const { text } = readText(full);
-    res.json({ path: req.params.id, lines: text.replace(/\r\n/g, "\n").split("\n") });
+    res.json({ path: req.params.id, abs: full, lines: text.replace(/\r\n/g, "\n").split("\n") }); // abs: for "Open in VS Code"
   }));
   /* The "Recorded" page (/runs): requests and methods from the recordings folder, and diagrams of them. */
   const runsRel = path.relative(root, runs).split(path.sep).join("/");

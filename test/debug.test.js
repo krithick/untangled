@@ -162,6 +162,34 @@ test("your package installed into site-packages (pip install . in an image) is r
   assert.equal(doc.sources["services/shop/src/shop_service/logic.py"]["2"], "    total = qty * 3");
 });
 
+/* SQLAlchemy (CI installs it with aiosqlite and greenlet): every query, sync and asyncio, on the line of your code
+   that ran it, with named parameters (secrets hidden), rows and errors; drawn as messages to the database. */
+const hasSqlalchemy = python && spawnSync(py, ["-c", "import sqlalchemy, aiosqlite, greenlet"]).status === 0;
+test("SQL: SQLAlchemy queries are recorded on the line that ran them, with parameters, rows and errors", { skip: !hasSqlalchemy && "sqlalchemy, aiosqlite and greenlet aren't installed", timeout: 30000 }, async () => {
+  const dir = tmp("sql");
+  fs.copyFileSync(path.join(root, "test/sql/repo.py"), path.join(dir, "repo.py"));
+  const out = path.join(dir, "run.json");
+  const r = spawnSync(py, [tracer, "--out", out, "--lines", "--root", dir, "repo.py"], { cwd: dir, encoding: "utf8" });
+  assert.equal(r.status, 0, r.stderr);
+  const doc = JSON.parse(fs.readFileSync(out, "utf8"));
+  const sql = doc.hops.filter((h) => h.kind === "sql");
+  const find = (s) => sql.find((h) => h.statement.startsWith(s));
+  const insert = find("INSERT INTO users");
+  assert.equal(insert.db, "shop.db (sqlite)");
+  assert.equal(insert.params, "{'email': 'a@x', 'password_hash': '<hidden>'}", "positional parameters get their names, and secrets are hidden");
+  assert.equal(insert.rows, 1);
+  assert.equal(insert.callLine, 30);
+  assert.equal(doc.calls.find((c) => c.id === insert.caller).name, "make_user");
+  assert.ok(doc.steps[insert.step - 1] && doc.steps[insert.step - 1].l === 30, "the debugger shows it on line 30");
+  assert.equal(find("SELECT nope").error, "OperationalError: no such column: nope");
+  assert.equal(find("SELECT count(*)").callLine, 36, "an asyncio engine's query too");
+  const { codeFlowToMermaid } = await import("../public/js/trace.js");
+  const { source } = codeFlowToMermaid(doc);
+  assert.match(source, /participant shop_db__sqlite_ as shop\.db \(sqlite\)/);
+  assert.match(source, /repo_py->>shop_db__sqlite_: INSERT users/);
+  assert.match(source, /%% sql: \d+ \{"q":"INSERT INTO users \(email, password_hash\) VALUES \(\?, \?\)"/);
+});
+
 /* Attaching needs a Python with sys.remote_exec (3.14+), and permission to attach (Linux: kernel.yama.ptrace_scope 0,
    or root). UNTANGLE_TEST_PY314 names one; otherwise python3.14, or the test Python itself, is tried. */
 const py314 = [process.env.UNTANGLE_TEST_PY314, "python3.14", py].find((p) => p && spawnSync(p, ["-c", "import sys; assert hasattr(sys, 'remote_exec')"]).status === 0);

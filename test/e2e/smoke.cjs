@@ -334,6 +334,12 @@ const ISLANDS = "erDiagram\n" + ["A", "B", "C", "D", "E", "F"].map((p) => `  ${p
     await page.waitForFunction(() => document.querySelectorAll(".codebox .cl").length > 1, null, { timeout: 5000 });
     assert.equal(await page.textContent(".codebox .cl.cur"), "64                self.inventory.reserve(name, qty)", "the current line, with the lines around it from the file");
     assert.equal(await page.locator(".codebox .cl").count(), 9);
+    await page.click("#pane-inspect .code-open"); // the whole file, at that line
+    await page.waitForSelector("#fv-code .cl.cur");
+    assert.equal(await page.textContent("#fv-code .cl.cur"), "64                self.inventory.reserve(name, qty)");
+    assert.match(await page.getAttribute("#fv-ext", "href"), /^vscode:\/\/file\/.+shop\.py:64$/);
+    await page.keyboard.press("Escape");
+    assert.equal(await page.isHidden("#file-view"), true);
     await page.click("#t-walk");
     await page.click("#t-add"); // any edit saves; the code lines must survive it
     await page.waitForFunction(() => document.getElementById("save-status").textContent === "Saved to file", null, { timeout: 10000 });
@@ -348,7 +354,8 @@ const ISLANDS = "erDiagram\n" + ["A", "B", "C", "D", "E", "F"].map((p) => `  ${p
     const call = (id, parent, name, cls, o = {}) => ({ id, parent, module: "app", cls, name, qualname: cls ? `${cls}.${name}` : name, file: "app.py", line: id * 10, args: [], start: id, end: id + 2, ...o });
     fs.writeFileSync(path.join(runs, "c-orders.json"), JSON.stringify(rec("orders", "o1", null, { method: "POST", path: "/checkout" },
       [call(1, null, "checkout", null), call(2, 1, "charge", "PaymentsClient", { args: [["amount", "240"]], returns: "'paid'" })],
-      [{ span: "h1", method: "POST", host: "payments:80", path: "/charge", caller: 2, at: 3, end: 9, status: 200 }], now - 5000)));
+      [{ span: "h1", method: "POST", host: "payments:80", path: "/charge", caller: 2, at: 3, end: 9, status: 200 },
+        { kind: "sql", db: "orders (postgresql)", statement: "INSERT INTO orders (total) VALUES (%(total)s)", params: "{'total': 240}", rows: 1, caller: 1, at: 1.5, end: 2, callFile: "app.py", callLine: 11 }], now - 5000)));
     fs.writeFileSync(path.join(runs, "c-payments.json"), JSON.stringify(rec("payments", "p1", "h1", { method: "POST", path: "/charge" }, [call(1, null, "charge", "Charges", { returns: "'paid'" })], [], now - 4990)));
     await page.goto(L + "/"); await page.waitForSelector("#runs-link:not([hidden])");
     await Promise.all([page.waitForURL("**/runs"), page.click("#runs-link")]);
@@ -379,6 +386,11 @@ const ISLANDS = "erDiagram\n" + ["A", "B", "C", "D", "E", "F"].map((p) => `  ${p
     assert.match(await page.textContent("#now"), /PaymentsClient\.charge\(amount=240\)/);
     assert.match(await page.textContent("#vars"), /amount\s*240/);
     assert.match(await page.textContent("#stack"), /PaymentsClient\.charge[\s\S]*checkout/);
+    assert.match(await page.textContent("#sql"), /SQL INSERT INTO orders \(total\)[\s\S]*1 row · 0\.5 ms · app\.py:11/);
+    await page.click("#sql button"); // to the line that ran it
+    assert.equal(await page.textContent("#pos"), "step 1 of 4");
+    assert.match(await page.textContent("#hops"), /orders \(postgresql\) · 1 row[\s\S]*INSERT INTO orders \(total\)\s+VALUES[\s\S]*Parameters: \{'total': 240\}/);
+    await page.keyboard.press("ArrowRight");
     await page.waitForSelector("#hops-panel:not([hidden])");
     await page.click("#hops button:has-text('payments')");
     await page.waitForFunction(() => /payments/.test(document.getElementById("crumbs").textContent));
