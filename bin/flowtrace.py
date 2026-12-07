@@ -60,6 +60,7 @@ docs/ARCHITECTURE.md ("Recorded Python runs"). """
 import argparse
 import contextvars
 import http.client
+import io
 import itertools
 import json
 import linecache
@@ -73,6 +74,7 @@ import time
 import traceback
 import types
 import urllib.parse
+import zlib
 
 THIS = os.path.realpath(__file__)
 CO_OPTIMIZED = 0x0001  # set on functions, comprehensions and lambdas; not on module or class bodies
@@ -182,6 +184,7 @@ class Request:
         self.steps = []                   # --lines: {c: call id, l: line, v?: changed variables, x?: raised, r?/p?: returned or paused}
         self.sources = {}                 # --lines: file -> {line: its text}, for the lines that ran
         self.steps_truncated = False
+        self.bodies = None                # asgi: [request body tap, response body tap]
 
     def fill(self, method, path, traceparent):
         self.method, self.path = method, path
@@ -227,6 +230,7 @@ class Recorder:
         self.max_calls = max_calls
         self.lines = lines
         self.max_steps = max_steps
+        self.asgi_codes = {}  # code of the ASGI servers' receive and send -> "receive" or "send"
         self.main_file = os.path.realpath(main_file) if main_file else None
         self.service = service
         self.requests = requests
@@ -351,6 +355,51 @@ class Recorder:
         if task is not None:
             task.add_done_callback(lambda _t: self.finish(req))
 
+    def watch_asgi(self, frame, req):
+        """Notes the code of the receive and send the server passed in, so their calls can be seen (asgi_message)."""
+        try:
+            loc = frame.f_locals
+            headers = {}
+            for pair in (loc.get("scope") or {}).get("headers") or []:
+                headers[bytes(pair[0]).decode("latin-1").lower()] = bytes(pair[1]).decode("latin-1")
+            if BODIES:
+                req.bodies = [BodyTap(headers.get("content-type", ""), headers.get("content-encoding")), None]
+            for name in ("receive", "send"):
+                fn = loc.get(name)
+                code = getattr(getattr(fn, "__func__", fn), "__code__", None)
+                if code is not None and code not in self.asgi_codes:
+                    self.asgi_codes[code] = name
+        except Exception:
+            pass
+
+    def asgi_message(self, frame, which):
+        req = CURRENT.get()
+        if req is None or req.kind != "asgi" or req.done:
+            return None
+        if which == "send":
+            try:
+                msg = next((v for v in frame.f_locals.values() if isinstance(v, dict) and "type" in v), None)
+                kind = msg and msg.get("type")
+                if kind == "http.response.start":
+                    req.status = msg.get("status")
+                    if req.bodies is not None:
+                        h = {bytes(k).decode("latin-1").lower(): bytes(v).decode("latin-1") for k, v in msg.get("headers") or []}
+                        req.bodies[1] = BodyTap(h.get("content-type", ""), h.get("content-encoding"))
+                elif kind == "http.response.body" and req.bodies is not None and req.bodies[1] is not None:
+                    req.bodies[1].add(msg.get("body"))
+            except Exception:
+                pass
+            return None
+        if req.bodies is None:
+            return None
+
+        def returned(f, event, arg):  # receive() returns {"type": "http.request", "body": ..., "more_body": ...}
+            if event == "return" and isinstance(arg, dict) and arg.get("type") == "http.request":
+                req.bodies[0].add(arg.get("body"))
+            return returned
+        frame.f_trace_lines = False
+        return returned
+
     # ---- the trace functions ----
     def tracer(self, frame, event, arg):
         """Global trace function: Python calls it for every new frame, and again each time a generator or
@@ -372,8 +421,13 @@ class Recorder:
                 CURRENT.set(req)
                 if req.kind == "asgi":
                     self.watch_task(req)
+                    self.watch_asgi(frame, req)
                 if not self.inside(code.co_filename):
                     return self.follow(frame, req, req)  # the server's own frame
+        if self.asgi_codes:  # the server's receive or send: the request's body, the response's status and body
+            which = self.asgi_codes.get(code)
+            if which is not None:
+                return self.asgi_message(frame, which)
         if not self.inside(code.co_filename):
             return None
         req = self.current()
@@ -682,10 +736,16 @@ class Recorder:
             doc["status"] = req.status
         if req.error:
             doc["error"] = req.error
+        for tap, field in zip(req.bodies or (), ("requestBody", "responseBody")):
+            t = tap.text() if tap is not None else None
+            if t:
+                doc[field] = t
         return doc
 
     def to_doc(self, req, command, end=None):
         end = end or time.perf_counter()
+        for h in req.hops:
+            finish_bodies(h)
         for c in req.calls:  # milliseconds since the request (or run) started; anything still open ended now
             c.pop("_raised", None)
             c.pop("_parent", None)
@@ -735,6 +795,159 @@ def http_where(scheme, host, port, target):
     return scheme, shown, hide_query(target or "/")
 
 
+# Request and response bodies of HTTP calls (UNTANGLE_BODIES=0 turns them off): the first MAX_BODY_BYTES are kept,
+# and shown as text of at most MAX_BODY_TEXT characters, with values under secret-looking names hidden.
+BODIES = os.environ.get("UNTANGLE_BODIES", "1").strip().lower() not in ("0", "false", "no", "off")
+MAX_BODY_BYTES, MAX_BODY_TEXT = 64 * 1024, 4000
+_TEXT_TYPES = ("json", "xml", "x-www-form-urlencoded", "javascript", "graphql", "yaml", "csv", "x-ndjson")
+_JSON_PAIR = re.compile(r'"((?:[^"\\]|\\.)*)"(\s*:\s*)("(?:[^"\\]|\\.)*"?|[^,}\]\s]+)')
+_FORM_PAIR = re.compile(r"(?<![\w.-])([\w.-]+)=([^&\s]+)")
+
+
+class BodyTap:
+    """Collects the first MAX_BODY_BYTES of a body as it is sent or read."""
+    __slots__ = ("buf", "more", "kind", "encoding", "note")
+
+    def __init__(self, kind=None, encoding=None):
+        self.buf, self.more, self.kind, self.encoding, self.note = bytearray(), False, kind, encoding, None
+
+    def add(self, data):
+        if not data:
+            return
+        if isinstance(data, str):
+            data = data.encode("utf-8", "replace")
+        try:
+            data = memoryview(data).cast("B")
+        except Exception:
+            return
+        room = MAX_BODY_BYTES - len(self.buf)
+        if len(data) > room:
+            self.more = True
+        if room > 0:
+            self.buf += data[:room]
+
+    def text(self):
+        if self.note:
+            return self.note
+        return body_text(bytes(self.buf), self.kind, self.encoding, self.more) if self.buf else None
+
+
+def hide_secrets(value):
+    """A parsed JSON body with the values under secret-looking keys replaced."""
+    if isinstance(value, dict):
+        return {k: "<hidden>" if SECRET.search(k) else hide_secrets(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [hide_secrets(v) for v in value]
+    return value
+
+
+def hide_in_text(text):
+    """Text that isn't whole JSON (cut short, XML, plain): "name": value and name=value pairs with secret names hidden."""
+    text = _JSON_PAIR.sub(lambda m: '"%s"%s"<hidden>"' % (m.group(1), m.group(2)) if SECRET.search(m.group(1)) else m.group(0), text)
+    return _FORM_PAIR.sub(lambda m: "%s=<hidden>" % m.group(1) if SECRET.search(m.group(1)) or m.group(1).lower() in QUERY_SECRETS else m.group(0), text)
+
+
+def body_text(data, content_type=None, encoding=None, more=False):
+    """A body as text to show: JSON (secrets hidden), a form, other text, or "<1234 bytes, image/png>"."""
+    if not data:
+        return None
+    enc = str(encoding or "").lower().strip()
+    if enc in ("gzip", "x-gzip", "deflate"):
+        try:
+            d = zlib.decompressobj(31 if "gzip" in enc else 15)
+            data = d.decompress(data, MAX_BODY_BYTES)
+        except zlib.error:
+            try:
+                data = zlib.decompressobj(-15).decompress(data, MAX_BODY_BYTES)  # raw deflate
+            except zlib.error:
+                return "<%d bytes, %s>" % (len(data), enc)
+    elif enc and enc != "identity":
+        return "<%d bytes, %s-compressed>" % (len(data), enc)
+    ct = str(content_type or "").lower()
+    kind = ct.split(";")[0].strip()
+    if kind.startswith("multipart/"):
+        return "<%s, %d bytes>" % (kind, len(data))
+    sample = data[:512]
+    looks_text = b"\0" not in sample and (not kind or kind.startswith("text/") or any(t in kind for t in _TEXT_TYPES))
+    if not looks_text:
+        return "<%d bytes%s>" % (len(data), ", " + kind if kind else "")
+    charset = re.search(r"charset=([\w.-]+)", ct)
+    try:
+        text = data.decode(charset.group(1) if charset else "utf-8", "replace")
+    except LookupError:
+        text = data.decode("utf-8", "replace")
+    shown = None
+    if not more and ("json" in kind or (not kind and text.lstrip()[:1] in ("{", "["))):
+        try:
+            shown = json.dumps(hide_secrets(json.loads(text)), ensure_ascii=False)
+        except ValueError:
+            shown = None
+    if shown is None and "x-www-form-urlencoded" in kind:
+        shown = hide_query("?" + text)[1:]
+    if shown is None:
+        shown = hide_in_text(text)
+    if len(shown) > MAX_BODY_TEXT:
+        shown, more = shown[:MAX_BODY_TEXT], True
+    return shown + (" … (%d+ bytes, the rest not kept)" % len(data) if more else "")
+
+
+def body_taps(hop):
+    """The (request, response) taps of a hop, made on first use; None when bodies aren't recorded."""
+    if not BODIES or hop is None:
+        return None
+    taps = hop.get("_body")
+    if taps is None:
+        taps = hop["_body"] = [BodyTap(), None]
+    return taps
+
+
+def finish_bodies(hop):
+    """Turns a hop's taps into requestBody and responseBody text (when the recording is saved)."""
+    taps = hop.pop("_body", None)
+    if not taps:
+        return
+    for tap, field in zip(taps, ("requestBody", "responseBody")):
+        try:
+            t = tap.text() if tap is not None else None
+        except Exception:
+            t = None
+        if t:
+            hop[field] = t
+
+
+def tee_reads(obj, tap, names):
+    """Wraps obj's read methods (on the instance) so what is read also goes to tap; reads that call each other
+    count once."""
+    busy = [0]
+
+    def wrap(orig, into=False):
+        def reader(*args, **kwargs):
+            busy[0] += 1
+            try:
+                got = orig(*args, **kwargs)
+            finally:
+                busy[0] -= 1
+            if busy[0] == 0:
+                try:
+                    if into:
+                        if got:
+                            tap.add(memoryview(args[0])[:got])
+                    else:
+                        tap.add(got)
+                except Exception:
+                    pass
+            return got
+        return reader
+
+    for name in names:
+        orig = getattr(obj, name, None)
+        if orig is not None:
+            try:
+                setattr(obj, name, wrap(orig, into=name.startswith("readinto")))
+            except Exception:
+                pass
+
+
 def install_http_hooks(rec):
     """Adds traceparent to outgoing HTTP calls and records each one as a hop:
        - http.client: HTTPS connections, urllib, requests and urllib3 all go through HTTPConnection.putrequest
@@ -766,7 +979,38 @@ def install_http_hooks(rec):
             rec.end_hop(pending, error=e)
             raise
         rec.end_hop(pending, status=resp.status)
+        taps = body_taps(pending[1]) if pending else None
+        if taps is not None:
+            try:
+                taps[1] = BodyTap(resp.getheader("Content-Type"), resp.getheader("Content-Encoding"))
+                tee_reads(resp, taps[1], ("read", "read1", "readinto", "readline", "_safe_read"))
+            except Exception:
+                pass
         return resp
+
+    orig_send = conn_cls.send
+
+    def send(self, data):
+        pending = getattr(self, "_untangle", None)
+        if pending is not None:
+            try:
+                taps = body_taps(pending[1])
+                if taps is not None:
+                    out = taps[0]
+                    if hasattr(data, "read"):
+                        out.note = "<streamed from a file>"
+                    elif isinstance(data, (bytes, bytearray, memoryview)):
+                        body = bytes(data)
+                        if out.kind is None:  # the request line and headers come first, maybe with the body
+                            head, sep, body = body.partition(b"\r\n\r\n")
+                            fields = http.client.parse_headers(io.BytesIO(head.split(b"\r\n", 1)[-1] + b"\r\n\r\n"))
+                            out.kind, out.encoding = fields.get("Content-Type", ""), fields.get("Content-Encoding")
+                        out.add(body)
+            except Exception:
+                pass
+        return orig_send(self, data)
+
+    conn_cls.send = send
 
     orig_end = conn_cls.endheaders
 
@@ -794,28 +1038,74 @@ def install_http_hooks(rec):
         except Exception:
             return None
 
+    class TapStream(httpx.SyncByteStream):
+        def __init__(self, inner, tap):
+            self.inner, self.tap = inner, tap
+
+        def __iter__(self):
+            for chunk in self.inner:
+                self.tap.add(chunk)
+                yield chunk
+
+        def close(self):
+            self.inner.close()
+
+    class AsyncTapStream(httpx.AsyncByteStream):
+        def __init__(self, inner, tap):
+            self.inner, self.tap = inner, tap
+
+        async def __aiter__(self):
+            async for chunk in self.inner:
+                self.tap.add(chunk)
+                yield chunk
+
+        async def aclose(self):
+            await self.inner.aclose()
+
+    def request_body(pending, request):
+        taps = body_taps(pending[1]) if pending else None
+        if taps is not None:
+            try:
+                taps[0].kind, taps[0].encoding = request.headers.get("content-type", ""), request.headers.get("content-encoding")
+                taps[0].add(request.content)
+            except Exception:
+                taps[0].note = "<streamed>"  # a generator or file: not read here
+        return taps
+
+    def response_body(taps, resp, wrapper):
+        if taps is not None:
+            try:
+                taps[1] = BodyTap(resp.headers.get("content-type"), resp.headers.get("content-encoding"))
+                resp.stream = wrapper(resp.stream, taps[1])
+            except Exception:
+                pass
+
     sync_orig = httpx.HTTPTransport.handle_request
 
     def handle_request(self, request):
         pending = begin(request)
+        taps = request_body(pending, request)
         try:
             resp = sync_orig(self, request)
         except BaseException as e:
             rec.end_hop(pending, error=e)
             raise
         rec.end_hop(pending, status=resp.status_code)
+        response_body(taps, resp, TapStream)
         return resp
 
     async_orig = httpx.AsyncHTTPTransport.handle_async_request
 
     async def handle_async_request(self, request):
         pending = begin(request)
+        taps = request_body(pending, request)
         try:
             resp = await async_orig(self, request)
         except BaseException as e:
             rec.end_hop(pending, error=e)
             raise
         rec.end_hop(pending, status=resp.status_code)
+        response_body(taps, resp, AsyncTapStream)
         return resp
 
     httpx.HTTPTransport.handle_request = handle_request
@@ -851,12 +1141,42 @@ def install_aiohttp_hooks(rec):
                 kwargs["headers"] = headers
         except Exception:
             pending = None
+        taps = body_taps(pending[1]) if pending else None
+        if taps is not None:
+            try:
+                given = kwargs.get("headers") or {}
+                if kwargs.get("json") is not None:
+                    taps[0].kind = "application/json"
+                    taps[0].add(json.dumps(kwargs["json"], default=str))
+                elif isinstance(kwargs.get("data"), (bytes, bytearray, str)):
+                    taps[0].kind = given.get("Content-Type", "")
+                    taps[0].add(kwargs["data"])
+                elif isinstance(kwargs.get("data"), dict):
+                    taps[0].kind = "application/x-www-form-urlencoded"
+                    taps[0].add(urllib.parse.urlencode(kwargs["data"]))
+                elif kwargs.get("data") is not None:
+                    taps[0].note = "<streamed>"
+            except Exception:
+                pass
         try:
             resp = await orig(self, method, str_or_url, *args, **kwargs)
         except BaseException as e:
             rec.end_hop(pending, error=e)
             raise
         rec.end_hop(pending, status=resp.status)
+        if taps is not None:
+            try:
+                tap = taps[1] = BodyTap(resp.headers.get("Content-Type"))  # aiohttp has already decompressed it
+                read = resp.read
+
+                async def read_and_keep():
+                    body = await read()
+                    if not tap.buf:
+                        tap.add(body)
+                    return body
+                resp.read = read_and_keep  # json() and text() call it too
+            except Exception:
+                pass
         return resp
 
     _request._untangle = True

@@ -133,6 +133,13 @@ test("FastAPI: five concurrent checkouts stay separate, each linked to its own p
     assert.ok(charge, "the payments recording continues this request's trace");
     assert.equal(charge.trace, d.trace);
     assert.equal(charge.calls.find((c) => c.qualname === "CardNetwork.authorize").args[0][1], String(amount * 2), "and is the one that charged this amount");
+    // bodies, each request's own though five ran at once: the call out, and both ends of each request
+    assert.equal(d.hops[0].requestBody, `{"amount": ${amount * 2}}`);
+    assert.equal(charge.request.requestBody, `{"amount": ${amount * 2}}`);
+    assert.equal(charge.request.status, 200);
+    assert.equal(d.hops[0].responseBody, charge.request.responseBody);
+    assert.equal(d.request.status, 200);
+    assert.equal(JSON.parse(d.request.responseBody).payment.amount, amount * 2);
   }
   const health = docs.find((d) => d.request.path === "/health");
   assert.deepEqual(health.calls.map((c) => c.qualname), ["health"], "a sync endpoint, run in FastAPI's thread pool, is recorded");

@@ -221,9 +221,10 @@ test("Redis: commands and pipelines are recorded on the line that ran them, sess
 });
 
 /* Calls to outside APIs: urllib, requests, httpx (sync and async) and aiohttp, against a stand-in API in its own
-   process. Each is a message to the host, with secret query values hidden, and a refused connection is an error. */
+   process. Each is a message to the host with its request and response bodies (gzip undone, secrets hidden), secret
+   query values are hidden, and a refused connection is an error. */
 const hasHttpLibs = python && spawnSync(py, ["-c", "import requests, httpx, aiohttp"]).status === 0;
-test("HTTP: calls to outside APIs from every client library, with secret query values hidden", { skip: !hasHttpLibs && "requests, httpx and aiohttp aren't installed", timeout: 30000 }, async () => {
+test("HTTP: calls to outside APIs from every client library, with their bodies and secrets hidden", { skip: !hasHttpLibs && "requests, httpx and aiohttp aren't installed", timeout: 30000 }, async () => {
   const dir = tmp("http");
   for (const f of ["api.py", "client.py"]) fs.copyFileSync(path.join(root, "test/http", f), path.join(dir, f));
   const out = path.join(dir, "run.json");
@@ -237,16 +238,40 @@ test("HTTP: calls to outside APIs from every client library, with secret query v
     ["POST", "localhost:PORT", "/v1/charges?token=<hidden>", 200, null, 24], // requests
     ["GET", "localhost:PORT", "/v1/limited", 429, null, 27], // httpx
     ["GET", "localhost:PORT", "/v1/geocode?city=Pune", 200, null, 32], // httpx async, base_url
-    ["GET", "localhost:PORT", "/v1/places?near=Pune&key=<hidden>", 200, null, 34], // aiohttp, params
-    ["GET", "localhost:9", "/v1/down", null, "NewConnectionError", 41],
+    ["POST", "localhost:PORT", "/v1/places?near=Pune&key=<hidden>", 200, null, 34], // aiohttp, params
+    ["GET", "localhost:PORT", "/v1/logo", 200, null, 36],
+    ["GET", "localhost:9", "/v1/down", null, "NewConnectionError", 43],
   ]);
   assert.ok(doc.hops.every((h) => h.end != null && h.scheme === "http"));
-  assert.doesNotMatch(JSON.stringify(doc.hops.map((h) => h.path)), /s3cret|tok_123|AIza/); // (callCode is the source line itself)
+  const bodies = doc.hops.map((h) => [h.requestBody ?? null, (h.responseBody ?? "").replace(/"traceparent": "[^"]+"/, '"traceparent": "…"') || null]);
+  const answer = (got, ok = true) => `{"ok": ${ok}, "traceparent": "…", "access_token": "<hidden>", "got": ${got}}`;
+  assert.deepEqual(bodies, [
+    [null, answer(0)],
+    ['{"amount": 500, "card": {"last4": "4242", "password": "<hidden>"}}', answer(60)], // gzip, undone
+    [null, answer(0, false)],
+    [null, answer(0)],
+    ["q=cafe&client_secret=<hidden>", answer(23)],
+    [null, "<208 bytes, image/png>"],
+    [null, null],
+  ]);
+  assert.doesNotMatch(JSON.stringify(doc.hops.map((h) => [h.path, h.requestBody, h.responseBody])), /s3cret|tok_123|AIza|at_999|"pw"|"cs"/); // (callCode is the source line itself)
   const { codeFlowToMermaid } = await import("../public/js/trace.js");
   const { source } = codeFlowToMermaid(doc);
   assert.match(source, /Payments->>localhost_\d+: POST \/v1\/charges\n\s+localhost_\d+-->>Payments: reply 200 · /);
   assert.match(source, /localhost_9--xclient_py: failed: NewConnectionError/);
-  assert.match(source, /%% sql: \d+ \{"k":"http","q":"POST http:\/\/localhost:\d+\/v1\/charges\?token=<hidden>","s":200,/);
+  assert.match(source, /%% sql: \d+ \{"k":"http","q":"POST http:\/\/localhost:\d+\/v1\/charges\?token=<hidden>","s":200,"ms":"[^"]+","rb":"\{\\"amount\\": 500, /);
+});
+
+/* With UNTANGLE_BODIES=0 no body is kept. */
+test("HTTP: UNTANGLE_BODIES=0 keeps bodies out", { skip: !hasHttpLibs && "requests, httpx and aiohttp aren't installed", timeout: 30000 }, () => {
+  const dir = tmp("http-nobody");
+  for (const f of ["api.py", "client.py"]) fs.copyFileSync(path.join(root, "test/http", f), path.join(dir, f));
+  const out = path.join(dir, "run.json");
+  const r = spawnSync(py, [tracer, "--out", out, "--root", dir, "client.py"], { cwd: dir, encoding: "utf8", env: { ...process.env, UNTANGLE_BODIES: "0" } });
+  assert.equal(r.status, 0, r.stderr);
+  const doc = JSON.parse(fs.readFileSync(out, "utf8"));
+  assert.equal(doc.hops.length, 7);
+  assert.ok(doc.hops.every((h) => h.requestBody == null && h.responseBody == null && h._body == null));
 });
 
 /* Attaching needs a Python with sys.remote_exec (3.14+), and permission to attach (Linux: kernel.yama.ptrace_scope 0,

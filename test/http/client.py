@@ -21,7 +21,7 @@ class Weather:
 
 class Payments:
     def charge(self, amount):
-        return requests.post(BASE + "/v1/charges", json={"amount": amount}, params={"token": "tok_123"}).status_code
+        return requests.post(BASE + "/v1/charges", json={"amount": amount, "card": {"last4": "4242", "password": "pw"}}, params={"token": "tok_123"}).status_code
 
     def refund_soon(self):
         return httpx.get(BASE + "/v1/limited").status_code
@@ -31,8 +31,10 @@ async def geocode(city):
     async with httpx.AsyncClient(base_url=BASE) as c:
         a = (await c.get("/v1/geocode", params={"city": city})).status_code
     async with aiohttp.ClientSession() as s:
-        async with s.get(BASE + "/v1/places", params={"near": city, "key": "AIza"}, headers={"X-Client": "app"}) as r:
+        async with s.post(BASE + "/v1/places", params={"near": city, "key": "AIza"}, headers={"X-Client": "app"}, data={"q": "cafe", "client_secret": "cs"}) as r:
             body = await r.json()
+        async with s.get(BASE + "/v1/logo") as r:
+            await r.read()
     return a, body["traceparent"] is not None
 
 
