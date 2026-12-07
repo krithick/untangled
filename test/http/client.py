@@ -21,7 +21,8 @@ class Weather:
 
 class Payments:
     def charge(self, amount):
-        return requests.post(BASE + "/v1/charges", json={"amount": amount, "card": {"last4": "4242", "password": "pw"}}, params={"token": "tok_123"}).status_code
+        return requests.post(BASE + "/v1/charges", json={"amount": amount, "card": {"last4": "4242", "password": "pw"}}, params={"token": "tok_123"},
+                             headers={"Authorization": "Bearer sk_live_42", "Idempotency-Key": "order-7", "Cookie": "sid=abc"}).status_code
 
     def refund_soon(self):
         return httpx.get(BASE + "/v1/limited").status_code

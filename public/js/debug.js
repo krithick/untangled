@@ -139,13 +139,13 @@ function drawHops() {
     const to = recs.filter((x) => hopSpans(h).includes(x.doc.parentSpan));
     if (h.outbox) { parts.push(sqlHtml(h).replace(/<\/div>$/, `${to.map((x) => `<br><button class="btn" data-go="${x.n}">Step into ${esc(recName(x))}</button>`).join("")}</div>`)); continue; }
     const outside = !to.length && (!h.kind || h.kind === "grpc") ? `<br><small>${esc([took(h), `${h.host || "That service"} wasn't recorded (an outside API, or a service not started with Untangle)`].filter(Boolean).join(" · "))}</small>` : "";
-    parts.push(`<div class="hop${h.requestBody || h.responseBody ? " sql" : ""}">${esc(D.hopText(h))}${outside}${bodiesHtml(h)}${to.map((x) => `<br><button class="btn" data-go="${x.n}">Step into ${esc(recName(x))}</button>`).join("")}</div>`);
+    parts.push(`<div class="hop${hasHttpDetail(h) ? " sql" : ""}">${esc(D.hopText(h))}${outside}${bodiesHtml(h)}${to.map((x) => `<br><button class="btn" data-go="${x.n}">Step into ${esc(recName(x))}</button>`).join("")}</div>`);
   }
   // reached from another recording: a way back to the line that called it
   const from = recs.map((x) => ({ x, h: (x.doc.hops || []).find((h) => hopSpans(h).includes(cur.doc.parentSpan)) })).find((y) => y.h);
   if (from && idx === 0) parts.push(`<div class="hop">Called by ${esc(from.x.doc.service || "service")}: ${esc(D.hopText(from.h))}<br><button class="btn" data-back="${from.x.n}">Go to the caller</button></div>`);
   const q = cur.doc.request; // the request this recording answered, with its bodies, at the first step
-  if (q && idx === 0 && (q.requestBody || q.responseBody)) parts.push(`<div class="hop sql">${esc(`${q.method || ""} ${q.path || ""}${q.status != null ? ` → ${q.status}` : ""}`)}${bodiesHtml(q)}</div>`);
+  if (q && idx === 0 && hasHttpDetail(q)) parts.push(`<div class="hop sql">${esc(`${q.method || ""} ${q.path || ""}${q.status != null ? ` → ${q.status}` : ""}`)}${bodiesHtml(q)}</div>`);
   $("hops-panel").hidden = !parts.length;
   $("hops-title").textContent = !hops.length ? (from ? "Called by" : "The request") : hops.every((h) => h.kind === "sql" || h.kind === "redis") ? "This line ran" : "This line calls";
   $("hops").innerHTML = parts.join("");
@@ -155,8 +155,11 @@ function drawHops() {
 
 /* The request and response bodies of an HTTP call (JSON indented). */
 const pretty = (t) => { t = String(t); if (!/^\s*[[{]/.test(t)) return t; try { return JSON.stringify(JSON.parse(t), null, 2); } catch { return t; } };
-const bodiesHtml = (h) => (h.requestBody ? `<small>Request body</small><pre class="body">${esc(pretty(h.requestBody))}</pre>` : "")
-  + (h.responseBody ? `<small>Response body</small><pre class="body">${esc(pretty(h.responseBody))}</pre>` : "");
+const headersHtml = (title, list) => (Array.isArray(list) && list.length
+  ? `<details class="hdrs"><summary>${esc(title)} (${list.length})</summary><table>${list.map((p) => `<tr><th>${esc(p[0])}</th><td>${esc(p[1])}</td></tr>`).join("")}</table></details>` : "");
+const bodiesHtml = (h) => headersHtml("Request headers", h.requestHeaders) + (h.requestBody ? `<small>Request body</small><pre class="body">${esc(pretty(h.requestBody))}</pre>` : "")
+  + headersHtml("Response headers", h.responseHeaders) + (h.responseBody ? `<small>Response body</small><pre class="body">${esc(pretty(h.responseBody))}</pre>` : "");
+const hasHttpDetail = (h) => !!(h.requestBody || h.responseBody || h.requestHeaders || h.responseHeaders);
 /* A query in full: the statement a clause a line, its parameters, rows, time, error. */
 const SQL_BREAK = /\s+(?=(?:FROM|WHERE|GROUP BY|ORDER BY|HAVING|LIMIT|OFFSET|RETURNING|VALUES|SET|ON CONFLICT|(?:LEFT |RIGHT |INNER |FULL |CROSS )?(?:OUTER )?JOIN|UNION(?: ALL)?)\b)/g;
 const took = (h) => (h.end != null && h.at != null ? `${(h.end - h.at).toFixed(h.end - h.at >= 10 ? 0 : 1)} ms` : "");

@@ -16,6 +16,9 @@ class Api(BaseHTTPRequestHandler):
                                "access_token": "at_999", "got": len(sent)}).encode()
         self.send_response(status)
         self.send_header("Content-Type", kind)
+        if self.path.startswith("/v1/charges"):
+            self.send_header("Set-Cookie", "session=s_777; HttpOnly")
+            self.send_header("Request-Id", "req_1")
         if "gzip" in self.headers.get("Accept-Encoding", "") and kind == "application/json":
             body = gzip.compress(body)  # requests and httpx ask for it
             self.send_header("Content-Encoding", "gzip")

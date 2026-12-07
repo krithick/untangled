@@ -185,6 +185,7 @@ class Request:
         self.sources = {}                 # --lines: file -> {line: its text}, for the lines that ran
         self.steps_truncated = False
         self.bodies = None                # asgi: [request body tap, response body tap]
+        self.headers = None               # asgi: [request headers, response headers], as [[name, value], ...]
 
     def fill(self, method, path, traceparent):
         self.method, self.path = method, path
@@ -362,6 +363,8 @@ class Recorder:
             headers = {}
             for pair in (loc.get("scope") or {}).get("headers") or []:
                 headers[bytes(pair[0]).decode("latin-1").lower()] = bytes(pair[1]).decode("latin-1")
+            if HEADERS:
+                req.headers = [header_pairs((loc.get("scope") or {}).get("headers") or []), None]
             if BODIES:
                 req.bodies = [BodyTap(headers.get("content-type", ""), headers.get("content-encoding")), None]
             for name in ("receive", "send"):
@@ -382,6 +385,8 @@ class Recorder:
                 kind = msg and msg.get("type")
                 if kind == "http.response.start":
                     req.status = msg.get("status")
+                    if req.headers is not None:
+                        req.headers[1] = header_pairs(msg.get("headers") or [])
                     if req.bodies is not None:
                         h = {bytes(k).decode("latin-1").lower(): bytes(v).decode("latin-1") for k, v in msg.get("headers") or []}
                         req.bodies[1] = BodyTap(h.get("content-type", ""), h.get("content-encoding"))
@@ -736,6 +741,9 @@ class Recorder:
             doc["status"] = req.status
         if req.error:
             doc["error"] = req.error
+        for pairs, field in zip(req.headers or (), ("requestHeaders", "responseHeaders")):
+            if pairs:
+                doc[field] = pairs
         for tap, field in zip(req.bodies or (), ("requestBody", "responseBody")):
             t = tap.text() if tap is not None else None
             if t:
@@ -802,6 +810,30 @@ MAX_BODY_BYTES, MAX_BODY_TEXT = 64 * 1024, 4000
 _TEXT_TYPES = ("json", "xml", "x-www-form-urlencoded", "javascript", "graphql", "yaml", "csv", "x-ndjson")
 _JSON_PAIR = re.compile(r'"((?:[^"\\]|\\.)*)"(\s*:\s*)("(?:[^"\\]|\\.)*"?|[^,}\]\s]+)')
 _FORM_PAIR = re.compile(r"(?<![\w.-])([\w.-]+)=([^&\s]+)")
+
+
+# Headers of HTTP calls and requests (UNTANGLE_HEADERS=0 turns them off); values of secret-looking ones are hidden
+# (Authorization, Cookie, Set-Cookie, X-Api-Key...), keeping an Authorization header's scheme ("Bearer <hidden>").
+HEADERS = os.environ.get("UNTANGLE_HEADERS", "1").strip().lower() not in ("0", "false", "no", "off")
+MAX_HEADERS, MAX_HEADER_VALUE = 60, 300
+_AUTH_SCHEME = re.compile(r"^([A-Za-z][\w-]*)\s+\S")
+
+
+def header_pairs(items):
+    """[[name, value], ...] from (name, value) pairs (str or bytes), secrets hidden, at most MAX_HEADERS."""
+    out = []
+    for name, value in items:
+        name = name.decode("latin-1") if isinstance(name, (bytes, bytearray)) else str(name)
+        value = value.decode("latin-1") if isinstance(value, (bytes, bytearray)) else str(value)
+        if SECRET.search(name):
+            scheme = _AUTH_SCHEME.match(value) if name.lower() in ("authorization", "proxy-authorization") else None
+            value = (scheme.group(1) + " " if scheme else "") + "<hidden>"
+        elif len(value) > MAX_HEADER_VALUE:
+            value = value[:MAX_HEADER_VALUE - 1] + "…"
+        out.append([name, value])
+        if len(out) >= MAX_HEADERS:
+            break
+    return out
 
 
 class BodyTap:
@@ -968,6 +1000,7 @@ def install_http_hooks(rec):
                 host, port = self.host, getattr(self, "port", None)
             scheme, host, path = http_where(scheme, host, port, url)
             self._untangle = rec.start_hop(method, host, path, self.putheader, scheme=scheme)
+            self._untangle_head = False  # the request line and headers not sent yet
         except Exception:
             self._untangle = None  # never break the program's own request
 
@@ -979,6 +1012,11 @@ def install_http_hooks(rec):
             rec.end_hop(pending, error=e)
             raise
         rec.end_hop(pending, status=resp.status)
+        if pending and HEADERS:
+            try:
+                pending[1]["responseHeaders"] = header_pairs(resp.getheaders())
+            except Exception:
+                pass
         taps = body_taps(pending[1]) if pending else None
         if taps is not None:
             try:
@@ -994,18 +1032,22 @@ def install_http_hooks(rec):
         pending = getattr(self, "_untangle", None)
         if pending is not None:
             try:
-                taps = body_taps(pending[1])
-                if taps is not None:
-                    out = taps[0]
-                    if hasattr(data, "read"):
-                        out.note = "<streamed from a file>"
-                    elif isinstance(data, (bytes, bytearray, memoryview)):
-                        body = bytes(data)
-                        if out.kind is None:  # the request line and headers come first, maybe with the body
-                            head, sep, body = body.partition(b"\r\n\r\n")
-                            fields = http.client.parse_headers(io.BytesIO(head.split(b"\r\n", 1)[-1] + b"\r\n\r\n"))
-                            out.kind, out.encoding = fields.get("Content-Type", ""), fields.get("Content-Encoding")
-                        out.add(body)
+                taps, hop = body_taps(pending[1]), pending[1]
+                if hasattr(data, "read"):
+                    if taps is not None:
+                        taps[0].note = "<streamed from a file>"
+                elif isinstance(data, (bytes, bytearray, memoryview)):
+                    body = bytes(data)
+                    if not getattr(self, "_untangle_head", True):  # the request line and headers come first, maybe with the body
+                        self._untangle_head = True
+                        head, sep, body = body.partition(b"\r\n\r\n")
+                        fields = http.client.parse_headers(io.BytesIO(head.split(b"\r\n", 1)[-1] + b"\r\n\r\n"))
+                        if HEADERS:
+                            hop["requestHeaders"] = header_pairs(fields.items())
+                        if taps is not None:
+                            taps[0].kind, taps[0].encoding = fields.get("Content-Type", ""), fields.get("Content-Encoding")
+                    if taps is not None:
+                        taps[0].add(body)
             except Exception:
                 pass
         return orig_send(self, data)
@@ -1080,10 +1122,21 @@ def install_http_hooks(rec):
             except Exception:
                 pass
 
+    def keep_headers(pending, request=None, resp=None):
+        if pending and HEADERS:
+            try:
+                if request is not None:
+                    pending[1]["requestHeaders"] = header_pairs(request.headers.multi_items())
+                if resp is not None:
+                    pending[1]["responseHeaders"] = header_pairs(resp.headers.multi_items())
+            except Exception:
+                pass
+
     sync_orig = httpx.HTTPTransport.handle_request
 
     def handle_request(self, request):
         pending = begin(request)
+        keep_headers(pending, request)
         taps = request_body(pending, request)
         try:
             resp = sync_orig(self, request)
@@ -1091,6 +1144,7 @@ def install_http_hooks(rec):
             rec.end_hop(pending, error=e)
             raise
         rec.end_hop(pending, status=resp.status_code)
+        keep_headers(pending, resp=resp)
         response_body(taps, resp, TapStream)
         return resp
 
@@ -1098,6 +1152,7 @@ def install_http_hooks(rec):
 
     async def handle_async_request(self, request):
         pending = begin(request)
+        keep_headers(pending, request)
         taps = request_body(pending, request)
         try:
             resp = await async_orig(self, request)
@@ -1105,6 +1160,7 @@ def install_http_hooks(rec):
             rec.end_hop(pending, error=e)
             raise
         rec.end_hop(pending, status=resp.status_code)
+        keep_headers(pending, resp=resp)
         response_body(taps, resp, AsyncTapStream)
         return resp
 
@@ -1164,6 +1220,12 @@ def install_aiohttp_hooks(rec):
             rec.end_hop(pending, error=e)
             raise
         rec.end_hop(pending, status=resp.status)
+        if pending and HEADERS:
+            try:  # what was really sent: the session's defaults and aiohttp's own (Host, User-Agent...) included
+                pending[1]["requestHeaders"] = header_pairs(resp.request_info.headers.items())
+                pending[1]["responseHeaders"] = header_pairs(resp.headers.items())
+            except Exception:
+                pass
         if taps is not None:
             try:
                 tap = taps[1] = BodyTap(resp.headers.get("Content-Type"))  # aiohttp has already decompressed it

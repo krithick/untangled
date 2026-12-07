@@ -140,6 +140,11 @@ test("FastAPI: five concurrent checkouts stay separate, each linked to its own p
     assert.equal(d.hops[0].responseBody, charge.request.responseBody);
     assert.equal(d.request.status, 200);
     assert.equal(JSON.parse(d.request.responseBody).payment.amount, amount * 2);
+    const hdr = (list, name) => ((list || []).find((p) => p[0].toLowerCase() === name) || [])[1];
+    assert.equal(hdr(charge.request.requestHeaders, "traceparent"), `00-${d.trace}-${d.hops[0].span}-01`, "the headers the request came with");
+    assert.equal(hdr(charge.request.responseHeaders, "content-type"), "application/json");
+    assert.equal(hdr(d.hops[0].responseHeaders, "content-length"), hdr(charge.request.responseHeaders, "content-length"));
+    assert.match(hdr(d.hops[0].requestHeaders, "user-agent"), /python-httpx/);
   }
   const health = docs.find((d) => d.request.path === "/health");
   assert.deepEqual(health.calls.map((c) => c.qualname), ["health"], "a sync endpoint, run in FastAPI's thread pool, is recorded");

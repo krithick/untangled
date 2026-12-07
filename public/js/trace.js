@@ -435,8 +435,9 @@ function stitchTrace(group, opts) {
       const n = { from: client, to: entry, label: grpc ? `${rpcName(q.path)} (gRPC)` : `${q.method || "?"} ${q.path || ""}`,
         reply: grpc ? `${q.status || "OK"}${failed && q.error ? `: ${q.error}` : ""} · ${ms(r.duration || 0)}` : `reply${typeof q.status === "number" ? ` ${q.status}` : ""} · ${ms(r.duration || 0)}`,
         error: failed || (typeof q.status === "number" && q.status >= 500), callAt: null, retAt: null, quiet: false, kids: nodesOf(r, entry) };
-      if (!grpc && (q.requestBody || q.responseBody)) n.sql = { k: "http", q: `${q.method || "?"} ${q.path || ""}`, ...(typeof q.status === "number" ? { s: q.status } : {}),
-        ms: ms(r.duration || 0), ...(q.requestBody ? { rb: q.requestBody } : {}), ...(q.responseBody ? { sb: q.responseBody } : {}) };
+      if (!grpc && (q.requestBody || q.responseBody || q.requestHeaders || q.responseHeaders)) n.sql = { k: "http", q: `${q.method || "?"} ${q.path || ""}`, ...(typeof q.status === "number" ? { s: q.status } : {}),
+        ms: ms(r.duration || 0), ...(q.requestHeaders ? { rh: q.requestHeaders } : {}), ...(q.requestBody ? { rb: q.requestBody } : {}),
+        ...(q.responseHeaders ? { sh: q.responseHeaders } : {}), ...(q.responseBody ? { sb: q.responseBody } : {}) };
       n.sig = `root:${r.span}`;
       top.push(n);
     } else {
@@ -552,7 +553,8 @@ function httpNode(h, from, to, callAt, kids = []) {
   const n = { from, to, label, reply, error: failed, callAt, retAt: null, quiet: false, kids };
   if (!grpc) n.sql = { k: "http", q: `${h.method} ${h.scheme ? `${h.scheme}://` : ""}${h.host || ""}${h.path || "/"}`,
     ...(h.status != null ? { s: h.status } : {}), ...(h.end != null && h.at != null ? { ms: ms(h.end - h.at) } : {}), ...(h.error ? { e: h.error } : {}),
-    ...(h.requestBody ? { rb: h.requestBody } : {}), ...(h.responseBody ? { sb: h.responseBody } : {}) };
+    ...(h.requestHeaders ? { rh: h.requestHeaders } : {}), ...(h.requestBody ? { rb: h.requestBody } : {}),
+    ...(h.responseHeaders ? { sh: h.responseHeaders } : {}), ...(h.responseBody ? { sb: h.responseBody } : {}) };
   n.sig = `${from}>${to}:http:${h.method} ${h.path}:${callAt}`;
   return n;
 }
