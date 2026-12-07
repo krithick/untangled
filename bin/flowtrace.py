@@ -2414,11 +2414,51 @@ def install_grpc_hooks(rec):
     def start_request(method, traceparent, metadata=None, streams=(False, False)):
         req = Request("grpc")
         req.fill("GRPC", method, traceparent)
-        if HEADERS and metadata:
-            req.headers = [header_pairs(metadata), None]
+        if HEADERS:
+            req.headers = [header_pairs(metadata or ()), None]
         if BODIES:
             req.bodies = [MessageTap(streams[0]), MessageTap(streams[1])]
         return req, CURRENT.set(req)
+
+    class ContextTap:
+        """The servicer context handed to the handler, noting the initial metadata it sends; everything else is the real context's."""
+        __slots__ = ("_context", "_initial")
+
+        def __init__(self, context):
+            self._context, self._initial = context, None
+
+        def send_initial_metadata(self, initial_metadata):
+            self._initial = initial_metadata
+            return self._context.send_initial_metadata(initial_metadata)
+
+        def __getattr__(self, name):
+            return getattr(self._context, name)
+
+    try:
+        from grpc.aio import ServicerContext as AioContext
+    except Exception:
+        AioContext = None
+    for base in (grpc.ServicerContext, AioContext):
+        try:
+            base.register(ContextTap)  # isinstance(context, grpc.ServicerContext) still holds
+        except Exception:
+            pass
+
+    def tap_context(req, context):
+        return ContextTap(context) if req.headers is not None and context is not None else context
+
+    def server_metadata(req, context):
+        """The response metadata the handler sent: initial (send_initial_metadata) and trailing (set_trailing_metadata, abort)."""
+        if req.headers is None:
+            return
+        try:
+            trailing = context.trailing_metadata()
+        except Exception:
+            trailing = None
+        initial = context._initial if isinstance(context, ContextTap) else None
+        pairs = header_pairs(list(initial or ()) + list(trailing or ()))
+        if pairs:
+            req.headers[1] = pairs
 
     def got(req, request):
         """The request, or the request stream wrapped so its messages are kept as the handler reads them."""
@@ -2436,6 +2476,7 @@ def install_grpc_hooks(rec):
         return response
 
     def end_request(req, token, context, error):
+        server_metadata(req, context)
         try:
             code = context.code()
         except Exception:
@@ -2469,6 +2510,7 @@ def install_grpc_hooks(rec):
             @functools.wraps(fn)
             async def behavior(request, context):
                 req, token = start_request(method, traceparent, metadata, streams)
+                context = tap_context(req, context)
                 error = None
                 try:
                     async for item in fn(got(req, request), context):
@@ -2482,6 +2524,7 @@ def install_grpc_hooks(rec):
             @functools.wraps(fn)
             async def behavior(request, context):
                 req, token = start_request(method, traceparent, metadata, streams)
+                context = tap_context(req, context)
                 error = None
                 try:
                     return sent(req, await fn(got(req, request), context))
@@ -2494,6 +2537,7 @@ def install_grpc_hooks(rec):
             @functools.wraps(fn)
             def behavior(request, context):  # the server iterates it in the same thread, right after calling it
                 req, token = start_request(method, traceparent, metadata, streams)
+                context = tap_context(req, context)
                 error = None
                 try:
                     for item in fn(got(req, request), context) or ():
@@ -2507,6 +2551,7 @@ def install_grpc_hooks(rec):
             @functools.wraps(fn)
             def behavior(request, context):
                 req, token = start_request(method, traceparent, metadata, streams)
+                context = tap_context(req, context)
                 error = None
                 try:
                     return sent(req, fn(got(req, request), context))

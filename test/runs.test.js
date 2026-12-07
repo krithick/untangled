@@ -399,6 +399,10 @@ test("gRPC: all four call shapes, on a sync and an asyncio server, called by syn
     assert.deepEqual(run.hops[0].responseHeaders, [["x-cost", "3"], ["auth-token", "<hidden>"]], `${mode}: trailing metadata, a secret-looking key hidden`);
     assert.ok(run.hops.every((h) => h.requestHeaders.some(([k, v]) => k === "traceparent" && v.includes(h.span))));
     assert.ok(served.every((d) => d.request.requestHeaders.some(([k]) => k === "traceparent")), `${mode}: the metadata the server got`);
+    // the metadata the server sent back: trailing (also on an abort), and initial from send_initial_metadata
+    const trailing = [["x-cost", "3"], ["auth-token", "<hidden>"]];
+    assert.deepEqual(served.map((d) => d.request.responseHeaders ?? null), [trailing, [["x-shard", "s1"]], null, null, trailing], `${mode}: the metadata the server sent`);
+    assert.deepEqual(run.hops[1].responseHeaders, [["x-shard", "s1"]], `${mode}: the client got the initial metadata`);
   }
 });
 

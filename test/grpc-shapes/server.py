@@ -21,6 +21,8 @@ class Sync:
         return {"n": double(request["n"])}
 
     def many(self, request, context):
+        assert isinstance(context, grpc.ServicerContext)
+        context.send_initial_metadata((("x-shard", "s1"),))
         for i in range(request["n"]):
             yield {"n": double(i)}
 
@@ -40,6 +42,8 @@ class Async:
         return {"n": double(request["n"])}
 
     async def many(self, request, context):
+        assert isinstance(context, grpc.aio.ServicerContext)
+        await context.send_initial_metadata((("x-shard", "s1"),))
         for i in range(request["n"]):
             yield {"n": double(i)}
 
