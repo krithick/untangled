@@ -232,7 +232,7 @@ function parseMeta(t,meta){
   m=t.match(/^%%\s*bend:\s*(\S+)\s+(\S+)\s+(-?[\d.]+)\s+(-?[\d.]+)/);if(m){meta.bends.push({a:m[1],b:m[2],dx:+m[3],dy:+m[4]});return}
   m=t.match(/^%%\s*lines:\s*(elbow|curved|straight)/);if(m){meta.lines=m[1];return}
   m=t.match(/^%%\s*code:\s*(\d+)\s+(.+?):(\d+)(?:\s(.*))?$/);if(m){(meta.code||(meta.code={}))[+m[1]]={file:m[2],line:+m[3],src:(m[4]||"").trim()};return}
-  m=t.match(/^%%\s*sql:\s*(\d+)\s+(\{.*\})$/);if(m){try{const q=JSON.parse(m[2]);if(q&&typeof q.q==="string")(meta.sql||(meta.sql={}))[+m[1]]=q}catch(err){}return}
+  m=t.match(/^%%\s*sql:\s*(\d+)\s+(\{.*\})$/);if(m){try{const q=JSON.parse(m[2]);if(q&&(typeof q.q==="string"||q.ev))(meta.sql||(meta.sql={}))[+m[1]]=q}catch(err){}return}
   m=t.match(/^%%\s*note:\s*(\S+)\s+(.*)$/);if(m)meta.notes[m[1]]=m[2].replace(/\\n/g,"\n");
 }
 /* erDiagram text → {nodes, edges, meta, errors}. errors lists the line numbers it couldn't read. */
@@ -1355,8 +1355,10 @@ function codeBox(e){if(!e||!e.code)return sqlBox(e);const c=e.code;
   return sqlBox(e)+`<div class="codebox" data-file="${esc(c.file)}" data-line="${c.line}"><div class="codehead"><span title="${esc(c.file)}">${esc(c.file)}</span><b>line ${c.line}</b></div><pre><code><span class="cl cur"><span class="ln">${c.line}</span>${esc(c.src||"")}</span></code></pre>${LOCAL?`<div class="codeacts"><button class="btn code-open" type="button" data-file="${esc(c.file)}" data-line="${c.line}">Open the file</button><a class="btn code-ext" hidden>Open in VS Code</a></div>`:""}</div>`}
 /* The query a recorded SQL message ran (from %% sql: lines): the statement, laid out a clause a line, and its parameters. */
 const SQL_BREAK=/\s+(?=(?:FROM|WHERE|GROUP BY|ORDER BY|HAVING|LIMIT|OFFSET|RETURNING|VALUES|SET|ON CONFLICT|(?:LEFT |RIGHT |INNER |FULL |CROSS )?(?:OUTER )?JOIN|UNION(?: ALL)?)\b)/g;
-function sqlBox(e){if(!e||!e.sql)return "";const q=e.sql;
-  return `<div class="codebox sqlbox"><div class="codehead"><span>SQL${q.db?` · ${esc(q.db)}`:""}</span><b>${q.rows!=null?`${q.rows} row${q.rows===1?"":"s"}`:""}${q.ms!=null?` · ${esc(q.ms)}`:""}</b></div><pre><code>${esc(String(q.q).replace(SQL_BREAK,"\n  "))}</code></pre>${q.p?`<div class="sqlp"><span>Parameters</span> <code>${esc(q.p)}</code></div>`:""}${q.e?`<div class="sqlp err">${esc(q.e)}</div>`:""}</div>`}
+function sqlBox(e){if(!e||!e.sql)return "";const q=e.sql,ev=q.ev;
+  const evHtml=ev?`<div class="codebox sqlbox"><div class="codehead"><span>Event written to the outbox</span><b>${esc(ev.type||"")}</b></div><div class="sqlp">${ev.topic?`<span>Topic</span> <code>${esc(ev.topic)}</code> `:""}${ev.key?`<span>Key</span> <code>${esc(ev.key)}</code> `:""}${ev.id?`<span>Id</span> <code>${esc(ev.id)}</code>`:""}</div>${ev.payload?`<pre><code>${esc(ev.payload)}</code></pre>`:""}</div>`:"";
+  if(typeof q.q!=="string")return evHtml;
+  return evHtml+`<div class="codebox sqlbox"><div class="codehead"><span>SQL${q.db?` · ${esc(q.db)}`:""}</span><b>${q.rows!=null?`${q.rows} row${q.rows===1?"":"s"}`:""}${q.ms!=null?` · ${esc(q.ms)}`:""}</b></div><pre><code>${esc(String(q.q).replace(SQL_BREAK,"\n  "))}</code></pre>${q.p?`<div class="sqlp"><span>Parameters</span> <code>${esc(q.p)}</code></div>`:""}${q.e?`<div class="sqlp err">${esc(q.e)}</div>`:""}</div>`}
 /* "Open the file": the whole file, at that line, over the editor. "Open in VS Code": the same line in the editor on
    this computer (vscode://file links, from the file's full path, which local mode's /api/source gives). */
 function showFile(file,line,cls){

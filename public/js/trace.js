@@ -261,12 +261,16 @@ export function codeFlowToMermaid(doc, opts = {}) {
 
   const sqlBy = new Map(); // the queries each call ran (SQLAlchemy, Django), drawn as messages to the database
   for (const h of doc.hops || []) if (h.kind === "sql") { const k = h.caller ?? null; if (!sqlBy.has(k)) sqlBy.set(k, []); sqlBy.get(k).push(h); }
-  for (const h of doc.hops || []) if (h.kind === "sql" && !names.has(`db|${dbName(h)}`)) names.set(`db|${dbName(h)}`, { name: dbName(h) });
+  for (const h of doc.hops || []) if (h.kind === "sql") {
+    const [k, v] = h.outbox ? [`outbox|${h.db}|${h.outbox.table}`, outboxName(h)] : [`db|${dbName(h)}`, dbName(h)];
+    if (!names.has(k)) names.set(k, { name: v });
+  }
   const tree = (c, from) => {
     const to = keyOf(c);
     const kidsOf = [...(kids.get(c.id) || []).map((k) => ({ t: k.start, n: () => tree(k, to) })),
-      ...(sqlBy.get(c.id) || []).map((h) => ({ t: h.at, n: () => sqlNode(h, to, `db|${dbName(h)}`, whereAt(h.callFile, h.callLine, h.callCode)) }))]
-      .sort((a, b) => (a.t ?? 0) - (b.t ?? 0)).map((x) => x.n());
+      ...(sqlBy.get(c.id) || []).map((h) => ({ t: h.at, n: () => (h.outbox ? eventNodes(h, to, `outbox|${h.db}|${h.outbox.table}`, whereAt(h.callFile, h.callLine, h.callCode))
+        : [sqlNode(h, to, `db|${dbName(h)}`, whereAt(h.callFile, h.callLine, h.callCode))]) }))]
+      .sort((a, b) => (a.t ?? 0) - (b.t ?? 0)).flatMap((x) => [].concat(x.n()));
     return callNode(c, from, to, kidsOf);
   };
   const top = [];
@@ -298,8 +302,31 @@ export function codeFlowToMermaid(doc, opts = {}) {
    File paths are made relative to the services' common folder ("orders/app.py"), so the code view finds them
    when local mode is opened there (or to opts.base, the folder it serves). Returns [{ trace, name, source, stats }], oldest first.
    opts.focus = { span, call } draws one call instead, and everything under it (into other services too). */
+/* The spans a hop can be reached through: its own, and one per event of an outbox insert. */
+export const hopSpans = (h) => [h.span, ...((h.outbox && h.outbox.events) || []).map((e) => e.span)].filter(Boolean);
+
+/* Events written to an outbox table reach Kafka through Debezium (or another relay), outside any recorded
+   program, so the consumer's message has no traceparent from the request. Its event id (Debezium's "id" header)
+   matches the outbox row's id: the consumer's recording joins the request's trace, under that event. Changes
+   the docs in place; returns them. */
+export function linkOutbox(docs) {
+  const byId = new Map();
+  for (const d of docs) for (const h of d.hops || []) for (const e of (h.outbox && h.outbox.events) || []) if (e.id) byId.set(String(e.id), { d, e });
+  if (!byId.size) return docs;
+  const spans = new Set(docs.flatMap((d) => (d.hops || []).flatMap(hopSpans)));
+  for (const d of docs) {
+    const id = d.messaging && d.messaging.eventId, hit = id != null && byId.get(String(id));
+    if (!hit || hit.d === d) continue;
+    if (d.parentSpan && spans.has(d.parentSpan) && d.parentSpan !== hit.e.span) continue; // already linked by its traceparent
+    d.trace = hit.d.trace;
+    d.parentSpan = hit.e.span;
+    d.viaOutbox = true;
+  }
+  return docs;
+}
+
 export function stitchRecordings(input, opts = {}) {
-  const docs = (Array.isArray(input) ? input : [input]).filter((d) => d && d.format === "untangle-code-trace" && d.trace);
+  const docs = linkOutbox((Array.isArray(input) ? input : [input]).filter((d) => d && d.format === "untangle-code-trace" && d.trace));
   if (!docs.length) throw new Error("No recordings with a trace id. Record services with: untangled run --requests app.py");
   const groups = new Map();
   for (const d of docs) { if (!groups.has(d.trace)) groups.set(d.trace, []); groups.get(d.trace).push(d); }
@@ -312,8 +339,8 @@ function stitchTrace(group, opts) {
   const reached = new Map(); // span of an outgoing call → the recordings it reached (HTTP: one; Kafka: one per consumer)
   for (const d of group) if (d.parentSpan) { if (!reached.has(d.parentSpan)) reached.set(d.parentSpan, []); reached.get(d.parentSpan).push(d); }
   for (const list of reached.values()) list.sort((a, b) => (a.startedAt || 0) - (b.startedAt || 0));
-  const hopSpans = new Set(group.flatMap((d) => (d.hops || []).map((h) => h.span)));
-  const roots = group.filter((d) => !d.parentSpan || !hopSpans.has(d.parentSpan)).sort((a, b) => (a.startedAt || 0) - (b.startedAt || 0));
+  const allSpans = new Set(group.flatMap((d) => (d.hops || []).flatMap(hopSpans)));
+  const roots = group.filter((d) => !d.parentSpan || !allSpans.has(d.parentSpan)).sort((a, b) => (a.startedAt || 0) - (b.startedAt || 0));
   // Relative to opts.base (the folder local mode serves) when every service is in it, else to their common folder.
   const dirs = group.map((d) => d.root).filter(Boolean);
   const base = opts.base && dirs.every((r) => under(r, opts.base)) ? segs(opts.base).join("/") : commonDir(dirs);
@@ -335,7 +362,7 @@ function stitchTrace(group, opts) {
     const under = (id, from) => [
       ...(kids.get(id) || []).map((c) => ({ t: c.start, n: c.name === "<script>" ? null : node(c, from) })),
       ...(id === null ? (kids.get(null) || []).filter((c) => c.name === "<script>").flatMap((c) => (kids.get(c.id) || []).map((k) => ({ t: k.start, n: node(k, from) }))) : []),
-      ...(hopsBy.get(id) || []).map((h) => ({ t: h.at, n: hopNode(d, h, from) })),
+      ...(hopsBy.get(id) || []).flatMap((h) => (h.outbox ? outboxNodes(d, h, from) : [hopNode(d, h, from)]).map((n) => ({ t: h.at, n }))),
     ].filter((x) => x.n).sort((a, b) => a.t - b.t).map((x) => x.n);
     const node = (c, from) => { const to = keyOf(c); return callNode(fix(c), from, to, under(c.id, to)); };
     return { under, node, keyOf, calls };
@@ -353,11 +380,18 @@ function stitchTrace(group, opts) {
     const q = c.request || {}, failed = m.system === "celery" && !!q.status && q.status !== "SUCCESS";
     const n = { from, to: entry, arrow: "-)", quiet: !failed, error: failed, callAt: null, retAt: null,
       label: m.system === "celery" ? `run ${String(m.task || "task").split(".").pop()}${m.retries ? ` (retry ${m.retries})` : ""}${later}`
-        : `consume${m.count > 1 ? ` ${m.count} messages` : ""}${m.group ? ` (group ${m.group})` : ""}${later}`,
+        : `consume${c.viaOutbox && m.topic ? ` from ${m.topic}` : ""}${m.count > 1 ? ` ${m.count} messages` : ""}${m.group ? ` (group ${m.group})` : ""}${later}`,
       reply: failed ? `${q.status}${q.error ? `: ${q.error}` : ""}` : "",
       kids: nodesOf(c, entry) };
     n.sig = `consume:${c.span}`;
     return n;
+  }
+  /* An outbox insert: one async message per event, to the outbox table, followed by whoever consumed it (linked
+     by event id, see linkOutbox), as for Kafka. */
+  function outboxNodes(d, h, from) {
+    const to = name(`outbox|${h.db}|${h.outbox.table}`, outboxName(h));
+    const publishedAt = d.startedAt != null && h.at != null ? d.startedAt + h.at : null;
+    return eventNodes(h, from, to, whereAt(rel(d, h.callFile), h.callLine, h.callCode), (e) => (reached.get(e.span) || []).map((c) => consumeNode(c, to, publishedAt)));
   }
   function hopNode(d, h, from) {
     if (h.kind === "sql") return sqlNode(h, from, name(`db|${dbName(h)}`, dbName(h)), whereAt(rel(d, h.callFile), h.callLine, h.callCode));
@@ -437,7 +471,7 @@ export function hitTitle(d) {
 /* A short summary of each API hit (trace) without drawing it, for lists: newest first.
    [{ trace, title, startedAt, duration, services, recordings, calls, errors }] */
 export function summarizeRecordings(input) {
-  const docs = (Array.isArray(input) ? input : [input]).filter((d) => d && d.format === "untangle-code-trace" && d.trace);
+  const docs = linkOutbox((Array.isArray(input) ? input : [input]).filter((d) => d && d.format === "untangle-code-trace" && d.trace));
   const groups = new Map();
   for (const d of docs) { if (!groups.has(d.trace)) groups.set(d.trace, []); groups.get(d.trace).push(d); }
   const out = [];
@@ -497,6 +531,20 @@ function sqlNode(h, from, to, callAt) {
   return n;
 }
 const dbName = (h) => `${h.db || "database"}`;
+const outboxName = (h) => `${h.outbox.table} (${String(h.db || "database").split(" (")[0]})`;
+/* The events of an outbox insert, each an async message "event TimeEntryLogged → time.entries" with no reply
+   (unless the insert failed); kidsOf(event) gives what consumed it. The insert's SQL goes with the first. */
+function eventNodes(h, from, to, callAt, kidsOf = () => []) {
+  return h.outbox.events.map((e, i) => {
+    const n = sqlNode(h, from, to, callAt);
+    Object.assign(n, { arrow: "-)", quiet: !h.error, kids: kidsOf(e), label: `event ${e.type || "?"}${e.topic ? ` → ${e.topic}` : ""}` });
+    const { span, ...ev } = e;
+    n.sql = { ...n.sql, ev };
+    if (i > 0) delete n.sql.q; // the statement once
+    n.sig = `outbox:${e.span}`;
+    return n;
+  });
+}
 const whereAt = (file, line, src) => (file && line ? `${file}:${line}${src ? " " + clean(src) : ""}` : null);
 /* A message for one recorded call: { from, to, label, reply, error, callAt, retAt, quiet (no reply line), kids, sig };
    arrow is optional ("->>" by default; Kafka uses "-)", an async message). */

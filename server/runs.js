@@ -5,7 +5,7 @@
    No dependencies beyond Node itself. */
 import fs from "node:fs";
 import path from "node:path";
-import { stitchRecordings, summarizeRecordings } from "../public/js/trace.js";
+import { stitchRecordings, summarizeRecordings, linkOutbox } from "../public/js/trace.js";
 
 const GENERATED = /^%% Recorded by Untangle across /; // first line of a diagram this command wrote
 
@@ -64,7 +64,7 @@ export function loadRecordings(dir) {
     } catch { /* half-written or not a recording: skip */ }
   }
   for (const k of cache.keys()) if (k.startsWith(dir + path.sep) && !seen.has(k)) cache.delete(k);
-  return docs.sort((a, b) => (b.startedAt || 0) - (a.startedAt || 0));
+  return linkOutbox(docs).sort((a, b) => (b.startedAt || 0) - (a.startedAt || 0)); // consumers of outbox events join their request
 }
 
 /** One entry per API hit, newest first: { trace, title, startedAt, duration, services, recordings, calls, errors }. */

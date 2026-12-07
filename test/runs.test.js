@@ -428,3 +428,60 @@ test("SQL queries are messages to their database, with the query, parameters and
   assert.equal(meta[0].rows, 3);
   assert.equal(meta.at(-1).e, "UniqueViolation: duplicate key");
 });
+
+/* The outbox pattern: the request writes its event to an outbox table in its own transaction; a relay outside
+   any recorded program (Debezium in production; here a plain script) publishes it to Kafka with the event's id
+   in an "id" header, as Debezium's outbox router does; the consumer is recorded. Its recording joins the
+   request's trace under that event, though no traceparent travelled with it. */
+const hasSql = spawnSync(py, ["-c", "import sqlalchemy"]).status === 0;
+test("Outbox: an event written to the outbox table is followed through a relay into the consumer that handled it", { skip: !hasSql && "sqlalchemy isn't installed", timeout: 30000 }, async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "untangle-outbox-"));
+  const runs = path.join(dir, "runs"), db = path.join(dir, "time.db");
+  for (const svc of ["time", "billing"]) fs.mkdirSync(path.join(dir, svc));
+  fs.writeFileSync(path.join(dir, "time/submit.py"), `import json, uuid
+from sqlalchemy import create_engine, MetaData, Table, Column, String, insert
+meta = MetaData()
+outbox = Table("event_outbox", meta, Column("id", String), Column("topic", String), Column("event_type", String), Column("aggregate_id", String), Column("payload", String))
+engine = create_engine("sqlite:///${db.replace(/\\/g, "/")}")
+meta.create_all(engine)
+
+class Weeks:
+    def submit(self, week):
+        with engine.begin() as conn:
+            conn.execute(insert(outbox).values(id=str(uuid.uuid4()), topic="time.weeks", event_type="WeekSubmitted",
+                                               aggregate_id=week, payload=json.dumps({"week": week, "minutes": 135})))
+
+Weeks().submit("2026-W49")
+`);
+  fs.writeFileSync(path.join(dir, "relay.py"), `import sqlite3
+from kafka import KafkaProducer
+producer = KafkaProducer(bootstrap_servers="localhost:9092")
+for id_, topic, key, payload in sqlite3.connect(${JSON.stringify(db)}).execute("SELECT id, topic, aggregate_id, payload FROM event_outbox"):
+    producer.send(topic, payload.encode(), key=key.encode(), headers=[("id", id_.encode())])
+`);
+  fs.writeFileSync(path.join(dir, "billing/consume.py"), `from kafka import KafkaConsumer
+
+class Invoices:
+    def add_week(self, payload):
+        return "invoiced " + payload
+
+for msg in KafkaConsumer("time.weeks", group_id="billing"):
+    Invoices().add_week(msg.value.decode())
+`);
+  const env = { ...process.env, PYTHONPATH: standins, UNTANGLE_TEST_BROKER: path.join(dir, "broker.jsonl") };
+  const consumer = runPy(py, ["--requests", "--runs", runs, "--service", "billing", "consume.py"], { cwd: path.join(dir, "billing"), env });
+  const producer = runPy(py, ["--out", path.join(dir, "run.json"), "--runs", runs, "--service", "time", "submit.py"], { cwd: path.join(dir, "time"), env });
+  await new Promise((r) => producer.on("exit", r));
+  assert.equal(spawnSync(py, ["relay.py"], { cwd: dir, env }).status, 0, "the relay isn't recorded");
+  try { await waitForFiles(runs, (f) => f.includes("-billing-"), 1); await new Promise((r) => setTimeout(r, 300)); }
+  finally { await stopAll([consumer]); }
+  const docs = fs.readdirSync(runs).filter((f) => f.endsWith(".json")).map((f) => JSON.parse(fs.readFileSync(path.join(runs, f), "utf8")));
+  const time = docs.find((d) => d.service === "time"), billing = docs.find((d) => d.service === "billing");
+  const [ev] = time.hops.find((h) => h.outbox).outbox.events;
+  assert.deepEqual({ type: ev.type, topic: ev.topic, key: ev.key, payload: ev.payload }, { type: "WeekSubmitted", topic: "time.weeks", key: "2026-W49", payload: "{'minutes': 135, 'week': '2026-W49'}" });
+  assert.equal(billing.messaging.eventId, ev.id, "the consumer read the event's id from the id header");
+  assert.notEqual(billing.trace, time.trace, "no traceparent travelled with it");
+  const all = stitchRecordings(docs);
+  assert.equal(all.length, 1, "one flow: the request and its consumer");
+  assert.match(all[0].source, /time__Weeks-\)event_outbox__time_db_: event WeekSubmitted → time\.weeks\n\s+event_outbox__time_db_-\)billing: consume from time\.weeks \(group billing\)( · [\d.]+ m?s later)?\n\s+billing->>billing__Invoices: add_week\(payload=/);
+});

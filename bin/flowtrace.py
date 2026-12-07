@@ -661,6 +661,8 @@ class Recorder:
         req.fill("CONSUME", first["topic"], first.get("traceparent"))
         req.messaging = {"system": "kafka", "topic": first["topic"], "partition": first.get("partition"),
                          "offset": first.get("offset"), "key": first.get("key"), "group": group, "count": len(records)}
+        if first.get("eventId"):
+            req.messaging["eventId"] = first["eventId"]
         try:
             consumer._untangle_msg = req
         except Exception:
@@ -779,6 +781,9 @@ def key_text(key):
     return text if len(text) <= 40 else text[:37] + "..."
 
 
+EVENT_ID_HEADERS = ("id", "event_id", "eventId", "eventid", "ce_id", "message_id", "messageId")
+
+
 def header_value(headers, name="traceparent"):
     """A header from Kafka message headers: a list of (name, bytes) pairs, or a dict (confluent-kafka)."""
     if not headers:
@@ -813,7 +818,11 @@ def record_info(msg):
             info = {"topic": msg.topic, "partition": msg.partition, "offset": msg.offset, "key": msg.key, "headers": getattr(msg, "headers", None)}
     except Exception:
         return None
-    info["traceparent"] = header_value(info.pop("headers"))
+    headers = info.pop("headers")
+    info["traceparent"] = header_value(headers)
+    # The event's id, which Debezium's outbox router puts in an "id" header (others: event_id, ce_id for
+    # CloudEvents...): a message that came through an outbox table is matched to the request that wrote it.
+    info["eventId"] = next((v for v in (header_value(headers, n) for n in EVENT_ID_HEADERS) if v), None)
     if info["key"] is not None:
         info["key"] = key_text(info["key"])
     return info
@@ -996,14 +1005,84 @@ def sql_text(statement):
     return text if len(text) <= 4000 else text[:3999] + "…"
 
 
+def unwrap(value):
+    """A JSON parameter's value: psycopg's Jsonb/Json (.obj), psycopg2's Json (.adapted). Their own repr would
+    show the whole value, secrets included."""
+    if type(value).__name__ in ("Jsonb", "Json"):
+        for attr in ("obj", "adapted"):
+            if hasattr(value, attr):
+                return getattr(value, attr)
+    return value
+
+
+def unwrap_all(params):
+    if isinstance(params, dict):
+        return {k: unwrap(v) for k, v in params.items()}
+    if isinstance(params, (list, tuple)):
+        return type(params)(unwrap_all(p) if isinstance(p, (dict, list, tuple)) else unwrap(p) for p in params)
+    return params
+
+
 def sql_params(params, many=False):
     """Query parameters as text, with values under secret-looking names hidden (as for variables)."""
+    params = unwrap_all(params)
     try:
         if many and isinstance(params, (list, tuple)):
             return "%d rows, first: %s" % (len(params), var_text(params[0])) if params else "[]"
         return var_text(params) if params not in (None, (), [], {}) else None
     except Exception:
         return "?"
+
+
+OUTBOX_INSERT = re.compile(r'^\s*INSERT\s+INTO\s+(?:["`]?[\w$]+["`]?\.)?["`]?(\w*outbox\w*)["`]?', re.I)
+OUTBOX_FIELDS = {  # which column is which, by common names (Debezium's outbox router uses id, aggregatetype, aggregateid, type, payload)
+    "id": ("id", "event_id", "eventid", "message_id", "uuid"),
+    "topic": ("topic", "aggregatetype", "aggregate_type", "stream", "channel", "destination", "queue"),
+    "type": ("event_type", "eventtype", "type", "event_name", "name", "kind"),
+    "key": ("aggregateid", "aggregate_id", "key", "partition_key", "entity_id", "subject"),
+    "payload": ("payload", "data", "body", "event", "message", "content"),
+}
+_payload_repr = SafeRepr()
+_payload_repr.maxstring, _payload_repr.maxother, _payload_repr.maxlist, _payload_repr.maxdict, _payload_repr.maxlevel = 200, 120, 20, 30, 5
+
+
+def outbox_events(statement, params, many):
+    """An INSERT into an outbox table (a table named *outbox*): its rows as events {id, topic, type, key, payload}."""
+    m = OUTBOX_INSERT.match(str(statement))
+    if not m:
+        return None
+    rows = list(params) if many and isinstance(params, (list, tuple)) else [params]
+    events = []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        multi = {}  # insert().values([...]): id_m0, id_m1...
+        for k, v in row.items():
+            mm = re.match(r"^(.+?)(?:_m|__)(\d+)$", str(k))
+            if mm:
+                multi.setdefault(int(mm.group(2)), {})[mm.group(1)] = v
+        for r in ([multi[i] for i in sorted(multi)] if multi else [row]):
+            low = {str(k).lower(): v for k, v in r.items()}
+            ev = {"span": new_id(8)}
+            for field, names in OUTBOX_FIELDS.items():
+                name = next((n for n in names if low.get(n) is not None), None)
+                if name is None:
+                    continue
+                v = unwrap(low[name])
+                if field == "payload":
+                    if isinstance(v, (bytes, bytearray)):
+                        v = bytes(v).decode("utf-8", "replace")
+                    if isinstance(v, str):
+                        try:
+                            v = json.loads(v)
+                        except Exception:
+                            pass
+                    text = _payload_repr.repr(v)
+                    ev[field] = text if len(text) <= 2000 else text[:1999] + "…"
+                else:
+                    ev[field] = str(v)[:200]
+            events.append(ev)
+    return {"table": m.group(1), "events": events[:100]} if events else None
 
 
 def start_sql(rec, db, statement, params, many=False):
@@ -1016,6 +1095,12 @@ def start_sql(rec, db, statement, params, many=False):
         return None
     req.sql_count += 1
     hop = rec.new_hop(req, {"kind": "sql", "db": db, "statement": sql_text(statement)})
+    try:
+        box = outbox_events(statement, params, many)
+        if box:
+            hop["outbox"] = box
+    except Exception:
+        pass
     p = sql_params(params, many)
     if p is not None:
         hop["params"] = p
@@ -1042,20 +1127,27 @@ def install_sql_hooks(rec):
         def db_name(conn):
             try:
                 url = conn.engine.url
-                return "%s (%s)" % (url.database or url.host or "database", conn.dialect.name)
+                name = url.database or url.host or "database"
+                if conn.dialect.name == "sqlite":
+                    name = os.path.basename(name) or "memory"  # a file path
+                return "%s (%s)" % (name, conn.dialect.name)
             except Exception:
                 return "database"
 
         def named(parameters, context):
             """Positional parameters (sqlite ?, asyncpg $1) with their names, so secret-looking ones are hidden."""
             names = getattr(getattr(context, "compiled", None), "positiontup", None)
-            if names and isinstance(parameters, (tuple, list)) and len(names) == len(parameters) and not isinstance(parameters[0] if parameters else None, (tuple, list, dict)):
+            if names and isinstance(parameters, (tuple, list)) and len(names) == len(parameters) and not isinstance(parameters[0], (tuple, list, dict)):
                 return dict(zip(names, parameters))
             return parameters
 
         def before(conn, cursor, statement, parameters, context, executemany):
             try:
-                pending = start_sql(rec, db_name(conn), statement, parameters if executemany else named(parameters, context), executemany)
+                if executemany and isinstance(parameters, (list, tuple)):
+                    parameters = [named(p, context) for p in parameters]
+                else:
+                    parameters = named(parameters, context)
+                pending = start_sql(rec, db_name(conn), statement, parameters, executemany)
                 if pending and context is not None:
                     context._untangle_sql = pending
             except Exception:

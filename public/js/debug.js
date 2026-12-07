@@ -4,7 +4,7 @@
    The model (steps, stepping, variables) is in debugmodel.js. Source files come from GET /api/source; when a
    file isn't in this folder, the lines the recording kept are shown instead. */
 import { api, esc } from "/js/api.js";
-import { hitTitle } from "/js/trace.js";
+import { hitTitle, hopSpans } from "/js/trace.js";
 import * as D from "/js/debugmodel.js";
 
 const $ = (id) => document.getElementById(id);
@@ -18,7 +18,7 @@ async function load() {
     const r = await api(`/api/debug?${q.get("trace") ? `trace=${encodeURIComponent(q.get("trace"))}` : `file=${encodeURIComponent(q.get("file") || "")}`}`);
     recs = r.recordings.map((x, n) => ({ ...x, n, m: D.prepare(x.doc) }));
     $("where").textContent = `Debugger · ${r.name}`;
-    const root = recs.find((x) => !recs.some((y) => (y.doc.hops || []).some((h) => h.span === x.doc.parentSpan))) || recs[0];
+    const root = recs.find((x) => !recs.some((y) => (y.doc.hops || []).some((h) => hopSpans(h).includes(x.doc.parentSpan)))) || recs[0];
     $("title").textContent = hitTitle(root.doc);
     document.title = `${hitTitle(root.doc)} · Debugger · Untangle`;
     let start = root, at = 0;
@@ -79,7 +79,7 @@ function cont() {
 }
 function into() {
   const hops = D.hopsAt(cur.m, idx);
-  const to = hops.length ? recs.find((x) => hops.some((h) => h.span === x.doc.parentSpan)) : null;
+  const to = hops.length ? recs.find((x) => hops.some((h) => hopSpans(h).includes(x.doc.parentSpan))) : null;
   if (to && to.m.steps.length) { trail.push({ rec: cur, at: idx }); return open(to, 0); } // into the service this line calls
   atEnd(D.stepInto(cur.m, idx));
 }
@@ -135,12 +135,13 @@ function draw() {
 function drawHops() {
   const m = cur.m, hops = D.hopsAt(m, idx), parts = [];
   for (const h of hops) {
-    if (h.kind === "sql") { parts.push(sqlHtml(h)); continue; }
-    const to = recs.filter((x) => x.doc.parentSpan === h.span);
+    if (h.kind === "sql" && !h.outbox) { parts.push(sqlHtml(h)); continue; }
+    const to = recs.filter((x) => hopSpans(h).includes(x.doc.parentSpan));
+    if (h.outbox) { parts.push(sqlHtml(h).replace(/<\/div>$/, `${to.map((x) => `<br><button class="btn" data-go="${x.n}">Step into ${esc(recName(x))}</button>`).join("")}</div>`)); continue; }
     parts.push(`<div class="hop">${esc(D.hopText(h))}${to.map((x) => `<br><button class="btn" data-go="${x.n}">Step into ${esc(recName(x))}</button>`).join("")}</div>`);
   }
   // reached from another recording: a way back to the line that called it
-  const from = recs.map((x) => ({ x, h: (x.doc.hops || []).find((h) => h.span === cur.doc.parentSpan) })).find((y) => y.h);
+  const from = recs.map((x) => ({ x, h: (x.doc.hops || []).find((h) => hopSpans(h).includes(cur.doc.parentSpan)) })).find((y) => y.h);
   if (from && idx === 0) parts.push(`<div class="hop">Called by ${esc(from.x.doc.service || "service")}: ${esc(D.hopText(from.h))}<br><button class="btn" data-back="${from.x.n}">Go to the caller</button></div>`);
   $("hops-panel").hidden = !parts.length;
   $("hops-title").textContent = !hops.length ? "Called by" : hops.every((h) => h.kind === "sql") ? "This line ran" : "This line calls";
@@ -154,7 +155,8 @@ const SQL_BREAK = /\s+(?=(?:FROM|WHERE|GROUP BY|ORDER BY|HAVING|LIMIT|OFFSET|RET
 const took = (h) => (h.end != null && h.at != null ? `${(h.end - h.at).toFixed(h.end - h.at >= 10 ? 0 : 1)} ms` : "");
 function sqlHtml(h) {
   const facts = [h.db, h.rows != null ? `${h.rows} row${h.rows === 1 ? "" : "s"}` : "", took(h)].filter(Boolean).join(" · ");
-  return `<div class="hop sql"><small>${esc(facts)}</small><pre>${esc(String(h.statement || "").replace(SQL_BREAK, "\n  "))}</pre>${h.params ? `<small>Parameters: ${esc(h.params)}</small>` : ""}${h.error ? `<div class="bad">${esc(h.error)}</div>` : ""}</div>`;
+  const events = ((h.outbox && h.outbox.events) || []).map((e) => `<div class="event-row"><b>event ${esc(e.type || "?")}</b>${e.topic ? ` → ${esc(e.topic)}` : ""}${e.key ? ` · key ${esc(e.key)}` : ""}${e.payload ? `<pre>${esc(e.payload)}</pre>` : ""}</div>`).join("");
+  return `<div class="hop sql">${events ? `<small>Written to the outbox table ${esc(h.outbox.table)}:</small>${events}` : ""}<small>${esc(facts)}</small><pre>${esc(String(h.statement || "").replace(SQL_BREAK, "\n  "))}</pre>${h.params ? `<small>Parameters: ${esc(h.params)}</small>` : ""}${h.error ? `<div class="bad">${esc(h.error)}</div>` : ""}</div>`;
 }
 /* Every query of this recording, in order: click one to go to the line that ran it. */
 function drawSql() {
