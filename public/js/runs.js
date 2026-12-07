@@ -20,7 +20,8 @@ const argText = (args) => args.map(([n, v]) => `${n}=${v}`).join(", ");
 
 function render() {
   const q = $("search").value.trim().toLowerCase(), has = (...xs) => !q || xs.some((x) => String(x || "").toLowerCase().includes(q));
-  $("tab-hits").textContent = `Requests (${hits.length})`;
+  const useful = hits.filter((h) => h.calls > 0), hidden = hits.length - useful.length; // /docs, health checks of the framework...
+  $("tab-hits").textContent = `Requests (${useful.length})`;
   $("tab-methods").textContent = `Methods${methods ? ` (${methods.length})` : ""}`;
   for (const t of ["hits", "methods"]) { $(`tab-${t}`).classList.toggle("on", tab === t); $(`tab-${t}`).setAttribute("aria-selected", String(tab === t)); }
   $("svcs").innerHTML = (services || []).map((s) => `<span class="chip" title="${esc(s.error || s.run)}"><span class="dot ${esc(s.state)}"></span>${esc(s.name)}${s.recorded === false ? " · not recorded" : ""}${s.state === "exited" || s.state === "failed" ? ` · stopped${s.code != null ? ` (${esc(s.code)})` : ""}` : ""}</span>`).join("");
@@ -29,7 +30,7 @@ function render() {
   if (empty) return;
   let rows;
   if (tab === "hits") {
-    const list = hits.filter((h) => has(h.title, ...h.services));
+    const list = useful.filter((h) => has(h.title, ...h.services));
     rows = list.map((h) => `<li><button class="row" data-trace="${esc(h.trace)}"><span class="fname"><b>${esc(h.title)}</b><span class="svc">${esc(h.services.join(" → "))}</span></span>` +
       `<span class="fmeta">${plural(h.calls, "call")}${failed(h.errors)} · ${ms(h.duration)} · ${ago(h.startedAt)}</span></button></li>`);
   } else {
@@ -43,6 +44,7 @@ function render() {
       return row;
     });
   }
+  if (tab === "hits" && hidden) rows.push(`<li class="none">${plural(hidden, "request")} that ran none of your code (like /docs) ${hidden === 1 ? "isn't" : "aren't"} shown.</li>`);
   $("list").innerHTML = rows.length ? rows.join("") : `<li class="none">Nothing matches "${esc(q)}".</li>`;
 }
 
