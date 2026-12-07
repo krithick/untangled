@@ -113,11 +113,11 @@ sequence diagram per API hit, following it from service to service with the code
   catch (e) { console.error(e.message); process.exit(1); }
 }
 if (args[0] === "up") {
-  // untangled up [folder] [--only a,b] [--port 4747] [--no-open] [--dry-run]: start every service, recorded, and browse them
+  // untangled up [folder] [--only a,b] [--port 4747] [--no-open] [--dry-run] [--compose|--local]: start every service, recorded, and browse them
   const rest = args.slice(1), has = (n) => { const i = rest.indexOf(n); if (i < 0) return false; rest.splice(i, 1); return true; };
   const take = (n) => { const i = rest.indexOf(n); if (i < 0) return null; const v = rest[i + 1]; rest.splice(i, 2); return v; };
   if (has("--help") || has("-h")) {
-    console.log(`untangled up [folder] [--only name,name] [--port 4747] [--no-open] [--dry-run]
+    console.log(`untangled up [folder] [--only name,name] [--port 4747] [--no-open] [--dry-run] [--compose | --local]
 
 Starts every service in the folder at once, each recorded (as with untangled run --requests), and opens a
 page listing every request they handle and every method that ran, live. Pick a request to see its whole
@@ -132,16 +132,28 @@ untangled.json, to check and edit:
 "run" is the command you'd type in that folder. A virtualenv in the service's folder or the main folder
 (.venv, venv) is used when there is one; or set "python". --reload is left out while recording.
 
-  --only orders,catalog   start just these services
-  --dry-run               show what would be started, and stop`);
+With Docker Compose (a compose.yaml or docker-compose.yml in the folder, and no services in untangled.json),
+your containers run as usual with \`docker compose up\`, and the Python ones (python, uvicorn, gunicorn, celery,
+flask...) run under the recorder inside their container. Untangle adds an override file in the recordings
+folder; nothing in your project changes. Redis, Postgres and other services aren't touched. A service's code
+should be in its working directory (WORKDIR or working_dir), and mounted from this folder for the code view.
+To record or skip particular services: { "compose": { "record": ["name"], "skip": ["name"] } } in untangled.json.
+
+  --only orders,catalog   start just these services (with Compose: record just these; the others still run)
+  --compose / --local     use the compose file, or untangled.json's services, when both are there
+  --dry-run               show what would be started (with Compose: the override file too), and stop`);
     process.exit(0);
   }
   const { readConfig, detectServices, writeConfig, startServices, recorderArgs, findPython, CONFIG } = await import("../server/up.js");
   const dryRun = has("--dry-run"), noOpen2 = has("--no-open"), only = take("--only"), port = Number(take("--port")) || 4747;
   const root = fs.realpathSync(path.resolve(rest[0] || "."));
+  const useCompose = has("--compose"), useLocal = has("--local");
   let cfg;
   try { cfg = readConfig(root); } catch (e) { console.error(e.message); process.exit(1); }
-  if (!cfg) {
+  if (cfg && !cfg.services.length && !cfg.compose) { console.error(`${CONFIG} lists no services.`); process.exit(1); }
+  if (cfg && cfg.compose && !cfg.services.length && useLocal) { console.error(`${CONFIG} lists no services to start without Docker.`); process.exit(1); }
+  function detected() {
+    let cfg;
     const found = detectServices(root);
     if (!found.length) {
       console.error(`Couldn't find any services in ${root}.\nList them in ${CONFIG}, like:\n  { "services": [ { "name": "api", "dir": "api", "run": "uvicorn main:app --port 8000" } ] }`);
@@ -152,8 +164,17 @@ untangled.json, to check and edit:
     if (found.some((s) => s.pickedPort)) console.log(`Ports marked in the commands were picked by Untangle; if your services expect others, change them in ${CONFIG}.`);
     if (!dryRun) { cfg = writeConfig(root, found); console.log(`Saved to ${CONFIG}: edit it to change commands, ports or environment variables.\n`); }
     else cfg = { services: found };
+    return cfg;
   }
   const names = only ? only.split(",").map((s) => s.trim()).filter(Boolean) : null;
+  const compose = await import("../server/compose.js");
+  const composeSet = cfg && cfg.compose ? cfg.compose : {};
+  const composeFiles = composeSet.file ? [].concat(composeSet.file) : (compose.findComposeFile(root) ? [compose.findComposeFile(root)] : []);
+  if (!useLocal && composeFiles.length && (useCompose || cfg?.compose || !cfg)) {
+    await upCompose({ root, cfg, files: composeFiles, set: composeSet, names, dryRun, open: !noOpen2, port, compose, auto: !useCompose && !cfg?.compose });
+  }
+  if (useCompose) { console.error(`There's no compose file in ${root} (${compose.COMPOSE_FILES.join(", ")}).`); process.exit(1); }
+  if (!cfg) cfg = detected();
   const unknown = (names || []).filter((n) => !cfg.services.some((s) => s.name === n));
   if (unknown.length) { console.error(`No service named ${unknown.join(", ")}. The services are: ${cfg.services.map((s) => s.name).join(", ")}.`); process.exit(1); }
   const runs = path.resolve(root, cfg.runs || "untangled-runs");
@@ -262,4 +283,64 @@ function listenAndOpen(app, port, openPath, openBrowser, ready, triesLeft = 20) 
     if (e.code === "EADDRINUSE" && triesLeft > 0) listenAndOpen(app, port + 1, openPath, openBrowser, ready, triesLeft - 1);
     else { console.error(`Couldn't start on port ${port}: ${e.message}`); process.exit(1); }
   });
+}
+
+/** `untangled up` for a Docker Compose project: the Python services run in their containers, recorded (server/compose.js). */
+async function upCompose({ root, cfg, files, set, names, dryRun, open, port, compose, auto }) {
+  const { spawnSync } = await import("node:child_process");
+  const fail = (m) => { console.error(m); process.exit(1); };
+  let config;
+  try { config = compose.composeConfig(root, files); } catch (e) {
+    if (auto && /isn't installed/.test(e.message)) { console.log(`Found ${files[0]}, but Docker isn't installed: starting the services here instead.\n`); return; }
+    fail(e.message);
+  }
+  const all = Object.keys(config.services || {});
+  const unknown = (names || []).filter((n) => !all.includes(n));
+  if (unknown.length) fail(`No service named ${unknown.join(", ")} in ${files.join(", ")}. The services are: ${all.join(", ")}.`);
+  const runs = path.resolve(root, (cfg && cfg.runs) || "untangled-runs");
+  const fileArgs = files.flatMap((f) => ["-f", f]);
+  const imageOf = (name) => config.services[name].image || `${config.name}-${name}`;
+  // Each service's command and working folder may be in its image: build or pull the missing ones first (as `up` would).
+  if (!dryRun) {
+    const missing = all.filter((n) => !compose.imageInfo(imageOf(n)));
+    const build = missing.filter((n) => config.services[n].build), pull = missing.filter((n) => !config.services[n].build);
+    if (build.length) { console.log(`Building ${build.join(", ")}…`); if (spawnSync("docker", ["compose", ...fileArgs, "build", ...build], { cwd: root, stdio: "inherit" }).status !== 0) fail("docker compose build failed."); }
+    if (pull.length) { console.log(`Pulling ${pull.join(", ")}…`); if (spawnSync("docker", ["compose", ...fileArgs, "pull", ...pull], { cwd: root, stdio: "inherit" }).status !== 0) fail("docker compose pull failed."); }
+  }
+  const images = Object.fromEntries(all.map((n) => [imageOf(n), compose.imageInfo(imageOf(n))]));
+  const plan = compose.planCompose(config, { runs, images, record: set.record || [], skip: set.skip || [], only: names });
+  console.log(`Docker Compose project ${config.name} (${files.join(", ")}):`);
+  for (const s of plan.services) {
+    console.log(`  ${s.name.padEnd(16)} ${s.recorded ? `recorded (code in ${s.workdir}${s.hostRoot ? `, here ${path.relative(root, s.hostRoot) || "."}` : ""})` : `runs as usual: ${s.why}`}`);
+    for (const n of s.notes) console.log(`  ${"".padEnd(16)} note: ${n}`);
+  }
+  if (auto) console.log(`(To start the services without Docker instead: untangled up --local)`);
+  if (!plan.services.some((s) => s.recorded)) console.log(`No service looks like Python. To record one anyway, list it in ${path.join(root, "untangled.json")}: { "compose": { "record": ["name"] } }`);
+  const overrideFile = path.join(runs, "compose.untangled.yml");
+  if (dryRun) {
+    console.log(`\nThe override Untangle adds (${path.relative(process.cwd(), overrideFile)}):\n${JSON.stringify(plan.override, null, 2)}`);
+    process.exit(0);
+  }
+  fs.mkdirSync(runs, { recursive: true });
+  try { fs.chmodSync(runs, 0o777); } catch { /* containers running as another user then can't write: they say so */ }
+  fs.writeFileSync(overrideFile, `# Written by untangled up: runs the Python services under the recorder. Safe to delete.\n${JSON.stringify(plan.override, null, 2)}\n`);
+  const running = compose.startCompose(root, files, overrideFile, plan);
+  const { createLocalApp } = await import("../server/local.js");
+  const app = createLocalApp({ root, runs, services: running.services });
+  const n = plan.services.filter((s) => s.recorded).length;
+  listenAndOpen(app, port, "/runs", open, (url) => {
+    console.log(`\nUntangle is recording ${n} of ${plan.services.length} services, in their containers.`);
+    console.log(`Use your app as usual. Every request, task and method shows up here, live:\n  ${url}\nPress Ctrl+C to stop everything.\n`);
+  });
+  const done = async (code) => {
+    await running.stop();
+    const count = fs.readdirSync(runs).filter((f) => f.endsWith(".json")).length;
+    console.log(`${count} recording${count === 1 ? "" : "s"} in ${path.relative(process.cwd(), runs) || runs}. Browse them again any time with: untangled ${path.relative(process.cwd(), root) || "."}  (then "Recorded requests")`);
+    process.exit(code);
+  };
+  let stopping = false;
+  process.on("SIGINT", () => { if (stopping) process.exit(130); stopping = true; console.log("\nStopping the containers…"); done(0); });
+  process.on("SIGTERM", () => done(0));
+  running.child.on("exit", (code) => { if (!stopping) { stopping = true; console.log(`docker compose stopped (exit code ${code}).`); done(code || 0); } });
+  await new Promise(() => {});
 }

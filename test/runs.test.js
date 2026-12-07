@@ -359,3 +359,48 @@ test("gRPC recordings are labelled by method and status, and a non-OK status cou
   assert.match(r.source, /catalog--xClient: NOT_FOUND: no item x · 20 ms/);
   assert.equal(r.stats.errors, 3, "the call to prices, the handler and the reply to the client");
 });
+
+/* ---- Celery ----
+   The example shop's real tasks (examples/compose/app/tasks.py) on a real prefork worker, with a folder as the
+   queue (no Redis). Skipped when celery isn't installed in the Python used (CI installs it). */
+const hasCelery = spawnSync(py, ["-c", "import celery"]).status === 0;
+test("Celery: each task sent is followed into the worker process that ran it, failures included", { skip: !hasCelery && "celery isn't installed", timeout: 60000 }, async () => {
+  const runs = fs.mkdtempSync(path.join(os.tmpdir(), "untangle-celery-"));
+  const env = { ...process.env, CELERY_BROKER_URL: "filesystem://", CELERY_QUEUE_DIR: path.join(runs, "queue") };
+  const worker = runPy(py, ["--requests", "--runs", runs, "--service", "worker", "-m", "celery", "-A", "tasks", "worker", "-P", "prefork", "-c", "2", "--loglevel=info"],
+    { cwd: path.join(root, "examples/compose/app"), env, stdio: ["ignore", "pipe", "pipe"] });
+  let log = "";
+  worker.stdout.on("data", (d) => { log += d; }); worker.stderr.on("data", (d) => { log += d; });
+  const until = async (ok, what) => { for (let i = 0; i < 150 && !ok(); i++) await new Promise((r) => setTimeout(r, 100)); if (!ok()) throw new Error(`${what}: ${log.slice(-600)}`); };
+  const tasks = () => fs.readdirSync(runs).filter((f) => f.endsWith(".json") && f.includes("-worker-"));
+  try {
+    await until(() => /ready\./.test(log), "the worker didn't start");
+    const sent = spawnSync(py, [path.join(root, "bin/flowtrace.py"), "--out", path.join(runs, "send.out"), "--runs", runs, "--service", "api", "send.py"],
+      { cwd: path.join(root, "test/celery"), env, encoding: "utf8" });
+    assert.equal(sent.status, 0, sent.stderr);
+    await until(() => tasks().length === 4, "the worker didn't record 4 tasks");
+  } finally {
+    await stopAll([worker]);
+  }
+  const docs = fs.readdirSync(runs).filter((f) => f.endsWith(".json")).map((f) => JSON.parse(fs.readFileSync(path.join(runs, f), "utf8")));
+  const [api] = docs.filter((d) => d.service === "api"), work = docs.filter((d) => d.service === "worker");
+  assert.deepEqual(api.hops.map((h) => [h.kind, h.task, h.queue]), [["celery", "tasks.reserve_stock", "celery"], ["celery", "tasks.send_receipt", "celery"],
+    ["celery", "tasks.reserve_stock", "celery"], ["celery", "tasks.send_receipt", "celery"]]);
+  assert.ok(api.hops.every((h) => h.callFile === "send.py" && api.calls.find((c) => c.id === h.caller).qualname === "place"), "each send points at its line in place()");
+  for (const d of work) {
+    const hop = api.hops.find((h) => h.span === d.parentSpan);
+    assert.ok(hop, "each task continues the trace of the send that queued it");
+    assert.equal(d.trace, api.trace);
+    assert.deepEqual([d.request.method, d.request.path, d.messaging.task, d.messaging.id], ["TASK", hop.task, hop.task, hop.id]);
+  }
+  const failed = work.filter((d) => d.request.status === "FAILURE");
+  assert.equal(failed.length, 1);
+  assert.equal(failed[0].request.error, "OutOfStock: no mug left");
+  assert.equal(failed[0].calls.find((c) => c.qualname === "Warehouse.reserve").error, "OutOfStock: no mug left");
+  assert.deepEqual(work.map((d) => d.request.status).sort(), ["FAILURE", "SUCCESS", "SUCCESS", "SUCCESS"]);
+
+  const [r] = stitchRecordings(docs);
+  assert.match(r.source, /api__send_py-\)celery__Celery_queue_: send task reserve_stock\n\s+celery__Celery_queue_-\)worker: run reserve_stock · [\d.]+ ms later\n\s+worker->>worker__tasks: reserve_stock\(order_id=1001, item='tea', qty=2\)/);
+  assert.match(r.source, /worker--xcelery__Celery_queue_: FAILURE: OutOfStock: no mug left/);
+  assert.match(r.source, /participant celery__Celery_queue_ as celery \(Celery queue\)/);
+});

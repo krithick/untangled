@@ -27,6 +27,10 @@ hop. With --requests, each message a consumer receives becomes its own recording
 consumer asks for the next one, continuing the trace that published it (install_kafka_hooks). `untangled runs` then joins the
 recordings of one trace, from every service, into one diagram (stitchRecordings in public/js/trace.js).
 
+Celery. Sending a task (delay, apply_async, send_task) adds a traceparent message header and records a "celery"
+hop; with --requests, each task a worker runs is its own recording, continuing that trace, with its final state
+(install_celery_hooks). Prefork workers work: the pool's processes are forked with the recorder in place.
+
 gRPC (grpcio, sync and grpc.aio). Channels add traceparent to each call's metadata and record a "grpc" hop with
 its status code; with --requests, every call a grpc server handles is its own recording (install_grpc_hooks).
 
@@ -132,7 +136,7 @@ class Request:
     """One recording: an incoming HTTP request (--requests), or the whole run."""
 
     def __init__(self, kind, frame=None):
-        self.kind = kind                  # "run", "wsgi", "http.server", "asgi", "kafka" or "grpc"
+        self.kind = kind                  # "run", "wsgi", "http.server", "asgi", "kafka", "grpc" or "celery"
         self.frame = frame                # the entry frame: a request ends when it returns (or, for asgi, when its task ends)
         self.root_rec = None              # set when that frame is the project's own function (an app in the project)
         self.calls, self.hops, self.frames = [], [], []
@@ -141,8 +145,8 @@ class Request:
         self.method = self.path = self.trace = self.parent_span = None
         self.span = new_id(8)
         self.truncated = self.done = False
-        self.messaging = None             # for a Kafka message: {system, topic, partition, offset, key, group, count}
-        self.status = self.error = None   # for a gRPC call: its status code ("OK", "NOT_FOUND"...) and what failed
+        self.messaging = None             # Kafka: {system, topic, partition, offset, key, group, count}; Celery: {system, task, id, queue, retries}
+        self.status = self.error = None   # gRPC: its status code ("OK", "NOT_FOUND"...); Celery: the task's state; and what failed
 
     def fill(self, method, path, traceparent):
         self.method, self.path = method, path
@@ -542,7 +546,7 @@ class Recorder:
             c["start"] = req.since(c["start"])
             c["end"] = req.since(c.get("end", end))
         return {"format": "untangle-code-trace", "version": 2, "language": "python", "python": sys.version.split()[0],
-                "service": self.service, "root": self.root, "command": command,
+                "service": self.service, "root": getattr(self, "host_root", None) or self.root, "command": command,
                 "trace": req.trace_id(), "span": req.span, "parentSpan": req.parent_span,
                 "request": self.request_doc(req),
                 "startedAt": req.wall, "duration": req.since(end), "truncated": req.truncated,
@@ -837,6 +841,74 @@ def install_kafka_hooks(rec):
         confluent_kafka.Producer, confluent_kafka.Consumer = Producer, Consumer
     except Exception:
         pass
+
+
+def install_celery_hooks(rec):
+    """Celery, if installed, through its signals: before_task_publish (in the program sending the task) adds a
+    traceparent header and records a "celery" hop {kind, task, id, queue}; task_prerun and task_postrun (in the
+    worker, in whichever pool process or thread runs the task) record the task as its own request. A task run
+    eagerly (task_always_eager, or apply()) inside a request is just part of that request."""
+    try:
+        from celery import signals
+    except Exception:
+        return
+    running = {}  # task id -> (request, context token)
+
+    def published(sender=None, headers=None, body=None, routing_key=None, **kw):
+        try:
+            req = rec.current()
+            if req is None or req.done or not isinstance(headers, dict):
+                return
+            task = headers.get("task") or sender or (body.get("task") if isinstance(body, dict) else None)
+            task_id = headers.get("id") or (body.get("id") if isinstance(body, dict) else None)
+            span = new_id(8)
+            hop = rec.new_hop(req, {"span": span, "kind": "celery", "task": str(task), "queue": str(routing_key or "celery")})
+            hop["end"] = hop["at"]
+            if task_id:
+                hop["id"] = str(task_id)
+            headers["traceparent"] = "00-%s-%s-01" % (req.trace_id(), span)
+        except Exception:
+            pass
+
+    def started(sender=None, task_id=None, task=None, **kw):
+        try:
+            if not rec.requests or task is None:
+                return
+            current = CURRENT.get()
+            if current is not None and current.kind != "celery" and not current.done:
+                return  # run eagerly inside a request: part of it
+            r = task.request
+            traceparent = getattr(r, "traceparent", None) or ((r.headers or {}).get("traceparent") if isinstance(getattr(r, "headers", None), dict) else None)
+            req = Request("celery")
+            req.fill("TASK", task.name, traceparent)
+            info = getattr(r, "delivery_info", None) or {}
+            req.messaging = {"system": "celery", "task": task.name, "id": str(task_id), "queue": info.get("routing_key"),
+                             "retries": getattr(r, "retries", 0) or 0}
+            running[task_id] = (req, CURRENT.set(req))
+        except Exception:
+            pass
+
+    def failed(sender=None, task_id=None, exception=None, **kw):
+        hit = running.get(task_id)
+        if hit and exception is not None:
+            hit[0].error = describe_error(type(exception), exception)
+
+    def finished(sender=None, task_id=None, state=None, **kw):
+        hit = running.pop(task_id, None)
+        if not hit:
+            return
+        req, token = hit
+        req.status = state or "SUCCESS"
+        rec.finish(req)
+        try:
+            CURRENT.reset(token)
+        except Exception:
+            CURRENT.set(None)
+
+    signals.before_task_publish.connect(published, weak=False)
+    signals.task_prerun.connect(started, weak=False)
+    signals.task_failure.connect(failed, weak=False)
+    signals.task_postrun.connect(finished, weak=False)
 
 
 def install_grpc_hooks(rec):
@@ -1144,11 +1216,24 @@ def main(argv):
     p.add_argument("--runs", help="folder for recordings that `untangled runs` joins across services")
     p.add_argument("--service", help="this program's name in joined diagrams (default: the folder's name)")
     p.add_argument("--root", default=os.getcwd(), help="only record code inside this folder (default: current folder)")
+    p.add_argument("--host-root", help="where --root is on the host, written into recordings (in a container: its bind mount)")
     p.add_argument("--max-calls", type=int, default=3000, help="stop recording after this many calls (per request with --requests)")
     p.add_argument("-m", dest="module", help="run a module, like python -m")
     p.add_argument("target", nargs="?", help="the script to run")
     p.add_argument("args", nargs=argparse.REMAINDER, help="arguments for the script")
-    opts = p.parse_args(argv)
+    # Everything after "-m module" belongs to that module (celery -A tasks worker...), as with python -m.
+    own, passthrough = list(argv), None
+    for i, a in enumerate(argv):
+        if i > 0 and argv[i - 1] in ("--out", "--runs", "--service", "--root", "--max-calls", "--host-root"):
+            continue
+        if a == "-m" and i + 1 < len(argv):
+            own, passthrough = argv[:i + 2], argv[i + 2:]
+            break
+        if not a.startswith("-"):
+            break  # the script: what follows is its own arguments
+    opts = p.parse_args(own)
+    if passthrough is not None:
+        opts.target, opts.args = None, passthrough
     if not opts.module and not opts.target:
         p.error("give a script to run, or -m module")
     if opts.requests and not opts.runs:
@@ -1157,7 +1242,7 @@ def main(argv):
         p.error("give --out FILE")
 
     if opts.module:
-        args = ([opts.target] if opts.target else []) + opts.args
+        args = opts.args
         main_file = None
         try:
             import importlib.util
@@ -1180,6 +1265,7 @@ def main(argv):
     if opts.runs:
         os.makedirs(opts.runs, exist_ok=True)
     count = [0]
+    main_pid = os.getpid()
 
     def save_request(req):
         doc = rec.to_doc(req, command)
@@ -1189,9 +1275,18 @@ def main(argv):
         sys.stderr.write("untangled: recorded %s %s (%d calls)\n" % (req.method or "?", req.path or "", len(req.calls)))
 
     rec = Recorder(opts.root, opts.max_calls, main_file, service, opts.requests, save_request)
+    rec.host_root = opts.host_root
     install_http_hooks(rec)
     install_kafka_hooks(rec)
     install_grpc_hooks(rec)
+    install_celery_hooks(rec)
+    if os.getpid() == 1:
+        # The first process of a container ignores SIGTERM unless it handles it, so `docker compose stop` would wait
+        # and then kill it. Exit cleanly instead (servers like uvicorn and celery put their own handler here, and
+        # uvicorn re-raises SIGTERM once it has shut down, which must not turn into a failure exit code).
+        import signal
+        if signal.getsignal(signal.SIGTERM) == signal.SIG_DFL:
+            signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
     status, failure = 0, None
     threading.settrace(rec.tracer)
     sys.settrace(rec.tracer)
@@ -1219,7 +1314,8 @@ def main(argv):
             rec.run.frames = []
 
     if opts.requests:
-        sys.stderr.write("untangled: %d request%s recorded in %s\n" % (count[0], "" if count[0] == 1 else "s", opts.runs))
+        if count[0] or os.getpid() == main_pid:  # a forked worker process (Celery's pool) says nothing at its exit
+            sys.stderr.write("untangled: %s recorded in %s\n" % ("%d request%s" % (count[0], "" if count[0] == 1 else "s") if count[0] else "recordings (from this program's worker processes, if any) are", opts.runs))
         return status
     doc = rec.to_doc(rec.run, command)
     doc.update(exitCode=status, failure=failure)

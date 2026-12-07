@@ -54,6 +54,8 @@ export function splitCommand(cmd) {
 
 /** A service's "run" command → the recorder's arguments (script.py args, or -m module args), with notes about
     what was changed: --reload is dropped (it restarts in a new process the recorder doesn't follow). */
+// Console scripts whose module has another name.
+const MODULES = { "django-admin": "django" };
 export function recorderArgs(run) {
   const { tokens, env } = splitCommand(run);
   const notes = [];
@@ -65,7 +67,7 @@ export function recorderArgs(run) {
     args = tokens.slice(i);
     if (!args.length) throw new Error(`"${run}" doesn't say what to run`);
   } else if (/\.py$/i.test(tokens[0])) args = tokens;
-  else if (/^[A-Za-z_][\w.-]*$/.test(tokens[0]) && !NOT_PYTHON.has(tokens[0].toLowerCase())) args = ["-m", tokens[0].replace(/-/g, "_"), ...tokens.slice(1)]; // uvicorn, gunicorn, flask, celery...
+  else if (/^[A-Za-z_][\w.-]*$/.test(tokens[0]) && !NOT_PYTHON.has(tokens[0].toLowerCase())) args = ["-m", MODULES[tokens[0]] || tokens[0].replace(/-/g, "_"), ...tokens.slice(1)]; // uvicorn, gunicorn, flask, celery...
   else throw new Error(`"${tokens[0]}" isn't a Python program, so it can't be recorded`);
   const before = args.length;
   args = args.filter((a, j) => a !== "--reload" && !(args[j - 1] === "--reload-dir") && a !== "--reload-dir");
@@ -140,6 +142,7 @@ export function readConfig(root) {
   if (!fs.existsSync(file)) return null;
   let cfg;
   try { cfg = JSON.parse(fs.readFileSync(file, "utf8")); } catch (e) { throw new Error(`${CONFIG} isn't valid JSON: ${e.message}`); }
+  if (cfg && cfg.compose && cfg.services === undefined) cfg.services = []; // a Compose project: the services come from its compose file
   if (!cfg || !Array.isArray(cfg.services)) throw new Error(`${CONFIG} needs a "services" list, like: { "services": [ { "name": "api", "dir": "api", "run": "python app.py" } ] }`);
   const names = new Set();
   for (const [i, s] of cfg.services.entries()) {

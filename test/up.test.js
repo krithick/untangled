@@ -163,3 +163,116 @@ test("untangled up starts every service, records a checkout across them, and sto
   assert.ok(docs.every((d) => d.root === dir), "recorded with the whole folder as the root, so shared code counts");
   assert.ok(docs.find((d) => d.service === "orders" && d.request.path === "/checkout").calls.some((c) => c.file === "orders/app.py"));
 });
+
+/* ---- Docker Compose (server/compose.js) ---- */
+import { planCompose, dockerfileInfo, findComposeFile } from "../server/compose.js";
+
+test("Compose: Python services get the recorder in their container; databases and the rest run as they are", () => {
+  const dir = tmp("compose");
+  write(dir, { "app/Dockerfile": "FROM python:3.12-slim AS base\nWORKDIR /tmp\nFROM base\nWORKDIR /srv\nWORKDIR app\nCMD [\"uvicorn\", \"main:app\", \"--host\", \"0.0.0.0\"]\n",
+    "docker-compose.yml": "services: {}\n" });
+  assert.equal(findComposeFile(dir), "docker-compose.yml");
+  assert.deepEqual(dockerfileInfo({ build: { context: path.join(dir, "app") } }), { cmd: ["uvicorn", "main:app", "--host", "0.0.0.0"], entrypoint: [], workdir: "/srv/app" });
+  const config = { name: "shop", services: {
+    api: { build: { context: path.join(dir, "app") }, volumes: [{ type: "bind", source: path.join(dir, "app"), target: "/srv/app" }],
+      command: ["uvicorn", "main:app", "--reload", "--port", "8000"], environment: { DB: "postgres://db/shop" } },
+    worker: { image: "shop-worker", command: "celery -A tasks worker -c 2" },
+    scheduler: { image: "shop-scheduler" },
+    entry: { image: "py-entry", working_dir: "/code", entrypoint: ["python", "-m", "jobs.run"] },
+    script: { image: "scripted" },
+    venv: { image: "venv-app", command: ["/opt/venv/bin/python", "app.py"] },
+    db: { image: "postgres:16" },
+    cache: { image: "redis:7", command: ["redis-server", "--appendonly", "yes"] },
+    rooted: { image: "rooted", command: ["python", "-m", "http.server"] },
+  } };
+  const images = {
+    "shop-worker": { cmd: [], entrypoint: [], workdir: "/app" },
+    "shop-scheduler": { cmd: ["celery", "-A", "tasks", "beat"], entrypoint: [], workdir: "/app" },
+    "py-entry": { cmd: ["--fast"], entrypoint: ["/bin/sh"], workdir: "/" },
+    scripted: { cmd: ["gunicorn", "app:app"], entrypoint: ["docker-entrypoint.sh"], workdir: "/srv" },
+    "venv-app": { cmd: [], entrypoint: [], workdir: "/opt/app" },
+    "postgres:16": { cmd: ["postgres"], entrypoint: ["docker-entrypoint.sh"], workdir: "/" },
+    rooted: { cmd: [], entrypoint: [], workdir: "" },
+  };
+  const { services, override } = planCompose(config, { runs: "/runs", images, tracer: "/u/flowtrace.py" });
+  const by = Object.fromEntries(services.map((s) => [s.name, s]));
+  assert.deepEqual(services.filter((s) => s.recorded).map((s) => s.name), ["api", "worker", "scheduler", "entry", "script", "venv"]);
+  assert.match(by.db.why, /docker-entrypoint\.sh|postgres isn't a Python program/);
+  assert.equal(by.cache.why, "redis-server isn't a Python program");
+  assert.match(by.rooted.why, /working directory is \//);
+  const api = override.services.api;
+  assert.deepEqual(api.command.slice(0, 4), ["sh", "-c", 'exec "$(command -v python || command -v python3)" "$@"', "untangled"]);
+  assert.deepEqual(api.command.slice(4), ["/untangled/flowtrace.py", "--requests", "--runs", "/untangled/runs", "--service", "api", "--root", "/srv/app",
+    "--host-root", path.join(dir, "app"), "-m", "uvicorn", "main:app", "--port", "8000"]);
+  assert.deepEqual(api.volumes, ["/u/flowtrace.py:/untangled/flowtrace.py:ro", "/runs:/untangled/runs"]);
+  assert.equal(api.environment.PYTHONUNBUFFERED, "1");
+  assert.equal(api.entrypoint, undefined, "no entrypoint to replace");
+  assert.match(by.api.notes[0], /--reload left out/);
+  assert.equal(by.api.hostRoot, path.join(dir, "app"), "the bind mount says where the code is here");
+  assert.deepEqual(override.services.worker.command.slice(-7), ["-m", "celery", "-A", "tasks", "worker", "-c", "2"]);
+  assert.deepEqual(override.services.scheduler.command.slice(-5), ["-m", "celery", "-A", "tasks", "beat"], "the image's CMD is used");
+  assert.equal(by.worker.hostRoot, null);
+  assert.match(by.worker.notes.at(-1), /isn't mounted/);
+  // A Python entrypoint is folded into the command (and replaced); a shell-script entrypoint stays and runs ours.
+  assert.deepEqual(override.services.entry.entrypoint, []);
+  assert.deepEqual(override.services.entry.command.slice(-2), ["-m", "jobs.run"], "a compose entrypoint drops the image's CMD");
+  assert.equal(override.services.script.entrypoint, undefined);
+  assert.deepEqual(override.services.script.command.slice(-3), ["-m", "gunicorn", "app:app"]);
+  assert.equal(override.services.venv.command[0], "/opt/venv/bin/python", "an explicit interpreter is kept");
+  assert.deepEqual(override.services.venv.command.slice(-1), ["app.py"]);
+  assert.ok(!override.services.db && !override.services.cache && !override.services.rooted);
+
+  const picked = planCompose(config, { runs: "/runs", images, only: ["api"], skip: ["api"], record: ["cache"] });
+  assert.equal(picked.services.find((s) => s.name === "api").why, "left out");
+  assert.deepEqual(Object.keys(planCompose(config, { runs: "/runs", images, only: ["api", "worker"] }).override.services), ["api", "worker"]);
+  const unbuilt = planCompose({ name: "x", services: { web: { image: "nothing-here" } } }, { runs: "/runs" });
+  assert.match(unbuilt.services[0].why, /isn't here yet/);
+});
+
+/* With Docker running (UNTANGLE_TEST_DOCKER=1): the example shop in examples/compose, for real. Its images are
+   built from mirror.gcr.io, so Docker Hub's pull limit doesn't apply; a CA file for a proxy can be given in
+   UNTANGLE_TEST_DOCKER_CA. */
+const docker = process.env.UNTANGLE_TEST_DOCKER === "1";
+test("Compose for real: an order is followed from the API container through Redis into the Celery worker container", { skip: !docker && "set UNTANGLE_TEST_DOCKER=1 to run it", timeout: 600000 }, async () => {
+  const dir = tmp("compose-real");
+  fs.cpSync(path.join(root, "examples/compose"), dir, { recursive: true });
+  let dockerfile = fs.readFileSync(path.join(dir, "app/Dockerfile"), "utf8").replace("FROM python:3.12-slim", "FROM mirror.gcr.io/library/python:3.12-slim");
+  if (process.env.UNTANGLE_TEST_DOCKER_CA) {
+    fs.copyFileSync(process.env.UNTANGLE_TEST_DOCKER_CA, path.join(dir, "app/ca.crt"));
+    dockerfile = dockerfile.replace(/^(FROM .*)$/m, "$1\nCOPY ca.crt /ca.crt\nENV PIP_CERT=/ca.crt");
+  }
+  fs.writeFileSync(path.join(dir, "app/Dockerfile"), dockerfile);
+  const port = 18000 + Math.floor(Math.random() * 1000);
+  fs.writeFileSync(path.join(dir, "docker-compose.yml"), fs.readFileSync(path.join(dir, "docker-compose.yml"), "utf8")
+    .replace("image: redis:7-alpine", "image: mirror.gcr.io/library/redis:7-alpine").replaceAll("build: ./app", "build: {context: ./app, network: host}")
+    .replace('"8000:8000"', `"${port}:8000"`));
+  const up = spawn(process.execPath, [path.join(root, "bin/untangle.js"), "up", "--no-open", "--port", String(port + 1000)], { cwd: dir, stdio: ["ignore", "pipe", "pipe"] });
+  let log = "";
+  up.stdout.on("data", (d) => { log += d; }); up.stderr.on("data", (d) => { log += d; });
+  const until = async (ok, what, secs = 300) => { for (let i = 0; i < secs * 2 && !(await ok()); i++) await new Promise((r) => setTimeout(r, 500)); if (!(await ok())) throw new Error(`${what}:\n${log.slice(-1500)}`); };
+  const runs = path.join(dir, "untangled-runs");
+  try {
+    await until(() => /celery@\S+ ready/.test(log) && /Uvicorn running/.test(log), "the containers didn't start");
+    assert.match(log, /api\s+recorded \(code in \/app, here app\)/);
+    assert.match(log, /redis\s+runs as usual: redis-server isn't a Python program/);
+    const res = await fetch(`http://localhost:${port}/orders?item=mug&qty=5`, { method: "POST" });
+    assert.equal(res.status, 200);
+    await until(() => fs.readdirSync(runs).filter((f) => f.includes("-worker-")).length === 2, "the worker didn't record both tasks", 30);
+    const page = await (await fetch(`http://localhost:${port + 1000}/api/runs`)).json();
+    assert.deepEqual(page.services.map((s) => [s.name, s.recorded]), [["api", true], ["redis", false], ["worker", true]]);
+    const hit = page.hits.find((h) => h.title === "POST /orders?item=mug&qty=5");
+    assert.deepEqual([hit.services, hit.errors], [["api", "worker"], 2]);
+    const opened = await (await fetch(`http://localhost:${port + 1000}/api/runs/open`, { method: "POST", headers: { "content-type": "application/json", "X-Requested-With": "untangle" }, body: JSON.stringify({ trace: hit.trace }) })).json();
+    const src = fs.readFileSync(path.join(dir, opened.path), "utf8");
+    assert.match(src, /api__OrderService-\)celery__Celery_queue_: send task reserve_stock/);
+    assert.match(src, /worker--xcelery__Celery_queue_: FAILURE: OutOfStock: no mug left/);
+    assert.match(src, /%% code: \d+ app\/tasks\.py:\d+ raise OutOfStock/, "code locations are paths in this folder");
+  } finally {
+    const exited = new Promise((r) => (up.exitCode !== null ? r() : up.on("exit", r)));
+    up.kill("SIGINT");
+    await exited;
+  }
+  const states = spawnSync("docker", ["compose", "ps", "--all", "--format", "{{.Service}} {{.ExitCode}}"], { cwd: dir, encoding: "utf8" }).stdout.trim().split("\n").sort();
+  assert.deepEqual(states, ["api 0", "redis 0", "worker 0"], "every container stopped cleanly");
+  spawnSync("docker", ["compose", "down", "--rmi", "local"], { cwd: dir });
+});

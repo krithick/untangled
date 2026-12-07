@@ -287,7 +287,7 @@ export function codeFlowToMermaid(doc, opts = {}) {
    are hops too (kind "grpc", path "/package.Service/Method", status a gRPC code name such as "NOT_FOUND"), and a
    service's recording of an incoming gRPC call has request.method "GRPC" and request.status.
    File paths are made relative to the services' common folder ("orders/app.py"), so the code view finds them
-   when local mode is opened there. Returns [{ trace, name, source, stats }], oldest first.
+   when local mode is opened there (or to opts.base, the folder it serves). Returns [{ trace, name, source, stats }], oldest first.
    opts.focus = { span, call } draws one call instead, and everything under it (into other services too). */
 export function stitchRecordings(input, opts = {}) {
   const docs = (Array.isArray(input) ? input : [input]).filter((d) => d && d.format === "untangle-code-trace" && d.trace);
@@ -305,7 +305,9 @@ function stitchTrace(group, opts) {
   for (const list of reached.values()) list.sort((a, b) => (a.startedAt || 0) - (b.startedAt || 0));
   const hopSpans = new Set(group.flatMap((d) => (d.hops || []).map((h) => h.span)));
   const roots = group.filter((d) => !d.parentSpan || !hopSpans.has(d.parentSpan)).sort((a, b) => (a.startedAt || 0) - (b.startedAt || 0));
-  const base = commonDir(group.map((d) => d.root).filter(Boolean));
+  // Relative to opts.base (the folder local mode serves) when every service is in it, else to their common folder.
+  const dirs = group.map((d) => d.root).filter(Boolean);
+  const base = opts.base && dirs.every((r) => under(r, opts.base)) ? segs(opts.base).join("/") : commonDir(dirs);
   const rel = (d, f) => { if (!f) return f; const pre = d.root ? relDir(base, d.root) : ""; return pre ? `${pre}/${f}` : f; };
   const names = new Map(), svcKey = (s) => `svc|${s}`;
   const name = (k, n, actor) => { if (!names.has(k)) names.set(k, { name: n, actor }); return k; };
@@ -332,21 +334,28 @@ function stitchTrace(group, opts) {
   /* Kafka: the producer publishes to the topic and goes on; each consumer that processed the message takes it
      from the topic later. Async arrows (-)) and no replies, because nothing answers a message. */
   const topicKey = (t) => name(`topic|${t}`, `${t} (Kafka topic)`);
+  const queueKey = (q) => name(`queue|${q}`, `${q} (Celery queue)`);
+  /* Celery works the same way: the sender queues the task and goes on; a worker runs it later. A task that
+     didn't succeed answers the queue with its state (FAILURE, RETRY), as Celery records it. */
   function consumeNode(c, from, publishedAt) {
     const m = c.messaging || {}, entry = name(svcKey(c.service || "service"), c.service || "service");
     const lag = publishedAt != null && c.startedAt != null ? c.startedAt - publishedAt : null;
-    const n = { from, to: entry, arrow: "-)", quiet: true, error: false, callAt: null, retAt: null,
-      label: `consume${m.count > 1 ? ` ${m.count} messages` : ""}${m.group ? ` (group ${m.group})` : ""}${lag != null && lag >= 0 ? ` · ${ms(lag)} later` : ""}`,
+    const later = lag != null && lag >= 0 ? ` · ${ms(lag)} later` : "";
+    const q = c.request || {}, failed = m.system === "celery" && !!q.status && q.status !== "SUCCESS";
+    const n = { from, to: entry, arrow: "-)", quiet: !failed, error: failed, callAt: null, retAt: null,
+      label: m.system === "celery" ? `run ${String(m.task || "task").split(".").pop()}${m.retries ? ` (retry ${m.retries})` : ""}${later}`
+        : `consume${m.count > 1 ? ` ${m.count} messages` : ""}${m.group ? ` (group ${m.group})` : ""}${later}`,
+      reply: failed ? `${q.status}${q.error ? `: ${q.error}` : ""}` : "",
       kids: nodesOf(c, entry) };
     n.sig = `consume:${c.span}`;
     return n;
   }
   function hopNode(d, h, from) {
-    if (h.kind === "kafka") {
-      const to = topicKey(h.topic);
+    if (h.kind === "kafka" || h.kind === "celery") {
+      const to = h.kind === "celery" ? queueKey(h.queue || "celery") : topicKey(h.topic);
       const publishedAt = d.startedAt != null && h.at != null ? d.startedAt + h.at : null;
       const n = { from, to, arrow: "-)", quiet: true, error: false, retAt: null,
-        label: `publish${h.key != null ? ` key=${h.key}` : ""}`, callAt: whereAt(rel(d, h.callFile), h.callLine, h.callCode),
+        label: h.kind === "celery" ? `send task ${String(h.task || "task").split(".").pop()}` : `publish${h.key != null ? ` key=${h.key}` : ""}`, callAt: whereAt(rel(d, h.callFile), h.callLine, h.callCode),
         kids: (reached.get(h.span) || []).map((c) => consumeNode(c, to, publishedAt)) };
       n.sig = `hop:${h.span}`;
       return n;
@@ -377,8 +386,8 @@ function stitchTrace(group, opts) {
     first.push(from);
     top.push(w.node(focusCall, from));
   } else for (const r of roots) {
-    if (r.messaging && r.messaging.system === "kafka") { // a consumed message whose producer wasn't recorded
-      const from = topicKey(r.messaging.topic);
+    if (r.messaging && (r.messaging.system === "kafka" || r.messaging.system === "celery")) { // its sender wasn't recorded
+      const from = r.messaging.system === "celery" ? queueKey(r.messaging.queue || "celery") : topicKey(r.messaging.topic);
       first.push(from);
       top.push(consumeNode(r, from, null));
     } else if (r.request) {
@@ -409,6 +418,7 @@ function stitchTrace(group, opts) {
 
 /* What a recording was: "POST /checkout", "gRPC shop.Inventory/Reserve", "Message on order-events", "Run of x.py". */
 function hitTitle(d) {
+  if (d.messaging && d.messaging.system === "celery") return `Task ${d.messaging.task}`;
   if (d.messaging) return `Message on ${d.messaging.topic}`;
   if (!d.request) return `Run of ${scriptName(d)}`;
   return d.request.method === "GRPC" ? `gRPC ${String(d.request.path || "").replace(/^\//, "")}` : `${d.request.method} ${d.request.path}`;
@@ -516,4 +526,5 @@ function commonDir(paths) {
   for (const p of paths.slice(1)) { const s = segs(p); let i = 0; while (i < common.length && i < s.length && common[i] === s[i]) i++; common = common.slice(0, i); }
   return common.join("/");
 }
+const under = (dir, base) => { const b = segs(base), d = segs(dir); return b.length <= d.length && b.every((x, i) => x === d[i]); };
 const relDir = (base, dir) => segs(dir).slice(segs(base).length).join("/");

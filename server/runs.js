@@ -71,8 +71,10 @@ export function loadRecordings(dir) {
 export const listHits = (dir) => summarizeRecordings(loadRecordings(dir));
 
 /* A call's file relative to the services' common folder ("orders/app.py"), as the code view expects. */
-function relFile(docs) {
+function relFile(docs, served = null) {
   const roots = [...new Set(docs.map((d) => d.root).filter(Boolean))];
+  const inServed = served && roots.every((r) => r === served || r.startsWith(served + path.sep));
+  if (inServed) return (d, f) => (f && d.root ? [path.relative(served, d.root).split(path.sep).join("/"), f].filter(Boolean).join("/") : f);
   let base = roots.length ? roots[0].split(path.sep) : [];
   for (const r of roots.slice(1)) { const s = r.split(path.sep); let i = 0; while (i < base.length && base[i] === s[i]) i++; base = base.slice(0, i); }
   const baseDir = base.join(path.sep);
@@ -82,8 +84,8 @@ const methodKey = (d, c) => `${d.service || "service"}|${c.qualname || c.name}|$
 
 /** Every function that ran while serving a request, with how often and how it went, most recent first:
     [{ key, service, qualname, file, line, count, errors, avgMs, lastAt }]. */
-export function listMethods(dir) {
-  const docs = loadRecordings(dir), rel = relFile(docs), by = new Map();
+export function listMethods(dir, served = null) {
+  const docs = loadRecordings(dir), rel = relFile(docs, served), by = new Map();
   for (const d of docs) for (const c of d.calls || []) {
     if (!c || c.name === "<script>") continue;
     const key = methodKey(d, c);
@@ -111,11 +113,11 @@ export function methodCalls(dir, key, limit = 200) {
 
 /** Draws one API hit (or, with span and call, one call in it and everything under it) and writes it to
     <dir>/diagrams/, so the editor can open it like any file. Returns the file's path relative to dir. */
-export function writeDiagram(dir, { trace, span, call }) {
+export function writeDiagram(dir, { trace, span, call }, served = null) {
   const group = loadRecordings(dir).filter((d) => d.trace === trace);
   if (!group.length) throw Object.assign(new Error("That request isn't in the recordings any more."), { status: 404 });
   const focus = span && call != null ? { span: String(span), call: Number(call) } : null;
-  const [r] = stitchRecordings(group, focus ? { focus } : {});
+  const [r] = stitchRecordings(group, { ...(focus ? { focus } : {}), ...(served ? { base: served } : {}) });
   const when = new Date(r.startedAt || Date.now()).toISOString().replace(/[-:]/g, "").replace("T", "-").slice(0, 15);
   const name = `${when}-${r.slug}${focus ? `-${String(span).slice(0, 6)}-${focus.call}` : ""}.mmd`;
   fs.mkdirSync(path.join(dir, "diagrams"), { recursive: true });

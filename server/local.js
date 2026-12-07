@@ -243,14 +243,14 @@ export function createLocalApp({ root, runs, services = null }) {
   const runsRel = path.relative(root, runs).split(path.sep).join("/");
   api.get("/runs", wrap((req, res) => res.json({ dir: runsRel || ".", inside: !!runsRel && !runsRel.startsWith(".."), name: path.basename(root),
     services: services ? services() : null, hits: listHits(runs) })));
-  api.get("/runs/methods", wrap((req, res) => res.json({ methods: listMethods(runs) })));
+  api.get("/runs/methods", wrap((req, res) => res.json({ methods: listMethods(runs, root) })));
   api.get("/runs/calls", wrap((req, res) => res.json({ calls: methodCalls(runs, String(req.query.key || "")) })));
   api.post("/runs/open", wrap((req, res) => {
     if (!runsRel || runsRel.startsWith("..")) fail(400, "The recordings folder is outside this folder, so its diagrams can't be opened here.");
     const { trace, span, call } = req.body || {};
     if (typeof trace !== "string" || !/^[0-9a-f]{32}$/.test(trace)) fail(400, "Which request?");
     let file;
-    try { file = writeDiagram(runs, { trace, span: span ? String(span) : null, call: call != null ? Number(call) : null }); }
+    try { file = writeDiagram(runs, { trace, span: span ? String(span) : null, call: call != null ? Number(call) : null }, root); }
     catch (e) { fail(e.status || 400, e.message); }
     res.json({ path: `${runsRel}/${file}` });
   }));
