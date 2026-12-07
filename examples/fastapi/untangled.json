@@ -1,0 +1,7 @@
+{
+  "runs": "untangled-runs",
+  "services": [
+    { "name": "payments", "dir": "payments", "run": "uvicorn app:app --port 8902" },
+    { "name": "shop", "dir": "shop", "run": "uvicorn app:app --port 8901" }
+  ]
+}

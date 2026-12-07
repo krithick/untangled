@@ -2,7 +2,11 @@
 
 `shop` takes `POST /checkout?amount=N`. It checks stock and prices in parallel with `asyncio.gather`, then calls `payments` with `httpx.AsyncClient`. `payments` runs an async fraud check and a card authorization. Both run under uvicorn.
 
-You need FastAPI, uvicorn and httpx installed (`pip install fastapi uvicorn httpx`). Start each service under the recorder, in its own terminal, from this folder:
+You need FastAPI, uvicorn and httpx installed (`pip install fastapi uvicorn httpx`).
+
+The quickest way: from this folder, `npx github:krithick/untangled up` starts both (ports from `untangled.json`) and opens a live page of every request and method; send a few checkouts with the `curl` below and pick one.
+
+Or start each service under the recorder yourself, in its own terminal, from this folder:
 
 ```bash
 cd payments && npx github:krithick/untangled run --requests --runs ../untangled-runs -m uvicorn app:app --port 8902

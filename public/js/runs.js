@@ -1,0 +1,87 @@
+/* The "Recorded" page of local mode (/runs): every API hit and every method recorded in the folder's
+   recordings (written by `untangled up` or `untangled run --requests`), searchable and refreshed while open.
+   Picking a request or one call of a method draws it (POST /api/runs/open) and opens it in the editor. */
+import { api, esc } from "/js/api.js";
+const $ = (id) => document.getElementById(id);
+let tab = "hits", hits = [], methods = null, services = null, open = null, calls = [], busy = false;
+
+function ago(t) {
+  const s = Math.round((Date.now() - t) / 1000);
+  if (s < 5) return "just now";
+  if (s < 60) return `${s} s ago`;
+  if (s < 3600) return `${Math.round(s / 60)} min ago`;
+  if (s < 86400) return `${Math.round(s / 3600)} h ago`;
+  return new Date(t).toLocaleString(undefined, { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
+}
+const ms = (v) => (v >= 1000 ? `${(v / 1000).toFixed(1)} s` : v >= 10 ? `${Math.round(v)} ms` : `${Number(v).toFixed(1)} ms`);
+const plural = (n, w) => `${n} ${w}${n === 1 ? "" : "s"}`;
+const failed = (n) => (n ? ` · <span class="bad">${n} failed</span>` : "");
+const argText = (args) => args.map(([n, v]) => `${n}=${v}`).join(", ");
+
+function render() {
+  const q = $("search").value.trim().toLowerCase(), has = (...xs) => !q || xs.some((x) => String(x || "").toLowerCase().includes(q));
+  $("tab-hits").textContent = `Requests (${hits.length})`;
+  $("tab-methods").textContent = `Methods${methods ? ` (${methods.length})` : ""}`;
+  for (const t of ["hits", "methods"]) { $(`tab-${t}`).classList.toggle("on", tab === t); $(`tab-${t}`).setAttribute("aria-selected", String(tab === t)); }
+  $("svcs").innerHTML = (services || []).map((s) => `<span class="chip" title="${esc(s.error || s.run)}"><span class="dot ${esc(s.state)}"></span>${esc(s.name)}${s.recorded === false ? " · not recorded" : ""}${s.state === "exited" || s.state === "failed" ? ` · stopped${s.code != null ? ` (${esc(s.code)})` : ""}` : ""}</span>`).join("");
+  const empty = !hits.length;
+  $("empty").hidden = !empty; $("list").hidden = empty;
+  if (empty) return;
+  let rows;
+  if (tab === "hits") {
+    const list = hits.filter((h) => has(h.title, ...h.services));
+    rows = list.map((h) => `<li><button class="row" data-trace="${esc(h.trace)}"><span class="fname"><b>${esc(h.title)}</b><span class="svc">${esc(h.services.join(" → "))}</span></span>` +
+      `<span class="fmeta">${plural(h.calls, "call")}${failed(h.errors)} · ${ms(h.duration)} · ${ago(h.startedAt)}</span></button></li>`);
+  } else {
+    const list = (methods || []).filter((m) => has(m.qualname, m.file, m.service));
+    rows = list.map((m) => {
+      let row = `<li><button class="row" data-key="${esc(m.key)}" aria-expanded="${open === m.key}"><span class="fname"><b>${esc(m.qualname)}</b><span class="svc">${esc(m.service)} · ${esc(m.file)}:${m.line}</span></span>` +
+        `<span class="fmeta">ran ${m.count === 1 ? "once" : `${m.count} times`}${failed(m.errors)} · avg ${ms(m.avgMs)} · ${ago(m.lastAt)}</span></button></li>`;
+      if (open === m.key) row += calls.map((c) => `<li class="sub"><button class="row" data-trace="${esc(c.trace)}" data-span="${esc(c.span)}" data-call="${c.call}">` +
+        `<span class="fname">${esc(m.qualname.split(".").pop())}(${esc(argText(c.args))})<span class="detail${c.error ? " bad" : ""}">${c.error ? `raised ${esc(c.error)}` : `returned ${esc(c.returns ?? "None")}`} · in ${esc(c.hit)}</span></span>` +
+        `<span class="fmeta">${ms(c.ms)} · ${ago(c.at)}</span></button></li>`).join("");
+      return row;
+    });
+  }
+  $("list").innerHTML = rows.length ? rows.join("") : `<li class="none">Nothing matches "${esc(q)}".</li>`;
+}
+
+async function refresh() {
+  if (busy || document.hidden) return;
+  busy = true;
+  try {
+    const r = await api("/api/runs");
+    hits = r.hits; services = r.services;
+    $("where").textContent = `Recorded in ${r.name}`; $("dir").textContent = r.dir;
+    document.title = `Recorded · ${r.name} · Untangle`;
+    $("live").textContent = services && services.some((s) => s.state === "running") ? "Live: new requests appear as they happen" : "";
+    if (tab === "methods" || methods) methods = (await api("/api/runs/methods")).methods;
+    if (open) calls = (await api(`/api/runs/calls?key=${encodeURIComponent(open)}`)).calls;
+    $("msg").textContent = "";
+    render();
+  } catch (e) { $("msg").className = "msg err"; $("msg").textContent = e.message; }
+  busy = false;
+}
+
+$("list").addEventListener("click", async (e) => {
+  const b = e.target.closest("button.row");
+  if (!b) return;
+  if (b.dataset.key) { // a method: show (or hide) each time it ran
+    open = open === b.dataset.key ? null : b.dataset.key;
+    calls = open ? (await api(`/api/runs/calls?key=${encodeURIComponent(open)}`)).calls : [];
+    render();
+    return;
+  }
+  $("msg").className = "msg"; $("msg").textContent = "Drawing it…";
+  try {
+    const body = { trace: b.dataset.trace, ...(b.dataset.call ? { span: b.dataset.span, call: Number(b.dataset.call) } : {}) };
+    const { path } = await api("/api/runs/open", { method: "POST", body });
+    location.href = "/f/" + path.split("/").map(encodeURIComponent).join("/");
+  } catch (err) { $("msg").className = "msg err"; $("msg").textContent = err.message; }
+});
+$("tab-hits").onclick = () => { tab = "hits"; render(); };
+$("tab-methods").onclick = async () => { tab = "methods"; render(); if (!methods) await refresh(); };
+$("search").oninput = render;
+document.addEventListener("visibilitychange", refresh);
+setInterval(refresh, 2000);
+refresh();

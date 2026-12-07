@@ -12,6 +12,7 @@ import { fileURLToPath } from "node:url";
 import { createRequire } from "node:module";
 import { detectKind } from "./app.js";
 import { findMermaidBlocks, replaceBlock, blockHash, withPlaceholders } from "./markdown.js";
+import { listHits, listMethods, methodCalls, writeDiagram } from "./runs.js";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC = path.join(here, "..", "public");
@@ -44,8 +45,9 @@ export function parseId(rel) {
 const blockTitle = (file, b, count) => `${file} · ${b.heading || (count > 1 ? `diagram ${b.index}` : "diagram")}`;
 
 /** Lists the diagrams under root, newest file first: every .mmd/.mermaid file, and every ```mermaid
-    block of every .md/.markdown file (one entry per block, rel = "README.md#2"). */
-export function listDiagramFiles(root) {
+    block of every .md/.markdown file (one entry per block, rel = "README.md#2"). Folders in skip (absolute
+    paths: the recordings folder) are left out. */
+export function listDiagramFiles(root, skip = []) {
   const out = [];
   const walk = (dir, depth) => {
     if (depth > MAX_DEPTH || out.length >= MAX_FILES) return;
@@ -55,7 +57,7 @@ export function listDiagramFiles(root) {
       if (out.length >= MAX_FILES) return;
       if (e.name.startsWith(".")) continue;
       const full = path.join(dir, e.name);
-      if (e.isDirectory()) { if (!SKIP_DIRS.has(e.name)) walk(full, depth + 1); }
+      if (e.isDirectory()) { if (!SKIP_DIRS.has(e.name) && !skip.includes(full)) walk(full, depth + 1); }
       else if (e.isFile() && EXT.test(e.name)) {
         try { const st = fs.statSync(full); out.push({ rel: path.relative(root, full).split(path.sep).join("/"), mtime: Math.round(st.mtimeMs), size: st.size }); } catch { /* unreadable: skip */ }
       } else if (e.isFile() && MD.test(e.name)) {
@@ -75,8 +77,11 @@ export function listDiagramFiles(root) {
   return out.sort((a, b) => b.mtime - a.mtime);
 }
 
-export function createLocalApp({ root }) {
+/* root: the folder. runs: the recordings folder (default <root>/untangled-runs), browsed on /runs.
+   services: when started by `untangled up`, a function giving the services' status. */
+export function createLocalApp({ root, runs, services = null }) {
   root = fs.realpathSync(path.resolve(root));
+  runs = path.resolve(root, runs || "untangled-runs");
   const app = express();
   app.disable("x-powered-by");
 
@@ -157,13 +162,13 @@ export function createLocalApp({ root }) {
 
   api.get("/session", (req, res) => res.json({ user: null, local: true, root }));
   api.get("/diagrams", wrap((req, res) => {
-    const diagrams = listDiagramFiles(root).map((f) => {
+    const diagrams = listDiagramFiles(root, [runs]).map((f) => {
       let kind = "unknown";
       if (!f.block) try { if (f.size <= MAX_SIZE) kind = detectKind(fs.readFileSync(path.join(root, f.rel), "utf8").slice(0, 4000)); } catch { /* keep unknown */ }
       if (f.block) return { id: id(f.rel), path: f.rel, title: f.title, file: f.file, block: f.block, kind: detectKind(f.source.slice(0, 4000)), shared: false, has_thumb: false, created_at: f.mtime, updated_at: f.mtime };
       return { id: id(f.rel), path: f.rel, title: f.rel, kind, shared: false, has_thumb: false, created_at: f.mtime, updated_at: f.mtime };
     });
-    res.json({ diagrams, root, name: path.basename(root) });
+    res.json({ diagrams, root, name: path.basename(root), recordings: fs.existsSync(runs) && fs.readdirSync(runs).some((f) => f.endsWith(".json")) });
   }));
   api.post("/diagrams", wrap((req, res) => {
     let rel = String(req.body.title || "").trim().replace(/\\/g, "/").replace(/^\/+/, "");
@@ -234,11 +239,27 @@ export function createLocalApp({ root }) {
     const { text } = readText(full);
     res.json({ path: req.params.id, lines: text.replace(/\r\n/g, "\n").split("\n") });
   }));
+  /* The "Recorded" page (/runs): requests and methods from the recordings folder, and diagrams of them. */
+  const runsRel = path.relative(root, runs).split(path.sep).join("/");
+  api.get("/runs", wrap((req, res) => res.json({ dir: runsRel || ".", inside: !!runsRel && !runsRel.startsWith(".."), name: path.basename(root),
+    services: services ? services() : null, hits: listHits(runs) })));
+  api.get("/runs/methods", wrap((req, res) => res.json({ methods: listMethods(runs) })));
+  api.get("/runs/calls", wrap((req, res) => res.json({ calls: methodCalls(runs, String(req.query.key || "")) })));
+  api.post("/runs/open", wrap((req, res) => {
+    if (!runsRel || runsRel.startsWith("..")) fail(400, "The recordings folder is outside this folder, so its diagrams can't be opened here.");
+    const { trace, span, call } = req.body || {};
+    if (typeof trace !== "string" || !/^[0-9a-f]{32}$/.test(trace)) fail(400, "Which request?");
+    let file;
+    try { file = writeDiagram(runs, { trace, span: span ? String(span) : null, call: call != null ? Number(call) : null }); }
+    catch (e) { fail(e.status || 400, e.message); }
+    res.json({ path: `${runsRel}/${file}` });
+  }));
   api.use((req, res) => res.status(404).json({ error: "Not found." }));
   app.use("/api", api);
 
   const page = (file) => (req, res) => res.sendFile(path.join(PUBLIC, file));
   app.get("/", page("local.html"));
+  app.get("/runs", page("runs.html"));
   app.get(/^\/f\/.+/, page("editor.html"));
   // The viewer may show images from anywhere (README badges are usually on other sites); everything else stays 'self'.
   app.get(/^\/m\/.+/, (req, res) => {

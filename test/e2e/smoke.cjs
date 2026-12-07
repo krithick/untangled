@@ -339,6 +339,34 @@ const ISLANDS = "erDiagram\n" + ["A", "B", "C", "D", "E", "F"].map((p) => `  ${p
     await page.waitForFunction(() => document.getElementById("save-status").textContent === "Saved to file", null, { timeout: 10000 });
     assert.equal((fs.readFileSync(flow, "utf8").match(/^%% code:/gm) || []).length, 35);
   });
+  step("local mode: the Recorded page lists requests and methods, and opens one call's flow in the editor", async () => {
+    const runs = path.join(repo, "untangled-runs"), now = Date.now();
+    fs.mkdirSync(runs, { recursive: true });
+    for (const svc of ["orders", "payments"]) { fs.mkdirSync(path.join(repo, svc), { recursive: true }); fs.writeFileSync(path.join(repo, svc, "app.py"), Array.from({ length: 40 }, (_, i) => `# line ${i + 1}`).join("\n")); }
+    const rec = (service, span, parentSpan, request, calls, hops, startedAt) => ({ format: "untangle-code-trace", version: 2, language: "python", service, root: path.join(repo, service),
+      command: ["app.py"], trace: "c".repeat(32), span, parentSpan, request, startedAt, duration: 30, hops, calls });
+    const call = (id, parent, name, cls, o = {}) => ({ id, parent, module: "app", cls, name, qualname: cls ? `${cls}.${name}` : name, file: "app.py", line: id * 10, args: [], start: id, end: id + 2, ...o });
+    fs.writeFileSync(path.join(runs, "c-orders.json"), JSON.stringify(rec("orders", "o1", null, { method: "POST", path: "/checkout" },
+      [call(1, null, "checkout", null), call(2, 1, "charge", "PaymentsClient", { args: [["amount", "240"]], returns: "'paid'" })],
+      [{ span: "h1", method: "POST", host: "payments:80", path: "/charge", caller: 2, at: 3, end: 9, status: 200 }], now - 5000)));
+    fs.writeFileSync(path.join(runs, "c-payments.json"), JSON.stringify(rec("payments", "p1", "h1", { method: "POST", path: "/charge" }, [call(1, null, "charge", "Charges", { returns: "'paid'" })], [], now - 4990)));
+    await page.goto(L + "/"); await page.waitForSelector("#runs-link:not([hidden])");
+    await Promise.all([page.waitForURL("**/runs"), page.click("#runs-link")]);
+    await page.waitForSelector("#list button.row");
+    assert.match(await page.textContent("#list"), /POST \/checkout\s*orders → payments/);
+    await page.fill("#search", "nothing like this"); assert.match(await page.textContent("#list"), /Nothing matches/);
+    await page.fill("#search", "");
+    await page.click("#tab-methods"); await page.waitForSelector("[data-key]");
+    assert.equal(await page.locator("[data-key]").count(), 3);
+    await page.click("text=PaymentsClient.charge"); await page.waitForSelector("li.sub");
+    assert.match(await page.textContent("li.sub"), /charge\(amount=240\)\s*returned 'paid' · in POST \/checkout/);
+    await Promise.all([page.waitForURL(/\/f\/untangled-runs\/diagrams\//), page.click("li.sub button")]);
+    await page.waitForSelector(".node");
+    const text = await page.textContent("#world");
+    assert.match(text, /orders: PaymentsClient/); assert.match(text, /payments: Charges/);
+    await page.goto(L + "/"); await page.waitForSelector("#files li");
+    assert.doesNotMatch(await page.textContent("#files"), /untangled-runs/, "drawn recordings don't clutter the file list");
+  });
   step("no script errors and no requests to other sites", async () => {
     assert.deepEqual(errors, [], `script errors: ${JSON.stringify(errors)}`);
     assert.deepEqual([...new Set(foreign)], [], `requests to other sites: ${JSON.stringify([...new Set(foreign)])}`);

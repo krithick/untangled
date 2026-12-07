@@ -4,7 +4,11 @@
 - `inventory` is an **asyncio** gRPC server (`grpc.aio`). For each reservation it asks the catalog about the item.
 - `catalog` is a plain **thread pool** gRPC server (`grpc.server`). It answers `NOT_FOUND` for unknown items, which inventory passes on.
 
-Messages are JSON, so there's nothing to generate with protoc. Generated stubs go through the same channels and servers, so your own services are recorded the same way. You need `pip install grpcio`. Start each service under the recorder, in its own terminal, from this folder:
+Messages are JSON, so there's nothing to generate with protoc. Generated stubs go through the same channels and servers, so your own services are recorded the same way. You need `pip install grpcio`.
+
+The quickest way: from this folder, `npx github:krithick/untangled up` starts both services and opens the live page; then run the client under the recorder (below) in another terminal and pick the request, or any method, on the page.
+
+Or start each service under the recorder yourself, in its own terminal, from this folder:
 
 ```bash
 cd catalog && npx github:krithick/untangled run --requests --runs ../untangled-runs server.py

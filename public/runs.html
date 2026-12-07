@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Recorded · Untangle</title>
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/css/fonts.css">
+<link rel="stylesheet" href="/css/site.css">
+<style>
+.files button.row{display:flex;justify-content:space-between;align-items:baseline;gap:12px;flex-wrap:wrap;width:100%;padding:12px 16px;color:var(--ink);background:none;border:0;font:inherit;text-align:left;cursor:pointer}
+.files button.row:hover,.files button.row:focus-visible{background:var(--accent-soft)}
+.files li.sub button.row{padding-left:34px}
+.files .fname b{font-weight:600}
+.files .svc{font-family:var(--ui);font-size:12.5px;color:var(--muted);margin-left:8px}
+.files .bad{color:var(--danger)}
+.files .detail{display:block;font-size:12.5px;color:var(--muted);margin-top:2px;word-break:break-all}
+.tabs{display:flex;gap:6px;margin-bottom:12px;flex-wrap:wrap;align-items:center}
+.tabs .chip{cursor:pointer;font:inherit;font-size:13px;color:var(--ink)}
+.svcs{display:flex;flex-wrap:wrap;gap:6px;margin:-6px 0 16px}
+.svcs .chip{font-family:var(--mono);font-size:12px}
+.dot{display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:6px;background:var(--muted);vertical-align:0}
+.dot.running{background:var(--ok)}.dot.failed,.dot.exited{background:var(--danger)}
+.live{font-size:12.5px;color:var(--muted);margin-left:auto}
+.empty-state code{font-family:var(--mono);font-size:13px}
+</style>
+</head>
+<body>
+<div class="container">
+  <nav class="nav">
+    <a class="logo" href="/"><span class="logo-mark" aria-hidden="true"></span>Untangle</a>
+    <div class="nav-links"><a href="/">Diagrams</a><span class="badge">Recorded</span></div>
+  </nav>
+  <div class="dash-head">
+    <div><p class="eyebrow" id="where">Recorded</p><h1>Requests and methods</h1><p class="path" id="dir"></p></div>
+    <div class="dash-tools">
+      <input class="in" id="search" type="search" placeholder="Search requests and methods" aria-label="Search">
+    </div>
+  </div>
+  <div class="svcs" id="svcs" aria-label="Services"></div>
+  <div class="tabs" role="tablist">
+    <button class="chip on" role="tab" id="tab-hits" aria-selected="true">Requests</button>
+    <button class="chip" role="tab" id="tab-methods" aria-selected="false">Methods</button>
+    <span class="live" id="live" aria-live="polite"></span>
+  </div>
+  <p class="msg" id="msg" role="status"></p>
+  <ul class="files" id="list"></ul>
+  <div class="empty-state" id="empty" hidden>
+    <h2>Nothing recorded yet</h2>
+    <p id="empty-text">Start your services with <code>untangled up</code> in this folder, then use your app as usual: every request shows up here, across services. Pick one to see its whole flow, or pick a method to see every time it ran.</p>
+  </div>
+</div>
+<script type="module" src="/js/runs.js"></script>
+</body>
+</html>

@@ -38,6 +38,7 @@ async function load() {
     const r = await api("/api/diagrams");
     files = r.diagrams; $("folder").textContent = r.name; $("root").textContent = r.root;
     document.title = `${r.name} · Untangle`;
+    $("runs-link").hidden = !r.recordings;
     render();
   } catch (e) { $("dash-msg").className = "msg err"; $("dash-msg").textContent = e.message; }
 }

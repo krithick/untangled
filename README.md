@@ -13,6 +13,7 @@ Untangle turns Mermaid diagrams into something you can move, edit, walk through 
 - **Try without an account:** `/demo`; work stays in that browser.
 - **Accessible to keyboard and screen-reader users:** focus the canvas and use the arrow keys to move between boxes (participants and messages in a sequence diagram). Each one is described in plain language: "Pay?, decision. Comes from Cart. Leads to Charge card (Yes)". The **Text** tab gives the whole diagram as text, and one click writes a description into the file (Mermaid's `accTitle` and `accDescr`), so the diagram can be read on GitHub too.
 - **Step through your own code like a debugger:** `untangled run app.py` runs a Python program and records which of its functions call which, with arguments, return values and exceptions. You get a sequence diagram where each step shows the line of code that ran; in local mode, with the lines around it.
+- **See the code flow of any request or method, across all your services:** run `untangled up` in the folder that holds your services. It starts them all under the recorder and opens a live page listing every request they handle and every method that ran. Search, then open a request's whole flow, or one call of a method and everything under it, and step through it with the code beside each step.
 - **Follow one API hit through your microservices:** run each Python service (FastAPI, Flask, Django, gRPC servers, Kafka consumers and others) with `untangled run --requests`, hit your API, and `untangled runs` gives one diagram per request. It starts at the client, goes through the first service's code, across each HTTP or gRPC call into the next service's code, and back, with the code line at every step.
 - **Diagrams from real traces:** upload a recorded trace (OpenTelemetry, Jaeger or Zipkin JSON) and get a sequence diagram of what actually happened: every call between services, databases and queues, in order, with replies, timings, failures, loops and parallel calls. Then step through it with Walkthrough.
 
@@ -78,9 +79,43 @@ Your program runs as usual, and `shop-flow.mmd` shows every call between your ow
 
 It needs Python 3.8 or newer and nothing else. It follows the main thread only, and calls that run while a module is imported aren't recorded.
 
-### Follow one API hit through several services
+### See any request or method, across all your services (`untangled up`)
 
-Start each service under the recorder, sharing one runs folder. For a FastAPI service, put the recorder in front of uvicorn:
+From the folder that holds your services:
+
+```bash
+npx github:krithick/untangled up
+```
+
+It starts every service, each recorded, and opens a page that fills in as you use your app (Postman, the frontend, your tests):
+
+- **Requests:** every API hit, gRPC call and Kafka message, newest first, with the services it went through, how many calls, what failed and how long it took. Pick one to open its whole flow in the editor.
+- **Methods:** every function of yours that ran, with how often, failures and average time. Pick one to see each time it ran (arguments, what it returned or raised, and in which request), then pick a call to open the flow from that call down, including the HTTP, gRPC and Kafka calls it made into other services.
+- **Search** finds requests, methods, files and services. Walkthrough then steps through the flow with the line of code at each step.
+
+Which services to start comes from `untangled.json` in the folder. The first time, Untangle looks for them (a Procfile, a `main.py` or `app.py` that starts a server, a FastAPI or Flask app, a Django project, a Kafka consumer or gRPC server script) and writes what it found there, to check and edit:
+
+```json
+{
+  "runs": "untangled-runs",
+  "services": [
+    { "name": "orders", "dir": "orders", "run": "uvicorn app:app --port 8000", "env": { "PAYMENTS_URL": "http://localhost:8001" } },
+    { "name": "payments", "dir": "payments", "run": "python server.py" },
+    { "name": "gateway", "dir": "gateway", "run": "node server.js" }
+  ]
+}
+```
+
+- `run` is the command you'd type in that folder. A virtualenv in the service's folder or the main folder (`.venv`, `venv`) is used if there is one, or set `"python"`.
+- `--reload` is left out while recording (it restarts the app in a process the recorder doesn't follow). Django's `runserver` gets `--noreload`.
+- A service that isn't Python, like the Node gateway above, is started as it is, without recording, so the others can still reach it.
+- The whole folder is the recording's root, so code shared between services (a `common/` package) is recorded too.
+- `untangled up --only orders,payments` starts some of them; `untangled up --dry-run` shows what would start. Ctrl+C stops everything.
+- The recordings stay in `untangled-runs/` (add it to `.gitignore`). Later, `untangled .` shows a "Recorded requests" link to browse them again without starting anything.
+
+### Follow one API hit through several services, by hand
+
+To start services yourself instead, run each one under the recorder, sharing one runs folder. For a FastAPI service, put the recorder in front of uvicorn:
 
 ```bash
 cd shop && npx github:krithick/untangled run --requests --runs ../untangled-runs -m uvicorn app:app --port 8001
@@ -106,7 +141,7 @@ You get one diagram per API hit, such as `untangled-runs/001-POST-checkout.mmd`.
 - **gRPC** (`grpcio`, sync and `grpc.aio`): channels made with `grpc.insecure_channel` or `grpc.secure_channel` (and the `grpc.aio` ones, which generated stubs use too) add `traceparent` to each call's metadata and record the method, the status code (`OK`, `NOT_FOUND`...) and the line that made the call. Servers made with `grpc.server` or `grpc.aio.server` record each call they handle as its own request, continuing the caller's trace. Unary and streaming calls (server, client and bidirectional) are covered. A call that ends with a status other than `OK` is drawn as failed, and `context.abort(...)` is shown with its code and details.
 - **What it doesn't handle yet:** `aiohttp`'s client, queues other than Kafka (calls through them aren't linked), uvicorn `--reload` or several workers (they start processes the recorder doesn't follow), and services in other languages. For those, OpenTelemetry traces and `untangled trace` show the service-level picture.
 
-`examples/grpc` (a sync and an asyncio gRPC service, no protoc needed), `examples/kafka` (FastAPI and two Kafka consumers), `examples/fastapi` (two FastAPI services) and `examples/microservices` (WSGI and http.server) are ready to try. In the demo, Import trace accepts several recordings at once and joins them.
+Each example folder works with `untangled up`: `examples/grpc` (a sync and an asyncio gRPC service, no protoc needed), `examples/kafka` (FastAPI and two Kafka consumers), `examples/fastapi` (two FastAPI services) and `examples/microservices` (WSGI and http.server) are ready to try. In the demo, Import trace accepts several recordings at once and joins them.
 
 ### Turn a trace into a diagram
 

@@ -2,7 +2,9 @@
 
 `orders` (a WSGI app) takes `POST /checkout`, reserves stock, and calls `payments` (Python's built-in HTTP server) over HTTP to charge the card.
 
-Run each service under the recorder, with the same runs folder. Use two terminals, starting in this folder:
+The quickest way: from this folder, `npx github:krithick/untangled up` finds both services, starts them recorded and opens a live page of every request and method.
+
+Or run each service under the recorder yourself, with the same runs folder. Use two terminals, starting in this folder:
 
 ```bash
 cd payments && npx github:krithick/untangled run --requests --runs ../untangled-runs app.py

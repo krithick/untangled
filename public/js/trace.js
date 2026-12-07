@@ -287,7 +287,8 @@ export function codeFlowToMermaid(doc, opts = {}) {
    are hops too (kind "grpc", path "/package.Service/Method", status a gRPC code name such as "NOT_FOUND"), and a
    service's recording of an incoming gRPC call has request.method "GRPC" and request.status.
    File paths are made relative to the services' common folder ("orders/app.py"), so the code view finds them
-   when local mode is opened there. Returns [{ trace, name, source, stats }], oldest first. */
+   when local mode is opened there. Returns [{ trace, name, source, stats }], oldest first.
+   opts.focus = { span, call } draws one call instead, and everything under it (into other services too). */
 export function stitchRecordings(input, opts = {}) {
   const docs = (Array.isArray(input) ? input : [input]).filter((d) => d && d.format === "untangle-code-trace" && d.trace);
   if (!docs.length) throw new Error("No recordings with a trace id. Record services with: untangled run --requests app.py");
@@ -310,7 +311,10 @@ function stitchTrace(group, opts) {
   const name = (k, n, actor) => { if (!names.has(k)) names.set(k, { name: n, actor }); return k; };
   const services = new Set(group.map((d) => d.service || "service"));
 
-  function nodesOf(d, entry) {
+  const nodesOf = (d, entry) => walker(d).under(null, entry);
+  /* For one recording: under(callId, from) is the list of messages made by that call (null: the request's
+     top level), node(call, from) the message for one call, keyOf(call) the participant it runs in. */
+  function walker(d) {
     const svc = d.service || "service", calls = (d.calls || []).filter((c) => c && c.id != null), kids = childrenOf(calls);
     const hopsBy = new Map();
     for (const h of d.hops || []) { const k = h.caller ?? null; if (!hopsBy.has(k)) hopsBy.set(k, []); hopsBy.get(k).push(h); }
@@ -323,7 +327,7 @@ function stitchTrace(group, opts) {
       ...(hopsBy.get(id) || []).map((h) => ({ t: h.at, n: hopNode(d, h, from) })),
     ].filter((x) => x.n).sort((a, b) => a.t - b.t).map((x) => x.n);
     const node = (c, from) => { const to = keyOf(c); return callNode(fix(c), from, to, under(c.id, to)); };
-    return under(null, entry);
+    return { under, node, keyOf, calls };
   }
   /* Kafka: the producer publishes to the topic and goes on; each consumer that processed the message takes it
      from the topic later. Async arrows (-)) and no replies, because nothing answers a message. */
@@ -363,7 +367,16 @@ function stitchTrace(group, opts) {
   }
 
   const top = [], first = [];
-  for (const r of roots) {
+  const focus = opts.focus && group.find((d) => d.span === opts.focus.span);
+  const focusCall = focus && (focus.calls || []).find((c) => c && c.id === opts.focus.call);
+  if (opts.focus && !focusCall) throw new Error("That call isn't in these recordings any more.");
+  if (focusCall) { // one call and everything under it, reached from whoever made it
+    const w = walker(focus), entry = name(svcKey(focus.service || "service"), focus.service || "service");
+    const caller = focusCall.parent != null ? w.calls.find((c) => c.id === focusCall.parent) : null;
+    const from = caller ? w.keyOf(caller) : entry;
+    first.push(from);
+    top.push(w.node(focusCall, from));
+  } else for (const r of roots) {
     if (r.messaging && r.messaging.system === "kafka") { // a consumed message whose producer wasn't recorded
       const from = topicKey(r.messaging.topic);
       first.push(from);
@@ -385,14 +398,41 @@ function stitchTrace(group, opts) {
     }
   }
   const root = roots[0] || group[0];
-  const what = root.messaging ? `Message on ${root.messaging.topic}` : !root.request ? `Run of ${scriptName(root)}`
-    : root.request.method === "GRPC" ? `gRPC ${String(root.request.path || "").replace(/^\//, "")}` : `${root.request.method} ${root.request.path}`;
+  const what = focusCall ? `${focusCall.qualname || focusCall.name} in ${hitTitle(focus)}` : hitTitle(root);
   const calls = group.reduce((t, d) => t + (d.calls || []).length, 0);
   const res = emitSequence(top, { names, first, title: opts.title || what, max: opts.maxCalls,
     comment: `%% Recorded by Untangle across ${services.size} service${services.size === 1 ? "" : "s"} (${[...services].map(clean).join(", ")}): trace ${clean(root.trace)}, ${calls} calls.` });
-  const slug = (root.request ? `${root.request.method}-${root.request.path}` : scriptName(root)).replace(/\?.*$/, "").replace(/[^\w]+/g, "-").replace(/^-|-$/g, "").slice(0, 60) || "run";
+  const slug = (focusCall ? String(focusCall.qualname || focusCall.name) : root.request ? `${root.request.method}-${root.request.path}` : scriptName(root)).replace(/\?.*$/, "").replace(/[^\w]+/g, "-").replace(/^-|-$/g, "").slice(0, 60) || "run";
   return { source: res.source, slug, startedAt: root.startedAt || 0,
     stats: { kind: "code", services: services.size, recordings: group.length, calls, shown: res.shown, participants: res.participants, errors: res.errors, truncated: res.truncated } };
+}
+
+/* What a recording was: "POST /checkout", "gRPC shop.Inventory/Reserve", "Message on order-events", "Run of x.py". */
+function hitTitle(d) {
+  if (d.messaging) return `Message on ${d.messaging.topic}`;
+  if (!d.request) return `Run of ${scriptName(d)}`;
+  return d.request.method === "GRPC" ? `gRPC ${String(d.request.path || "").replace(/^\//, "")}` : `${d.request.method} ${d.request.path}`;
+}
+
+/* A short summary of each API hit (trace) without drawing it, for lists: newest first.
+   [{ trace, title, startedAt, duration, services, recordings, calls, errors }] */
+export function summarizeRecordings(input) {
+  const docs = (Array.isArray(input) ? input : [input]).filter((d) => d && d.format === "untangle-code-trace" && d.trace);
+  const groups = new Map();
+  for (const d of docs) { if (!groups.has(d.trace)) groups.set(d.trace, []); groups.get(d.trace).push(d); }
+  const out = [];
+  for (const [trace, group] of groups) {
+    const hops = new Set(group.flatMap((d) => (d.hops || []).map((h) => h.span)));
+    const roots = group.filter((d) => !d.parentSpan || !hops.has(d.parentSpan)).sort((a, b) => (a.startedAt || 0) - (b.startedAt || 0));
+    const root = roots[0] || group[0];
+    const failedHop = (h) => !!h.error || (h.kind === "grpc" ? !!h.status && h.status !== "OK" : h.status >= 500);
+    const end = Math.max(...group.map((d) => (d.startedAt || 0) + (d.duration || 0)));
+    out.push({ trace, title: hitTitle(root), startedAt: root.startedAt || 0, duration: Math.max(0, end - (root.startedAt || 0)),
+      services: [...new Set([...group].sort((a, b) => (a.startedAt || 0) - (b.startedAt || 0)).map((d) => d.service || "service"))], recordings: group.length,
+      calls: group.reduce((t, d) => t + (d.calls || []).length, 0),
+      errors: group.reduce((t, d) => t + (d.calls || []).filter((c) => c.error).length + (d.hops || []).filter(failedHop).length, 0) });
+  }
+  return out.sort((a, b) => b.startedAt - a.startedAt);
 }
 
 /* ---------- shared by single runs and stitched runs ---------- */
