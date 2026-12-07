@@ -292,6 +292,23 @@ test("HTTP: UNTANGLE_BODIES=0 keeps bodies out, UNTANGLE_HEADERS=0 headers", { s
   assert.ok(doc2.hops[1].requestBody, "and bodies are still kept");
 });
 
+/* gRPC messages that are protobuf objects: field names as in the .proto (json_format), secrets hidden, a stream's
+   first five kept and all counted. Needs protobuf (CI installs it). */
+const hasProtobuf = python && spawnSync(py, ["-c", "import google.protobuf"]).status === 0;
+test("gRPC: protobuf messages are shown as JSON, secrets hidden, long streams cut to the first five", { skip: !hasProtobuf && "protobuf isn't installed" }, () => {
+  const r = spawnSync(py, ["-c", `
+import sys; sys.path.insert(0, ${JSON.stringify(path.join(root, "bin"))})
+import json, flowtrace as f
+from google.protobuf import struct_pb2, wrappers_pb2
+s = struct_pb2.Struct(); s.update({"user": "ana", "password": "pw"})
+one = f.MessageTap(); one.add(s)
+many = f.MessageTap(True)
+for i in range(8): many.add(wrappers_pb2.StringValue(value="v%d" % i))
+print(json.dumps([one.text(), many.text()]))`], { encoding: "utf8" });
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(JSON.parse(r.stdout), ['{"password": "<hidden>", "user": "ana"}', '["v0", "v1", "v2", "v3", "v4"] (8 messages, the first 5 shown)']);
+});
+
 /* Attaching needs a Python with sys.remote_exec (3.14+), and permission to attach (Linux: kernel.yama.ptrace_scope 0,
    or root). UNTANGLE_TEST_PY314 names one; otherwise python3.14, or the test Python itself, is tried. */
 const py314 = [process.env.UNTANGLE_TEST_PY314, "python3.14", py].find((p) => p && spawnSync(p, ["-c", "import sys; assert hasattr(sys, 'remote_exec')"]).status === 0);

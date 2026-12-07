@@ -148,7 +148,7 @@ function drawHops() {
   if (msg && msg.system === "kafka" && idx === 0 && (msg.payload || msg.headers)) parts.push(`<div class="hop sql">${esc(`Message from ${msg.topic}${msg.key != null ? `, key ${msg.key}` : ""}${msg.count > 1 ? ` (the first of ${msg.count})` : ""}`)}${messageHtml(msg)}</div>`);
   if (msg && msg.system === "celery" && idx === 0 && (msg.args || msg.result != null)) parts.push(`<div class="hop sql">${esc(`Task ${msg.task}${cur.doc.request && cur.doc.request.status ? ` → ${cur.doc.request.status}` : ""}`)}${taskHtml(msg)}</div>`);
   const q = cur.doc.request; // the request this recording answered, with its bodies, at the first step
-  if (q && idx === 0 && hasHttpDetail(q)) parts.push(`<div class="hop sql">${esc(`${q.method || ""} ${q.path || ""}${q.status != null ? ` → ${q.status}` : ""}`)}${bodiesHtml(q)}</div>`);
+  if (q && idx === 0 && hasHttpDetail(q)) parts.push(`<div class="hop sql">${esc(`${q.method === "GRPC" ? "" : `${q.method || ""} `}${q.path || ""}${q.status != null ? ` → ${q.status}` : ""}`)}${bodiesHtml(q, q.method === "GRPC")}</div>`);
   $("hops-panel").hidden = !parts.length;
   $("hops-title").textContent = !hops.length ? (from ? "Called by" : msg && msg.system === "kafka" ? "The message" : msg && msg.system === "celery" ? "The task" : "The request") : hops.every((h) => h.kind === "sql" || h.kind === "redis") ? "This line ran" : "This line calls";
   $("hops").innerHTML = parts.join("");
@@ -157,11 +157,13 @@ function drawHops() {
 }
 
 /* The request and response bodies of an HTTP call (JSON indented). */
-const pretty = (t) => { t = String(t); if (!/^\s*[[{]/.test(t)) return t; try { return JSON.stringify(JSON.parse(t), null, 2); } catch { return t; } };
+const pretty = (t) => { t = String(t); if (!/^\s*[[{]/.test(t)) return t; const m = t.match(/^([\s\S]*?)( \(\d+ messages?(?:, the first \d+ shown)?\))$/); // a gRPC stream
+  try { return m ? `${JSON.stringify(JSON.parse(m[1]), null, 2)}\n${m[2].trim()}` : JSON.stringify(JSON.parse(t), null, 2); } catch { return t; } };
 const headersHtml = (title, list) => (Array.isArray(list) && list.length
   ? `<details class="hdrs"><summary>${esc(title)} (${list.length})</summary><table>${list.map((p) => `<tr><th>${esc(p[0])}</th><td>${esc(p[1])}</td></tr>`).join("")}</table></details>` : "");
-const bodiesHtml = (h) => headersHtml("Request headers", h.requestHeaders) + (h.requestBody ? `<small>Request body</small><pre class="body">${esc(pretty(h.requestBody))}</pre>` : "")
-  + headersHtml("Response headers", h.responseHeaders) + (h.responseBody ? `<small>Response body</small><pre class="body">${esc(pretty(h.responseBody))}</pre>` : "");
+const bodiesHtml = (h, grpc = h.kind === "grpc") => { const hd = grpc ? "metadata" : "headers", bd = grpc ? "message" : "body";
+  return headersHtml(`Request ${hd}`, h.requestHeaders) + (h.requestBody ? `<small>Request ${bd}</small><pre class="body">${esc(pretty(h.requestBody))}</pre>` : "")
+    + headersHtml(`Response ${hd}`, h.responseHeaders) + (h.responseBody ? `<small>Response ${bd}</small><pre class="body">${esc(pretty(h.responseBody))}</pre>` : ""); };
 const hasHttpDetail = (h) => !!(h.requestBody || h.responseBody || h.requestHeaders || h.responseHeaders || h.payload || (h.headers && h.kind === "kafka") || (h.kind === "celery" && h.args));
 /* A Celery task's arguments (and, where it ran, what it returned). */
 const taskHtml = (t) => (Array.isArray(t.args) && t.args.length ? `<small>Arguments</small><pre class="body">${esc(t.args.map((p) => `${p[0]} = ${p[1]}`).join("\n"))}</pre>` : "")

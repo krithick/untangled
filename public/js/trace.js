@@ -440,7 +440,8 @@ function stitchTrace(group, opts) {
       const n = { from: client, to: entry, label: grpc ? `${rpcName(q.path)} (gRPC)` : `${q.method || "?"} ${q.path || ""}`,
         reply: grpc ? `${q.status || "OK"}${failed && q.error ? `: ${q.error}` : ""} · ${ms(r.duration || 0)}` : `reply${typeof q.status === "number" ? ` ${q.status}` : ""} · ${ms(r.duration || 0)}`,
         error: failed || (typeof q.status === "number" && q.status >= 500), callAt: null, retAt: null, quiet: false, kids: nodesOf(r, entry) };
-      if (!grpc && (q.requestBody || q.responseBody || q.requestHeaders || q.responseHeaders)) n.sql = { k: "http", q: `${q.method || "?"} ${q.path || ""}`, ...(typeof q.status === "number" ? { s: q.status } : {}),
+      if (q.requestBody || q.responseBody || q.requestHeaders || q.responseHeaders) n.sql = { k: grpc ? "grpc" : "http", q: grpc ? String(q.path || "") : `${q.method || "?"} ${q.path || ""}`,
+        ...(typeof q.status === "number" || grpc && q.status ? { s: q.status } : {}), ...(grpc && q.error ? { e: q.error } : {}),
         ms: ms(r.duration || 0), ...(q.requestHeaders ? { rh: q.requestHeaders } : {}), ...(q.requestBody ? { rb: q.requestBody } : {}),
         ...(q.responseHeaders ? { sh: q.responseHeaders } : {}), ...(q.responseBody ? { sb: q.responseBody } : {}) };
       n.sig = `root:${r.span}`;
@@ -556,8 +557,9 @@ function httpNode(h, from, to, callAt, kids = []) {
   const reply = h.error ? `failed: ${h.error}` : grpc && h.status ? `${h.status}${h.detail && h.status !== "OK" ? `: ${h.detail}` : ""}${took}`
     : h.status ? `reply ${h.status}${took}` : `no reply${took}`;
   const n = { from, to, label, reply, error: failed, callAt, retAt: null, quiet: false, kids };
-  if (!grpc) n.sql = { k: "http", q: `${h.method} ${h.scheme ? `${h.scheme}://` : ""}${h.host || ""}${h.path || "/"}`,
-    ...(h.status != null ? { s: h.status } : {}), ...(h.end != null && h.at != null ? { ms: ms(h.end - h.at) } : {}), ...(h.error ? { e: h.error } : {}),
+  const detail = grpc ? (h.detail ? { e: `${h.status}: ${h.detail}` } : {}) : {};
+  if (!grpc || h.requestBody || h.responseBody || h.requestHeaders) n.sql = { k: grpc ? "grpc" : "http", q: grpc ? `${h.host || ""}${h.path || ""}` : `${h.method} ${h.scheme ? `${h.scheme}://` : ""}${h.host || ""}${h.path || "/"}`,
+    ...(h.status != null ? { s: h.status } : {}), ...(h.end != null && h.at != null ? { ms: ms(h.end - h.at) } : {}), ...(h.error ? { e: h.error } : detail),
     ...(h.requestHeaders ? { rh: h.requestHeaders } : {}), ...(h.requestBody ? { rb: h.requestBody } : {}),
     ...(h.responseHeaders ? { sh: h.responseHeaders } : {}), ...(h.responseBody ? { sb: h.responseBody } : {}) };
   n.sig = `${from}>${to}:http:${h.method} ${h.path}:${callAt}`;

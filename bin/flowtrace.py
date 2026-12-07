@@ -375,6 +375,47 @@ class Recorder:
         except Exception:
             pass
 
+    def watch_wsgi(self, frame, req):
+        """A WSGI request: its headers from the environ, its body through a copy of wsgi.input, and the code of
+        start_response, whose call gives the response's status and headers (wsgi_started)."""
+        try:
+            loc = frame.f_locals
+            env = loc.get("environ", loc.get("env"))
+            pairs = [("Content-Type", env["CONTENT_TYPE"])] if env.get("CONTENT_TYPE") else []
+            pairs += [("Content-Length", env["CONTENT_LENGTH"])] if env.get("CONTENT_LENGTH") else []
+            pairs += [(k[5:].replace("_", "-").title(), v) for k, v in env.items() if k.startswith("HTTP_") and isinstance(v, str)]
+            if HEADERS:
+                req.headers = [header_pairs(pairs), None]
+            if BODIES:
+                req.bodies = [BodyTap(env.get("CONTENT_TYPE", ""), env.get("HTTP_CONTENT_ENCODING")), None]
+                if env.get("wsgi.input") is not None and not isinstance(env["wsgi.input"], TeeReader):
+                    env["wsgi.input"] = TeeReader(env["wsgi.input"], req.bodies[0])
+            fn = loc.get("start_response")
+            code = getattr(getattr(fn, "__func__", fn), "__code__", None)
+            if code is not None and code not in self.asgi_codes:
+                self.asgi_codes[code] = "start_response"
+        except Exception:
+            pass
+
+    def wsgi_started(self, frame):
+        req = CURRENT.get()
+        if req is None or req.kind != "wsgi" or req.done:
+            return None
+        try:
+            loc = frame.f_locals
+            status = next((v for v in loc.values() if isinstance(v, str) and re.match(r"^\d{3}\b", v)), None)
+            headers = next((v for v in loc.values() if isinstance(v, list) and all(isinstance(p, tuple) and len(p) == 2 for p in v)), [])
+            if status:
+                req.status = int(status[:3])
+            if req.headers is not None:
+                req.headers[1] = header_pairs(headers)
+            if req.bodies is not None:
+                h = {str(k).lower(): str(v) for k, v in headers}
+                req.bodies[1] = BodyTap(h.get("content-type", ""), h.get("content-encoding"))
+        except Exception:
+            pass
+        return None
+
     def asgi_message(self, frame, which):
         req = CURRENT.get()
         if req is None or req.kind != "asgi" or req.done:
@@ -427,12 +468,14 @@ class Recorder:
                 if req.kind == "asgi":
                     self.watch_task(req)
                     self.watch_asgi(frame, req)
+                elif req.kind == "wsgi":
+                    self.watch_wsgi(frame, req)
                 if not self.inside(code.co_filename):
                     return self.follow(frame, req, req)  # the server's own frame
-        if self.asgi_codes:  # the server's receive or send: the request's body, the response's status and body
+        if self.asgi_codes:  # the server's receive or send (ASGI), start_response (WSGI): the response's status, headers, body
             which = self.asgi_codes.get(code)
             if which is not None:
-                return self.asgi_message(frame, which)
+                return self.wsgi_started(frame) if which == "start_response" else self.asgi_message(frame, which)
         if not self.inside(code.co_filename):
             return None
         req = self.current()
@@ -475,6 +518,7 @@ class Recorder:
         if req.kind == "http.server" and req.method is None and owner is not None and hasattr(owner, "command") and hasattr(owner, "headers"):
             headers = getattr(owner, "headers", None)
             req.fill(getattr(owner, "command", None), getattr(owner, "path", None), headers.get("traceparent") if headers is not None else None)
+            watch_handler(owner, req)
         qualname = getattr(code, "co_qualname", None) or (cls + "." + code.co_name if cls else code.co_name)
         rec = {
             "id": next(req.ids),
@@ -576,6 +620,8 @@ class Recorder:
             if isinstance(m, Request):
                 if not gen:
                     self.frames.pop(frame, None)
+                    if m.kind == "wsgi":
+                        wsgi_result(m, arg)
                     self.finish(m)  # a sync entry; an async one ends with its task
             elif isinstance(m, dict):
                 RUNNING.set((self.current(), m.get("_parent")) if m.get("_parent") else None)  # back to the caller
@@ -600,6 +646,8 @@ class Recorder:
                     self.frames.pop(frame, None)
                     req = self.current()
                     if self.requests and req is not None and m is req.root_rec:
+                        if req.kind == "wsgi":
+                            wsgi_result(req, arg)
                         self.finish(req)
             elif not gen:
                 self.frames.pop(frame, None)
@@ -1001,6 +1049,136 @@ def tee_reads(obj, tap, names):
                 pass
 
 
+class TeeReader:
+    """A file-like request body (wsgi.input, a handler's rfile): what is read also goes to a tap."""
+    def __init__(self, inner, tap):
+        self._inner, self._tap = inner, tap
+
+    def _keep(self, data):
+        if self._tap is not None and data:
+            self._tap.add(data)
+        return data
+
+    def read(self, *args):
+        return self._keep(self._inner.read(*args))
+
+    def read1(self, *args):
+        return self._keep(self._inner.read1(*args))
+
+    def readline(self, *args):
+        return self._keep(self._inner.readline(*args))
+
+    def readlines(self, *args):
+        lines = self._inner.readlines(*args)
+        for line in lines:
+            self._keep(line)
+        return lines
+
+    def readinto(self, b):
+        n = self._inner.readinto(b)
+        if n:
+            self._keep(memoryview(b)[:n])
+        return n
+
+    def __iter__(self):
+        for line in self._inner:
+            yield self._keep(line)
+
+    def __getattr__(self, name):
+        return getattr(self._inner, name)
+
+
+class TeeWriter:
+    """A handler's wfile: the response written to it (status line, headers, then the body) is read as it goes."""
+    def __init__(self, inner, req):
+        self._inner, self.req, self._head = inner, req, b""
+
+    def write(self, data):
+        try:
+            self._see(bytes(data))
+        except Exception:
+            pass
+        return self._inner.write(data)
+
+    def _see(self, data):
+        req = self.req
+        if req is None:
+            return
+        if self._head is not None:
+            self._head += data
+            head, sep, body = self._head.partition(b"\r\n\r\n")
+            if not sep:
+                if len(self._head) > 65536:
+                    self._head = None
+                return
+            self._head = None
+            lines = head.split(b"\r\n")
+            m = re.match(rb"^HTTP/[\d.]+ (\d{3})", lines[0])
+            if m:
+                req.status = int(m.group(1))
+            fields = http.client.parse_headers(io.BytesIO(b"\r\n".join(lines[1:]) + b"\r\n\r\n"))
+            if req.headers is not None:
+                req.headers[1] = header_pairs(fields.items())
+            if req.bodies is not None:
+                req.bodies[1] = BodyTap(fields.get("Content-Type", ""), fields.get("Content-Encoding"))
+            data = body
+        if req.bodies is not None and req.bodies[1] is not None:
+            req.bodies[1].add(data)
+
+    def __getattr__(self, name):
+        return getattr(self._inner, name)
+
+
+def watch_handler(handler, req):
+    """An http.server request (BaseHTTPRequestHandler): its headers, and its rfile and wfile read as they are used."""
+    try:
+        if HEADERS:
+            req.headers = [header_pairs(handler.headers.items()), None]
+        if BODIES:
+            req.bodies = [BodyTap(handler.headers.get("Content-Type", ""), handler.headers.get("Content-Encoding")), None]
+            if isinstance(handler.rfile, TeeReader):  # the next request on a kept-alive connection
+                handler.rfile._tap = req.bodies[0]
+            else:
+                handler.rfile = TeeReader(handler.rfile, req.bodies[0])
+        if isinstance(handler.wfile, TeeWriter):
+            handler.wfile.req, handler.wfile._head = req, b""
+        elif BODIES or HEADERS:
+            handler.wfile = TeeWriter(handler.wfile, req)
+    except Exception:
+        pass
+
+
+def wsgi_result(req, result):
+    """A WSGI app's response body, when it can be read without using it up: a list or tuple of bytes, Django's
+    HttpResponse (.content), or Werkzeug's ClosingIterator over a list (Flask)."""
+    if req.bodies is None or req.bodies[1] is None or result is None:
+        return
+    try:
+        parts = None
+        if isinstance(result, (list, tuple)):
+            parts = result
+        elif hasattr(result, "content") and not getattr(result, "streaming", False) and isinstance(getattr(result, "content", None), bytes):
+            parts = [result.content]
+        else:
+            for cb in getattr(result, "_callbacks", None) or ():  # Werkzeug's ClosingIterator: its Response's close
+                owner = getattr(cb, "__self__", None)
+                if owner is not None and getattr(owner, "is_sequence", False) and callable(getattr(owner, "get_data", None)):
+                    parts = [owner.get_data()]
+                    break
+            it = getattr(getattr(result, "_next", None), "__self__", None)
+            if parts is None and type(it).__name__ in ("list_iterator", "tuple_iterator"):
+                reduced = it.__reduce__()  # (iter, (the list,), position): read without moving the iterator
+                parts = list(reduced[1][0])[reduced[2] if len(reduced) > 2 else 0:]
+        if parts is None:
+            req.bodies[1].note = "<streamed>"
+            return
+        for part in parts:
+            if isinstance(part, (bytes, bytearray)):
+                req.bodies[1].add(part)
+    except Exception:
+        pass
+
+
 def install_http_hooks(rec):
     """Adds traceparent to outgoing HTTP calls and records each one as a hop:
        - http.client: HTTPS connections, urllib, requests and urllib3 all go through HTTPConnection.putrequest
@@ -1349,6 +1527,71 @@ def payload_text(value):
         text = json.dumps(hide_secrets(value), ensure_ascii=False, default=str)
         return text if len(text) <= MAX_BODY_TEXT else text[:MAX_BODY_TEXT] + " … (the rest not kept)"
     return short(value)
+
+
+MAX_STREAM_MESSAGES = 5  # of a gRPC stream, the first ones are kept (and all are counted)
+
+
+def message_value(msg):
+    """A gRPC message as plain data: protobuf through json_format (field names as in the .proto), a dict (JSON
+    serializers) as it is, bytes as text when they read as text."""
+    if hasattr(msg, "DESCRIPTOR") and hasattr(msg, "ListFields"):
+        try:
+            from google.protobuf import json_format
+            return json_format.MessageToDict(msg, preserving_proto_field_name=True)
+        except Exception:
+            return short(msg)
+    if isinstance(msg, (bytes, bytearray, memoryview)):
+        return payload_text(msg)
+    try:
+        if hasattr(msg, "model_dump"):
+            return msg.model_dump(mode="json")
+        if hasattr(msg, "__dataclass_fields__"):
+            import dataclasses
+            return dataclasses.asdict(msg)
+    except Exception:
+        pass
+    return msg if isinstance(msg, (dict, list, str, int, float, bool)) or msg is None else short(msg)
+
+
+class MessageTap:
+    """The messages of one side of a gRPC call: one, or the first MAX_STREAM_MESSAGES of a stream and a count."""
+    __slots__ = ("items", "count", "stream")
+
+    def __init__(self, stream=False):
+        self.items, self.count, self.stream = [], 0, stream
+
+    def add(self, msg):
+        self.count += 1
+        if len(self.items) < MAX_STREAM_MESSAGES:
+            try:
+                self.items.append(message_value(msg))
+            except Exception:
+                self.items.append("<message>")
+
+    def text(self):
+        if not self.count:
+            return None
+        value = hide_secrets(self.items if self.stream else self.items[0])
+        text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False, default=str)
+        if len(text) > MAX_BODY_TEXT:
+            text = text[:MAX_BODY_TEXT] + " …"
+        if self.stream:
+            text += " (%d message%s%s)" % (self.count, "" if self.count == 1 else "s", ", the first %d shown" % len(self.items) if self.count > len(self.items) else "")
+        return text
+
+
+def tee_iter(items, tap):
+    """A request or response stream, passed on unchanged, its messages going to tap as they go by."""
+    for m in items:
+        tap.add(m)
+        yield m
+
+
+async def tee_aiter(items, tap):
+    async for m in items:
+        tap.add(m)
+        yield m
 
 
 def message_details(target, value, headers):
@@ -2035,9 +2278,51 @@ def install_grpc_hooks(rec):
                 return None, None
             if streaming:
                 pending[1]["streaming"] = streaming
-            return pending, with_entry(details.metadata, sent[0])
+            metadata = with_entry(details.metadata, sent[0])
+            if HEADERS:
+                pending[1]["requestHeaders"] = header_pairs(metadata)
+            if BODIES:
+                pending[1]["_body"] = [MessageTap(streaming in ("client stream", "bidi stream")), MessageTap(streaming in ("server stream", "bidi stream"))]
+            return pending, metadata
         except Exception:
             return None, None
+
+    def taps_of(pending):
+        return pending[1].get("_body") if pending else None
+
+    def sent_messages(pending, request, is_async=False):
+        """The request, or the request stream wrapped so its messages are kept as they are sent."""
+        taps = taps_of(pending)
+        if taps is None:
+            return request
+        if not taps[0].stream:
+            taps[0].add(request)
+            return request
+        if hasattr(request, "__aiter__"):
+            return tee_aiter(request, taps[0])
+        return tee_iter(request, taps[0])
+
+    def response_metadata(pending, initial, trailing):
+        if pending and HEADERS:
+            pairs = header_pairs(list(initial or ()) + list(trailing or ()))
+            if pairs:
+                pending[1]["responseHeaders"] = pairs
+
+    class TeeCall:
+        """A sync response stream (also the call: code(), details(), metadata...) whose messages are kept."""
+        def __init__(self, inner, tap):
+            self._inner, self._tap = inner, tap
+
+        def __iter__(self):
+            return self
+
+        def __next__(self):
+            m = next(self._inner)
+            self._tap.add(m)
+            return m
+
+        def __getattr__(self, name):
+            return getattr(self._inner, name)
 
     def done(pending, code, details=None):
         if pending:
@@ -2060,16 +2345,30 @@ def install_grpc_hooks(rec):
             if pending:
                 details = Details(details.method, details.timeout, metadata, details.credentials,
                                   getattr(details, "wait_for_ready", None), getattr(details, "compression", None))
+                request = sent_messages(pending, request)
             try:
                 call = continuation(details, request)
             except BaseException as e:
                 rec.end_hop(pending, error=e)
                 raise
+            taps = taps_of(pending)
+
+            def finished(c):
+                try:
+                    code = c.code()
+                    if taps is not None and not taps[1].stream and code_name(code) == "OK":
+                        taps[1].add(c.result())
+                    response_metadata(pending, c.initial_metadata(), c.trailing_metadata())
+                except Exception:
+                    pass
+                done(pending, c.code(), c.details())
             if pending:
                 try:  # runs at once for a finished unary call, or when a streaming call ends
-                    call.add_done_callback(lambda c: done(pending, c.code(), c.details()))
+                    call.add_done_callback(finished)
                 except Exception:
                     done(pending, None)
+                if taps is not None and taps[1].stream:
+                    return TeeCall(call, taps[1])
             return call
 
         def intercept_unary_unary(self, continuation, client_call_details, request):
@@ -2112,10 +2411,29 @@ def install_grpc_hooks(rec):
         return wrapped
 
     # ---- server, sync and asyncio ----
-    def start_request(method, traceparent):
+    def start_request(method, traceparent, metadata=None, streams=(False, False)):
         req = Request("grpc")
         req.fill("GRPC", method, traceparent)
+        if HEADERS and metadata:
+            req.headers = [header_pairs(metadata), None]
+        if BODIES:
+            req.bodies = [MessageTap(streams[0]), MessageTap(streams[1])]
         return req, CURRENT.set(req)
+
+    def got(req, request):
+        """The request, or the request stream wrapped so its messages are kept as the handler reads them."""
+        taps = req.bodies
+        if taps is None:
+            return request
+        if not taps[0].stream:
+            taps[0].add(request)
+            return request
+        return tee_aiter(request, taps[0]) if hasattr(request, "__aiter__") else tee_iter(request, taps[0])
+
+    def sent(req, response):
+        if req.bodies is not None and response is not None:
+            req.bodies[1].add(response)
+        return response
 
     def end_request(req, token, context, error):
         try:
@@ -2145,15 +2463,16 @@ def install_grpc_hooks(rec):
         except Exception:
             CURRENT.set(None)
 
-    def wrap_behavior(fn, method, traceparent, response_streaming):
+    def wrap_behavior(fn, method, traceparent, response_streaming, metadata=None, request_streaming=False):
+        streams = (bool(request_streaming), bool(response_streaming))
         if inspect.isasyncgenfunction(fn):
             @functools.wraps(fn)
             async def behavior(request, context):
-                req, token = start_request(method, traceparent)
+                req, token = start_request(method, traceparent, metadata, streams)
                 error = None
                 try:
-                    async for item in fn(request, context):
-                        yield item
+                    async for item in fn(got(req, request), context):
+                        yield sent(req, item)
                 except BaseException as e:
                     error = e
                     raise
@@ -2162,10 +2481,10 @@ def install_grpc_hooks(rec):
         elif inspect.iscoroutinefunction(fn):
             @functools.wraps(fn)
             async def behavior(request, context):
-                req, token = start_request(method, traceparent)
+                req, token = start_request(method, traceparent, metadata, streams)
                 error = None
                 try:
-                    return await fn(request, context)
+                    return sent(req, await fn(got(req, request), context))
                 except BaseException as e:
                     error = e
                     raise
@@ -2174,11 +2493,11 @@ def install_grpc_hooks(rec):
         elif response_streaming or inspect.isgeneratorfunction(fn):
             @functools.wraps(fn)
             def behavior(request, context):  # the server iterates it in the same thread, right after calling it
-                req, token = start_request(method, traceparent)
+                req, token = start_request(method, traceparent, metadata, streams)
                 error = None
                 try:
-                    for item in fn(request, context) or ():
-                        yield item
+                    for item in fn(got(req, request), context) or ():
+                        yield sent(req, item)
                 except BaseException as e:
                     error = e
                     raise
@@ -2187,10 +2506,10 @@ def install_grpc_hooks(rec):
         else:
             @functools.wraps(fn)
             def behavior(request, context):
-                req, token = start_request(method, traceparent)
+                req, token = start_request(method, traceparent, metadata, streams)
                 error = None
                 try:
-                    return fn(request, context)
+                    return sent(req, fn(got(req, request), context))
                 except BaseException as e:
                     error = e
                     raise
@@ -2207,7 +2526,8 @@ def install_grpc_hooks(rec):
             for field in STREAMING:
                 fn = getattr(handler, field, None)
                 if fn is not None:
-                    return handler._replace(**{field: wrap_behavior(fn, method, traceparent, handler.response_streaming)})
+                    return handler._replace(**{field: wrap_behavior(fn, method, traceparent, handler.response_streaming,
+                                                                    call_details.invocation_metadata, handler.request_streaming)})
         except Exception:
             pass
         return handler
@@ -2222,23 +2542,32 @@ def install_grpc_hooks(rec):
 
     # ---- asyncio (grpc.aio) ----
     try:
+        import asyncio
         import grpc.aio as aio
     except Exception:
         return
 
+    def finished_now(awaitable):
+        """What an awaitable of a finished call gives, without waiting (its value is already there), or None."""
+        gen = awaitable.__await__() if hasattr(awaitable, "__await__") and not hasattr(awaitable, "send") else awaitable
+        try:
+            gen.send(None)
+            gen.close()
+        except StopIteration as stop:
+            return stop.value
+        except BaseException:
+            pass
+        return None
+
     def aio_done(pending, call):
         """call.code() is a coroutine; once the call has finished it completes without waiting."""
         try:
-            results = []
-            for name in ("code", "details"):
-                coro = getattr(call, name)()
-                try:
-                    coro.send(None)
-                    coro.close()
-                    results.append(None)
-                except StopIteration as stop:
-                    results.append(stop.value)
-            done(pending, results[0], results[1])
+            code, details = finished_now(call.code()), finished_now(call.details())
+            try:
+                response_metadata(pending, finished_now(call.initial_metadata()), finished_now(call.trailing_metadata()))
+            except Exception:
+                pass
+            done(pending, code, details)
         except Exception:
             done(pending, None)
 
@@ -2250,6 +2579,7 @@ def install_grpc_hooks(rec):
             pending, metadata = begin(self.target, details, streaming)
             if pending:
                 details = details._replace(metadata=aio.Metadata(*metadata))
+                request = sent_messages(pending, request, True)
             try:
                 call = await continuation(details, request)
             except BaseException as e:
@@ -2260,6 +2590,19 @@ def install_grpc_hooks(rec):
                     call.add_done_callback(lambda c: aio_done(pending, c))
                 except Exception:
                     done(pending, None)
+                taps = taps_of(pending)
+                if taps is not None and taps[1].stream:
+                    return tee_aiter(call, taps[1])  # grpc.aio puts it back together with the call
+                if taps is not None:
+                    async def keep_response(tap=taps[1]):  # awaiting a call again gives the same response
+                        try:
+                            tap.add(await call)
+                        except BaseException:
+                            pass
+                    try:
+                        asyncio.ensure_future(keep_response())
+                    except Exception:
+                        pass
             return call
 
     # grpc.aio files each interceptor under one call type only, so there is one class per type

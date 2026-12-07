@@ -17,6 +17,7 @@ def double(n):
 
 class Sync:
     def one(self, request, context):
+        context.set_trailing_metadata((("x-cost", "3"), ("auth-token", "t0k")))
         return {"n": double(request["n"])}
 
     def many(self, request, context):
@@ -33,6 +34,7 @@ class Sync:
 
 class Async:
     async def one(self, request, context):
+        context.set_trailing_metadata((("x-cost", "3"), ("auth-token", "t0k")))
         if request["n"] < 0:
             await context.abort(grpc.StatusCode.INVALID_ARGUMENT, "negative")
         return {"n": double(request["n"])}

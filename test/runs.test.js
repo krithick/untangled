@@ -94,6 +94,17 @@ test("two real services: one checkout is followed from orders into payments, and
   assert.match(src, /app\(environ=‹WSGI request›/, "the WSGI environ is never shown");
   assert.match(src, /%% code: \d+ orders\/app\.py:30 with urllib\.request\.urlopen\(req\) as resp:/);
   assert.match(src, /%% code: \d+ payments\/app\.py:36 result = charges\.charge/);
+  // bodies: the payments service is http.server, the orders service a WSGI app
+  const docs = files.map((f) => JSON.parse(fs.readFileSync(path.join(runs, f), "utf8")));
+  const charge = docs.find((d) => d.service === "payments" && d.request.path === "/charge");
+  assert.equal(charge.request.status, 200);
+  assert.match(charge.request.requestBody, /"amount": 240/);
+  assert.match(charge.request.responseBody, /"status": "paid"/);
+  const placed = docs.find((d) => d.service === "orders" && d.request.path === "/checkout");
+  assert.equal(placed.request.status, 200);
+  assert.match(placed.request.responseBody, /"payment": \{"status": "paid"/);
+  assert.ok(docs.filter((d) => d.service === "orders" && d.request.path === "/checkout").some((o) => o.hops[0].responseBody === charge.request.responseBody),
+    "what payments answered is what orders got back");
 });
 
 /* FastAPI: asyncio, httpx, asyncio.gather and a sync endpoint in the thread pool. Needs fastapi, uvicorn and httpx
@@ -326,6 +337,8 @@ test("gRPC: three clients at once, each followed through inventory (asyncio) int
     assert.equal(from.doc.trace, d.trace);
     assert.equal(from.hop.path, d.request.path);
     assert.equal(from.hop.status, d.request.status, "the client saw the status the server ended with");
+    assert.equal(from.hop.requestBody, d.request.requestBody, "the message the client sent is the one this server got, though three clients ran at once");
+    if (d.request.status === "OK") assert.equal(from.hop.responseBody, d.request.responseBody);
   }
   const failed = of("catalog").find((d) => d.request.status === "NOT_FOUND");
   assert.equal(failed.calls.find((c) => c.qualname === "Catalog.get_item").error, "context.abort NOT_FOUND: no item sku-404");
@@ -345,6 +358,7 @@ test("gRPC: three clients at once, each followed through inventory (asyncio) int
   assert.match(src, /catalog--xinventory__CatalogClient: NOT_FOUND: no item sku-404 · /);
   assert.match(src, /inventory--xclient__client_py: NOT_FOUND: no item sku-404 · /);
   assert.match(src, /client__client_py->>inventory: Inventory\/WatchStock \(gRPC, server stream\)/);
+  assert.match(src, /%% sql: \d+ \{"k":"grpc","q":"127\.0\.0\.1:\d+\/shop\.Inventory\/Reserve","s":"NOT_FOUND","ms":"[^"]+","e":"NOT_FOUND: no item sku-404","rh":\[[^\n]*"rb":"\{\\"sku\\": \\"sku-404\\", \\"quantity\\": 1\}"/);
   assert.match(src, new RegExp(`%% code: \\d+ inventory/server\\.py:${line} return await self\\.get_item_rpc`));
 });
 
@@ -376,6 +390,15 @@ test("gRPC: all four call shapes, on a sync and an asyncio server, called by syn
     const doubles = served.map((d) => d.calls.filter((c) => c.qualname === "double").length);
     assert.deepEqual(doubles.slice(0, 4), [1, 3, 2, 2], `${mode}: each recording has the calls made while serving it, streams included`);
     assert.deepEqual(served.map((d) => d.request.status), ["OK", "OK", "OK", "OK", last[0]]);
+    // the messages, as the client sent and got them and as the server got and sent them: streams as lists, counted
+    const messages = [['{"n": 1}', '{"n": 2}'], ['{"n": 3}', '[{"n": 0}, {"n": 2}, {"n": 4}] (3 messages)'],
+      ['[{"n": 1}, {"n": 2}] (2 messages)', '{"n": 6}'], ['[{"n": 5}, {"n": 6}] (2 messages)', '[{"n": 10}, {"n": 12}] (2 messages)'],
+      ['{"n": -1}', mode === "aio" ? null : '{"n": -2}']];
+    assert.deepEqual(run.hops.map((h) => [h.requestBody, h.responseBody ?? null]), messages, `${mode} client messages`);
+    assert.deepEqual(served.map((d) => [d.request.requestBody, d.request.responseBody ?? null]), messages, `${mode} server messages`);
+    assert.deepEqual(run.hops[0].responseHeaders, [["x-cost", "3"], ["auth-token", "<hidden>"]], `${mode}: trailing metadata, a secret-looking key hidden`);
+    assert.ok(run.hops.every((h) => h.requestHeaders.some(([k, v]) => k === "traceparent" && v.includes(h.span))));
+    assert.ok(served.every((d) => d.request.requestHeaders.some(([k]) => k === "traceparent")), `${mode}: the metadata the server got`);
   }
 });
 
@@ -446,6 +469,35 @@ test("Celery: each task sent is followed into the worker process that ran it, fa
   assert.match(r.source, /%% sql: \d+ \{"k":"celery","q":"tasks\.reserve_stock","d":"ran",[^\n]*"st":"FAILURE","e":"OutOfStock: no mug left"\}/);
   assert.match(r.source, /participant celery__Celery_queue_ as celery \(Celery queue\)/);
 });
+
+/* WSGI: a plain app, Flask and Django (when installed; CI installs them), served by wsgiref. Each request keeps
+   its headers and body, and the response its status, headers and body, secrets hidden. */
+const hasWsgi = { plain: !!python, flask: spawnSync(py, ["-c", "import flask"]).status === 0, django: spawnSync(py, ["-c", "import django"]).status === 0 };
+for (const kind of ["plain", "flask", "django"]) {
+  test(`WSGI (${kind}): the request's headers and body, and the response's status, headers and body`, { skip: !hasWsgi[kind] && `${kind} isn't installed`, timeout: 30000 }, async () => {
+    const runs = fs.mkdtempSync(path.join(os.tmpdir(), `untangle-wsgi-${kind}-`));
+    const port = freePort();
+    const server = runPy(py, ["--requests", "--runs", runs, "--service", kind, "serve.py", kind, String(port)], { cwd: path.join(root, "test/wsgi"), stdio: ["ignore", "pipe", "pipe"] });
+    try {
+      await waitForLine(server, "listening");
+      const res = await fetch(`http://127.0.0.1:${port}/login`, { method: "POST", headers: { "Content-Type": "application/json", Authorization: "Bearer s3cr3t", "X-Request-Id": "r-1" },
+        body: JSON.stringify({ user: "ana", password: "pw" }) });
+      assert.equal(res.status, 201);
+      assert.deepEqual(await res.json(), { user: "ana", token: "tok_ana", ok: true }, "the app works as before");
+      await waitForFiles(runs, (f) => f.endsWith(".json"), 1);
+    } finally { await stopAll([server]); }
+    const [d] = fs.readdirSync(runs).filter((f) => f.endsWith(".json")).map((f) => JSON.parse(fs.readFileSync(path.join(runs, f), "utf8")));
+    const q = d.request, hdr = (list, name) => ((list || []).find((p) => p[0].toLowerCase() === name) || [])[1];
+    assert.equal(q.status, 201);
+    assert.equal(q.requestBody, '{"user": "ana", "password": "<hidden>"}');
+    assert.deepEqual(JSON.parse(q.responseBody), { user: "ana", token: "<hidden>", ok: true });
+    assert.equal(hdr(q.requestHeaders, "authorization"), "Bearer <hidden>");
+    assert.equal(hdr(q.requestHeaders, "x-request-id"), "r-1");
+    assert.equal(hdr(q.responseHeaders, "x-kind"), kind);
+    assert.equal(hdr(q.responseHeaders, "set-cookie"), "<hidden>");
+    assert.doesNotMatch(JSON.stringify(q), /s3cr3t|"pw"|tok_ana|sid=abc/);
+  });
+}
 
 test("SQL queries are messages to their database, with the query, parameters and line kept for the editor", () => {
   const sql = (at, statement, o = {}) => ({ kind: "sql", db: "time (postgresql)", statement, caller: 2, at, end: at + 1.5, callFile: "repo.py", callLine: 9, callCode: "conn.execute(q)", ...o });
