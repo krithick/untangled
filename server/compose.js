@@ -22,7 +22,25 @@ const PY_PROGRAMS = new Set(["uvicorn", "gunicorn", "hypercorn", "daphne", "gran
   "faust", "dramatiq", "arq", "streamlit"]);
 const PY = /^(?:.*\/)?python(?:\d+(?:\.\d+)*)?$/;
 
-export const findComposeFile = (root) => COMPOSE_FILES.find((f) => fs.existsSync(path.join(root, f))) || null;
+/* The compose file: in the folder itself, else in a folder up to two levels down (deploy/compose/docker-compose.yml,
+   docker/compose.yaml...), the shallowest first. Returns it relative to root, or null. */
+const NOT_HERE = new Set(["node_modules", "venv", "env", "site-packages", "dist", "build", "untangled-runs", "tests", "test", "examples"]);
+export function findComposeFile(root) {
+  let level = [""];
+  for (let depth = 0; depth <= 2 && level.length; depth++) {
+    for (const dir of level) {
+      const hit = COMPOSE_FILES.find((f) => fs.existsSync(path.join(root, dir, f)));
+      if (hit) return dir ? `${dir}/${hit}` : hit;
+    }
+    level = level.flatMap((dir) => {
+      try {
+        return fs.readdirSync(path.join(root, dir), { withFileTypes: true })
+          .filter((e) => e.isDirectory() && !e.name.startsWith(".") && !NOT_HERE.has(e.name)).map((e) => (dir ? `${dir}/${e.name}` : e.name)).sort();
+      } catch { return []; }
+    });
+  }
+  return null;
+}
 
 /** The project's resolved configuration, from `docker compose config --format json`. */
 export function composeConfig(root, files) {
@@ -68,6 +86,22 @@ function looksPython(tokens) {
   return PY.test(first) || /\.py$/.test(first) || PY_PROGRAMS.has(base);
 }
 
+/* `uv run [options] <program>`: uv starts the program in the project's environment. Returns { prefix: the uv part,
+   rest: the program } or null. `uv run -m x` runs a module, like `python -m x`. */
+const UV_VALUE_OPTS = new Set(["--package", "--project", "--directory", "--with", "--with-requirements", "--with-editable", "--python", "-p",
+  "--group", "--no-group", "--only-group", "--extra", "--env-file", "--index", "--default-index", "--index-url", "--extra-index-url",
+  "--find-links", "-f", "--cache-dir", "--config-file", "--python-preference", "--color", "--prerelease", "--resolution"]);
+function splitUv(tokens) {
+  if (!tokens || tokens.length < 2 || tokens[0].split("/").pop() !== "uv" || tokens[1] !== "run") return null;
+  let i = 2;
+  while (i < tokens.length && tokens[i].startsWith("-")) {
+    if (tokens[i] === "--") { i++; break; }
+    if (tokens[i] === "-m" || tokens[i] === "--module") return { prefix: tokens.slice(0, i), rest: ["python", "-m", ...tokens.slice(i + 1)] };
+    i += UV_VALUE_OPTS.has(tokens[i]) ? 2 : 1;
+  }
+  return { prefix: tokens.slice(0, i), rest: tokens.slice(i) };
+}
+
 /** Where the container folder `dir` is on this machine: under a bind mount, or the build context. */
 function hostPath(svc, dir) {
   for (const v of svc.volumes || []) {
@@ -95,8 +129,9 @@ export function planCompose(config, { runs, images = {}, record = [], skip = [],
     if (skip.includes(name) || (only && !only.includes(name))) { plan.why = "left out"; continue; }
     if (cmd === null && !entry.length) { plan.why = `no command in the compose file, and the image ${image} isn't here yet (built or pulled)`; continue; }
     // A Python entrypoint (["uvicorn"], ["python", "app.py"]) is part of the command; a script (docker-entrypoint.sh) stays and runs ours.
-    const fold = looksPython(entry);
-    const program = fold ? [...entry, ...(cmd || [])] : (cmd || []);
+    const uv = entry.length ? splitUv([...entry, ...(cmd || [])]) : splitUv(cmd);
+    const fold = looksPython(entry) || (!!uv && entry.length > 0);
+    const program = uv ? uv.rest : fold ? [...entry, ...(cmd || [])] : (cmd || []);
     if (!looksPython(program) && !record.includes(name)) { plan.why = program.length ? `${program[0]} isn't a Python program` : "no command"; continue; }
     let parsed;
     try { parsed = recorderArgs(program.map((t) => (/\s/.test(t) ? JSON.stringify(t) : t)).join(" ")); } catch (e) { plan.why = e.message; continue; }
@@ -110,7 +145,8 @@ export function planCompose(config, { runs, images = {}, record = [], skip = [],
     const recArgs = ["/untangled/flowtrace.py", "--requests", ...(lines ? ["--lines"] : []), "--runs", "/untangled/runs", "--service", name, "--root", root,
       ...(hostRoot ? ["--host-root", hostRoot] : []), ...parsed.args];
     const python = PY.test(program[0]) && program[0].includes("/") ? program[0] : null; // an explicit interpreter (a venv's) is kept
-    const command = python ? [python, ...recArgs]
+    const command = uv ? [...uv.prefix, "python", ...recArgs] // uv run python: the project's environment, as uv would run it
+      : python ? [python, ...recArgs]
       : ["sh", "-c", 'exec "$(command -v python || command -v python3)" "$@"', "untangled", ...recArgs];
     const env = { ...parsed.env, PYTHONUNBUFFERED: "1" };
     override.services[name] = {

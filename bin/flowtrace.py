@@ -220,6 +220,7 @@ class Recorder:
 
     def __init__(self, root, max_calls, main_file, service, requests=False, on_request=None, lines=False, max_steps=20000):
         self.root = os.path.realpath(root)
+        self._packages, self._alias = None, {}  # your packages installed into site-packages: see installed_copy
         self._root_case = os.path.normcase(os.path.join(self.root, ""))  # normcase: C: and c: are the same folder on Windows
         self.max_calls = max_calls
         self.lines = lines
@@ -247,11 +248,45 @@ class Recorder:
             real = os.path.realpath(filename) if filename and not filename.startswith("<") else ""
             hit = bool(real) and real != THIS and os.path.normcase(real).startswith(self._root_case) and \
                 "site-packages" not in real and "dist-packages" not in real
+            if not hit and real and ("site-packages" in real or "dist-packages" in real):
+                hit = self.installed_copy(real)
             self._inside[filename] = hit
         return hit
 
+    def installed_copy(self, real):
+        """Your own package installed into site-packages (pip install ., uv sync --no-editable in a Docker image) is
+        recorded when its source is also in the project: the file there is the one shown."""
+        if self._packages is None:
+            self._packages = self.find_packages()
+        parts = real.replace(os.sep, "/").split("-packages/", 1)[1].split("/")
+        src = self._packages.get(parts[0])
+        if not src or len(parts) < 2:
+            return False
+        mine = os.path.join(src, *parts[1:])
+        if not os.path.isfile(mine):
+            return False
+        self._alias[real] = mine
+        return True
+
+    def find_packages(self):
+        """The top-level packages in the project: {name: folder} (a folder with __init__.py whose parent has none)."""
+        found, seen = {}, 0
+        skip = {"node_modules", "site-packages", "dist-packages", "__pycache__", "build", "dist"}
+        for here, dirs, files in os.walk(self.root):
+            depth = here[len(self.root):].count(os.sep)
+            dirs[:] = [d for d in dirs if not d.startswith(".") and d not in skip and not d.endswith((".egg-info", ".dist-info"))
+                       and d not in ("venv", "env") and depth < 5]
+            seen += 1
+            if seen > 5000:
+                break
+            if "__init__.py" in files and here != self.root and not os.path.isfile(os.path.join(os.path.dirname(here), "__init__.py")):
+                found.setdefault(os.path.basename(here), here)
+                dirs[:] = []  # its subpackages come with it
+        return found
+
     def rel(self, filename):
-        return os.path.relpath(os.path.realpath(filename), self.root).replace(os.sep, "/")
+        real = os.path.realpath(filename)
+        return os.path.relpath(self._alias.get(real, real), self.root).replace(os.sep, "/")
 
     @staticmethod
     def code_line(filename, line):

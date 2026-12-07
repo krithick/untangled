@@ -141,6 +141,27 @@ test("untangled debug on a script that isn't there says what could be run instea
   assert.equal(fs.existsSync(path.join(dir, "untangled-runs")), false);
 });
 
+test("your package installed into site-packages (pip install . in an image) is recorded as its source in the project", { skip: !python && "python3 isn't installed" }, () => {
+  const dir = tmp("installed"), site = path.join(dir, "venv-like", "lib", "site-packages");
+  const logic = "def price(qty):\n    total = qty * 3\n    return total\n";
+  for (const base of [path.join(dir, "services/shop/src/shop_service"), path.join(site, "shop_service")]) {
+    fs.mkdirSync(base, { recursive: true });
+    fs.writeFileSync(path.join(base, "__init__.py"), "");
+    fs.writeFileSync(path.join(base, "logic.py"), logic);
+  }
+  fs.mkdirSync(path.join(site, "otherlib"));
+  fs.writeFileSync(path.join(site, "otherlib", "__init__.py"), "def helper(x):\n    return x + 1\n");
+  fs.writeFileSync(path.join(dir, "main.py"), `import sys\nsys.path.insert(0, ${JSON.stringify(site)})\nfrom shop_service.logic import price\nfrom otherlib import helper\nprint(helper(price(2)))\n`);
+  const out = path.join(dir, "run.json");
+  const r = spawnSync(py, [tracer, "--out", out, "--lines", "--root", dir, "main.py"], { cwd: dir, encoding: "utf8" });
+  assert.equal(r.status, 0, r.stderr);
+  const doc = JSON.parse(fs.readFileSync(out, "utf8"));
+  const names = doc.calls.map((c) => `${c.qualname} ${c.file}`);
+  assert.ok(names.includes("price services/shop/src/shop_service/logic.py"), names.join(", "));
+  assert.ok(!names.some((n) => n.startsWith("helper")), "an installed library is still left out");
+  assert.equal(doc.sources["services/shop/src/shop_service/logic.py"]["2"], "    total = qty * 3");
+});
+
 /* Attaching needs a Python with sys.remote_exec (3.14+), and permission to attach (Linux: kernel.yama.ptrace_scope 0,
    or root). UNTANGLE_TEST_PY314 names one; otherwise python3.14, or the test Python itself, is tried. */
 const py314 = [process.env.UNTANGLE_TEST_PY314, "python3.14", py].find((p) => p && spawnSync(p, ["-c", "import sys; assert hasattr(sys, 'remote_exec')"]).status === 0);

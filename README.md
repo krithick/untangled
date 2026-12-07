@@ -149,7 +149,7 @@ Which services to start comes from `untangled.json` in the folder. The first tim
 
 #### With Docker Compose
 
-If the folder has a `compose.yaml` or `docker-compose.yml` (and `untangled.json` lists no services), `untangled up` runs your project with `docker compose up` as usual, and each Python service runs under the recorder inside its own container:
+If the folder has a `compose.yaml` or `docker-compose.yml`, or one up to two folders down such as `deploy/compose/docker-compose.yml` (and `untangled.json` lists no services), `untangled up` runs your project with `docker compose up` as usual, and each Python service runs under the recorder inside its own container:
 
 ```
 Docker Compose project shop (docker-compose.yml):
@@ -160,10 +160,11 @@ Docker Compose project shop (docker-compose.yml):
 ```
 
 - **Nothing in your project changes.** Untangle reads the resolved configuration (`docker compose config`) and writes an override file, `untangled-runs/compose.untangled.yml`, that mounts the recorder and the recordings folder into each Python service and runs the service's own command under it. `untangled up --dry-run` prints it.
-- **Which services are recorded:** those whose command (from the compose file, or the image's `CMD` and `ENTRYPOINT`) is `python`, a `.py` file, or a Python server or worker: uvicorn, gunicorn, hypercorn, daphne, granian, celery, flask, fastapi, django-admin, faust, dramatiq, arq, streamlit. An entrypoint script such as `docker-entrypoint.sh` keeps running and starts the recorded command. Postgres, Redis, Kafka, Node services and the rest run exactly as before. To choose yourself, put `{ "compose": { "record": ["name"], "skip": ["name"] } }` in `untangled.json`; `--only api,worker` records just those.
-- **Where the code is:** the container's working directory (`WORKDIR` or `working_dir`) is recorded, so set one other than `/`. When that folder is bind-mounted from your project (`./app:/app`, common in development), the code view shows the files; without a mount the flow is still recorded, but the code beside each step can't be shown.
+- **Which services are recorded:** those whose command (from the compose file, or the image's `CMD` and `ENTRYPOINT`) is `python`, a `.py` file, or a Python server or worker: uvicorn, gunicorn, hypercorn, daphne, granian, celery, flask, fastapi, django-admin, faust, dramatiq, arq, streamlit. `uv run uvicorn ...` counts too, and then the recorder runs through `uv run python`, in the project's environment. An entrypoint script such as `docker-entrypoint.sh` keeps running and starts the recorded command. Postgres, Redis, Kafka, Node services and the rest run exactly as before. To choose yourself, put `{ "compose": { "record": ["name"], "skip": ["name"] } }` in `untangled.json`; `--only api,worker` records just those.
+- **Where the code is:** the container's working directory (`WORKDIR` or `working_dir`) is recorded, so set one other than `/`. When that folder is bind-mounted from your project (`./app:/app`, common in development), the code view shows the files. Without a mount, it's matched to the service's build context: a Dockerfile that copies the repository's folders into `WORKDIR` as they are (`COPY services/time services/time`) shows them too. Your own packages installed into `site-packages` (`pip install ./services/time`, `uv sync --no-editable`) are recorded as long as their source was copied into `WORKDIR` as well; installed libraries are left out.
 - Service names, networks, ports and environment are untouched, so the services reach each other as usual, and the `traceparent` header links them. Images that aren't built yet are built first. Ctrl+C stops the containers.
 - The container needs `python` or `python3` on its `PATH` (or a full path such as `/opt/venv/bin/python` in the command), and nothing else: the recorder is one file using only the standard library.
+- Start it from your repository's top folder, so the code view can show every service's files. `--compose-file path` names the compose file; Docker Compose reads the `.env` beside it as usual. Stop your own `docker compose up` (or `make up`) first, so the ports are free; it runs as the same Compose project (unless you pass your own `-p` name), so it uses the same database volumes.
 - With both a compose file and services in `untangled.json`, the services are started locally; `untangled up --compose` uses the compose file. Without Docker, it falls back to starting them locally.
 
 ### Follow one API hit through several services, by hand

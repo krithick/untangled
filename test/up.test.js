@@ -167,6 +167,26 @@ test("untangled up starts every service, records a checkout across them, and sto
 /* ---- Docker Compose (server/compose.js) ---- */
 import { planCompose, dockerfileInfo, findComposeFile } from "../server/compose.js";
 
+test("Compose: the compose file is found in a folder below (deploy/compose/), and `uv run` services are recorded through uv", () => {
+  const dir = tmp("compose-deep");
+  write(dir, { "deploy/compose/docker-compose.yml": "services: {}\n", "docs/old/compose.yaml": "services: {}\n", "node_modules/compose.yaml": "" });
+  assert.equal(findComposeFile(dir), "deploy/compose/docker-compose.yml", "the first in name order at the shallowest level");
+  write(dir, { "compose.yaml": "services: {}\n" });
+  assert.equal(findComposeFile(dir), "compose.yaml", "the folder's own first");
+  const plan = planCompose({ name: "platform", services: {
+    time: { build: { context: dir }, working_dir: "/app", command: ["uv", "run", "--no-sync", "--package", "time-service", "uvicorn", "time_service.main:app", "--port", "8000"] },
+    views: { build: { context: dir }, working_dir: "/app", entrypoint: ["uv", "run"], command: ["-m", "uvicorn", "views_service.main:app"] },
+    tool: { build: { context: dir }, working_dir: "/app", command: ["uv", "run", "node", "x.js"] },
+  } }, { runs: "/r", tracer: "/t/flowtrace.py" });
+  const by = Object.fromEntries(plan.services.map((s) => [s.name, s]));
+  assert.deepEqual(by.time.command.slice(0, 6), ["uv", "run", "--no-sync", "--package", "time-service", "python"]);
+  assert.deepEqual(by.time.command.slice(-5), ["-m", "uvicorn", "time_service.main:app", "--port", "8000"]);
+  assert.deepEqual(by.views.command.slice(0, 3), ["uv", "run", "python"]);
+  assert.deepEqual(by.views.command.slice(-3), ["-m", "uvicorn", "views_service.main:app"]);
+  assert.deepEqual(plan.override.services.views.entrypoint, [], "the uv entrypoint is folded into the command");
+  assert.equal(by.tool.recorded, false);
+});
+
 test("Compose: Python services get the recorder in their container; databases and the rest run as they are", () => {
   const dir = tmp("compose");
   write(dir, { "app/Dockerfile": "FROM python:3.12-slim AS base\nWORKDIR /tmp\nFROM base\nWORKDIR /srv\nWORKDIR app\nCMD [\"uvicorn\", \"main:app\", \"--host\", \"0.0.0.0\"]\n",

@@ -310,7 +310,7 @@ if (args[0] === "up") {
   const rest = args.slice(1), has = (n) => { const i = rest.indexOf(n); if (i < 0) return false; rest.splice(i, 1); return true; };
   const take = (n) => { const i = rest.indexOf(n); if (i < 0) return null; const v = rest[i + 1]; rest.splice(i, 2); return v; };
   if (has("--help") || has("-h")) {
-    console.log(`untangled up [folder] [--only name,name] [--port 4747] [--no-open] [--dry-run] [--compose | --local] [--no-lines]
+    console.log(`untangled up [folder] [--only name,name] [--port 4747] [--no-open] [--dry-run] [--compose | --local] [--compose-file f] [--no-lines]
 
 Starts every service in the folder at once, each recorded (as with untangled run --requests), and opens a
 page listing every request they handle and every method that ran, live. Pick a request to see its whole
@@ -326,7 +326,8 @@ untangled.json, to check and edit:
 "run" is the command you'd type in that folder. A virtualenv in the service's folder or the main folder
 (.venv, venv) is used when there is one; or set "python". --reload is left out while recording.
 
-With Docker Compose (a compose.yaml or docker-compose.yml in the folder, and no services in untangled.json),
+With Docker Compose (a compose.yaml or docker-compose.yml in the folder, or up to two folders down such as
+deploy/compose/, or named with --compose-file; and no services in untangled.json),
 your containers run as usual with \`docker compose up\`, and the Python ones (python, uvicorn, gunicorn, celery,
 flask...) run under the recorder inside their container. Untangle adds an override file in the recordings
 folder; nothing in your project changes. Redis, Postgres and other services aren't touched. A service's code
@@ -341,8 +342,9 @@ To record or skip particular services: { "compose": { "record": ["name"], "skip"
   }
   const { readConfig, detectServices, writeConfig, startServices, recorderArgs, findPython, CONFIG } = await import("../server/up.js");
   const dryRun = has("--dry-run"), noOpen2 = has("--no-open"), only = take("--only"), port = Number(take("--port")) || 4747;
+  const composeFile = take("--compose-file");
   const root = fs.realpathSync(path.resolve(rest[0] || "."));
-  const useCompose = has("--compose"), useLocal = has("--local"), noLines = has("--no-lines");
+  const useCompose = has("--compose") || !!composeFile, useLocal = has("--local"), noLines = has("--no-lines");
   let cfg;
   try { cfg = readConfig(root); } catch (e) { console.error(e.message); process.exit(1); }
   if (cfg && !cfg.services.length && !cfg.compose) { console.error(`${CONFIG} lists no services.`); process.exit(1); }
@@ -364,7 +366,8 @@ To record or skip particular services: { "compose": { "record": ["name"], "skip"
   const names = only ? only.split(",").map((s) => s.trim()).filter(Boolean) : null;
   const compose = await import("../server/compose.js");
   const composeSet = cfg && cfg.compose ? cfg.compose : {};
-  const composeFiles = composeSet.file ? [].concat(composeSet.file) : (compose.findComposeFile(root) ? [compose.findComposeFile(root)] : []);
+  const found = composeFile ? null : composeSet.file ? null : compose.findComposeFile(root);
+  const composeFiles = composeFile ? [path.relative(root, path.resolve(composeFile))] : composeSet.file ? [].concat(composeSet.file) : found ? [found] : [];
   if (!useLocal && composeFiles.length && (useCompose || cfg?.compose || !cfg)) {
     await upCompose({ root, cfg, files: composeFiles, set: composeSet, names, dryRun, open: !noOpen2, port, compose, auto: !useCompose && !cfg?.compose, lines: !noLines });
   }
