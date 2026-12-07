@@ -687,8 +687,9 @@ class Recorder:
                 hop["status"] = status
 
     # ---- Kafka (see install_kafka_hooks) ----
-    def start_publish(self, topic, key):
-        """A message being sent: notes the hop and returns the traceparent header value to add (or None)."""
+    def start_publish(self, topic, key, value=None, headers=None):
+        """A message being sent: notes the hop (with its payload and headers) and returns the traceparent header
+        value to add (or None)."""
         req = self.current()
         if req is None or req.done:
             return None
@@ -697,7 +698,9 @@ class Recorder:
         hop["end"] = hop["at"]
         if key is not None:
             hop["key"] = key_text(key)
-        return "00-%s-%s-01" % (req.trace_id(), span)
+        traceparent = "00-%s-%s-01" % (req.trace_id(), span)
+        message_details(hop, value, list(with_traceparent(headers, traceparent)) if HEADERS else None)
+        return traceparent
 
     def message_done(self, consumer):
         """The consumer asks for the next message: the previous one has been processed."""
@@ -725,6 +728,7 @@ class Recorder:
                          "offset": first.get("offset"), "key": first.get("key"), "group": group, "count": len(records)}
         if first.get("eventId"):
             req.messaging["eventId"] = first["eventId"]
+        message_details(req.messaging, first.get("_value"), first.get("_headers"))  # the first message's, for a batch
         try:
             consumer._untangle_msg = req
         except Exception:
@@ -819,12 +823,23 @@ MAX_HEADERS, MAX_HEADER_VALUE = 60, 300
 _AUTH_SCHEME = re.compile(r"^([A-Za-z][\w-]*)\s+\S")
 
 
+def _header_text(v):
+    """A header name or value as text: UTF-8 (Kafka headers), or Latin-1 (HTTP)."""
+    if isinstance(v, (bytes, bytearray, memoryview)):
+        v = bytes(v)
+        try:
+            return v.decode("utf-8")
+        except UnicodeDecodeError:
+            return v.decode("latin-1")
+    return "" if v is None else str(v)
+
+
 def header_pairs(items):
     """[[name, value], ...] from (name, value) pairs (str or bytes), secrets hidden, at most MAX_HEADERS."""
     out = []
     for name, value in items:
-        name = name.decode("latin-1") if isinstance(name, (bytes, bytearray)) else str(name)
-        value = value.decode("latin-1") if isinstance(value, (bytes, bytearray)) else str(value)
+        name = _header_text(name)
+        value = _header_text(value)
         if SECRET.search(name):
             scheme = _AUTH_SCHEME.match(value) if name.lower() in ("authorization", "proxy-authorization") else None
             value = (scheme.group(1) + " " if scheme else "") + "<hidden>"
@@ -901,6 +916,12 @@ def body_text(data, content_type=None, encoding=None, more=False):
         return "<%s, %d bytes>" % (kind, len(data))
     sample = data[:512]
     looks_text = b"\0" not in sample and (not kind or kind.startswith("text/") or any(t in kind for t in _TEXT_TYPES))
+    if looks_text and not kind:  # nothing says what it is (a Kafka message): only if it reads as UTF-8 text
+        try:
+            sample.decode("utf-8")
+        except UnicodeDecodeError as e:
+            looks_text = e.start >= len(sample) - 3 and len(data) > len(sample)  # a character cut at the end
+        looks_text = looks_text and sum(c < 32 and c not in (9, 10, 13) for c in sample) <= len(sample) // 20
     if not looks_text:
         return "<%d bytes%s>" % (len(data), ", " + kind if kind else "")
     charset = re.search(r"charset=([\w.-]+)", ct)
@@ -1300,7 +1321,50 @@ def record_info(msg):
     info["eventId"] = next((v for v in (header_value(headers, n) for n in EVENT_ID_HEADERS) if v), None)
     if info["key"] is not None:
         info["key"] = key_text(info["key"])
+    try:  # for the payload and headers of the message (see message_details), turned into text only if it's kept
+        info["_value"] = msg.value() if callable(getattr(msg, "value", None)) else getattr(msg, "value", None)
+    except Exception:
+        info["_value"] = None
+    info["_headers"] = headers
     return info
+
+
+def payload_text(value):
+    """A Kafka message's value as text: JSON with secrets hidden, other text, or "<1234 bytes>". A value not yet
+    serialized (a value_serializer is set) is shown as it was given: a dict, a pydantic model, a dataclass..."""
+    if value is None:
+        return None
+    if isinstance(value, (bytes, bytearray, memoryview, str)):
+        data = value.encode("utf-8", "replace") if isinstance(value, str) else bytes(value)
+        return body_text(data[:MAX_BODY_BYTES], None, None, len(data) > MAX_BODY_BYTES)
+    try:
+        if hasattr(value, "model_dump"):
+            value = value.model_dump(mode="json")
+        elif hasattr(value, "__dataclass_fields__"):
+            import dataclasses
+            value = dataclasses.asdict(value)
+    except Exception:
+        pass
+    if isinstance(value, (dict, list, int, float, bool)):
+        text = json.dumps(hide_secrets(value), ensure_ascii=False, default=str)
+        return text if len(text) <= MAX_BODY_TEXT else text[:MAX_BODY_TEXT] + " … (the rest not kept)"
+    return short(value)
+
+
+def message_details(target, value, headers):
+    """Adds a message's payload and headers to a hop or a recording's messaging (UNTANGLE_BODIES and
+    UNTANGLE_HEADERS turn them off)."""
+    try:
+        if BODIES:
+            text = payload_text(value)
+            if text:
+                target["payload"] = text
+        if HEADERS and headers:
+            pairs = header_pairs(headers.items() if isinstance(headers, dict) else headers)
+            if pairs:
+                target["headers"] = pairs
+    except Exception:
+        pass
 
 
 def install_kafka_hooks(rec):
@@ -1317,7 +1381,7 @@ def install_kafka_hooks(rec):
         def prepared(args, kwargs):
             bound = sig.bind(*args, **kwargs)
             topic = bound.arguments.get("topic")
-            value = rec.start_publish(topic, bound.arguments.get("key"))
+            value = rec.start_publish(topic, bound.arguments.get("key"), bound.arguments.get("value"), bound.arguments.get("headers"))
             if value is not None:
                 bound.arguments["headers"] = with_traceparent(bound.arguments.get("headers"), value)
             return bound.args, bound.kwargs
@@ -1429,7 +1493,8 @@ def install_kafka_hooks(rec):
             def produce(self, topic, *args, **kwargs):
                 try:
                     key = kwargs.get("key", args[1] if len(args) > 1 else None)
-                    value = rec.start_publish(topic, key)
+                    payload = kwargs.get("value", args[0] if args else None)
+                    value = rec.start_publish(topic, key, payload, args[5] if len(args) > 5 else kwargs.get("headers"))
                     if value is not None:
                         if len(args) > 5:
                             args = args[:5] + (with_traceparent(args[5], value),) + args[6:]

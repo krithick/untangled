@@ -384,6 +384,7 @@ function stitchTrace(group, opts) {
         : `consume${c.viaOutbox && m.topic ? ` from ${m.topic}` : ""}${m.count > 1 ? ` ${m.count} messages` : ""}${m.group ? ` (group ${m.group})` : ""}${later}`,
       reply: failed ? `${q.status}${q.error ? `: ${q.error}` : ""}` : "",
       kids: nodesOf(c, entry) };
+    if (m.system === "kafka" && (m.payload || m.headers)) n.sql = kafkaDetail({ topic: m.topic, key: m.key, payload: m.payload, headers: m.headers, partition: m.partition, offset: m.offset, count: m.count }, "received");
     n.sig = `consume:${c.span}`;
     return n;
   }
@@ -402,6 +403,7 @@ function stitchTrace(group, opts) {
       const n = { from, to, arrow: "-)", quiet: true, error: false, retAt: null,
         label: h.kind === "celery" ? `send task ${String(h.task || "task").split(".").pop()}` : `publish${h.key != null ? ` key=${h.key}` : ""}`, callAt: whereAt(rel(d, h.callFile), h.callLine, h.callCode),
         kids: (reached.get(h.span) || []).map((c) => consumeNode(c, to, publishedAt)) };
+      if (h.kind === "kafka" && (h.payload || h.headers)) n.sql = kafkaDetail(h, "sent");
       n.sig = `hop:${h.span}`;
       return n;
     }
@@ -557,6 +559,11 @@ function httpNode(h, from, to, callAt, kids = []) {
     ...(h.responseHeaders ? { sh: h.responseHeaders } : {}), ...(h.responseBody ? { sb: h.responseBody } : {}) };
   n.sig = `${from}>${to}:http:${h.method} ${h.path}:${callAt}`;
   return n;
+}
+/* A Kafka message's details for the editor: topic, key, headers and payload ("%% sql: N {k: "kafka", ...}"). */
+function kafkaDetail(m, dir) {
+  return { k: "kafka", q: String(m.topic || ""), d: dir, ...(m.key != null ? { key: m.key } : {}), ...(m.partition != null ? { part: m.partition } : {}),
+    ...(m.offset != null ? { off: m.offset } : {}), ...(m.count > 1 ? { n: m.count } : {}), ...(m.headers ? { h: m.headers } : {}), ...(m.payload ? { pl: m.payload } : {}) };
 }
 /* The path without its query string, which the message's details show in full. */
 const shortPath = (p) => { const t = String(p || "/").split("?")[0]; return t.length > 60 ? t.slice(0, 59) + "…" : t; };

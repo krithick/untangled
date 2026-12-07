@@ -170,7 +170,7 @@ test("Kafka (kafka-python): a published message is followed into the consumer th
 producer = KafkaProducer(bootstrap_servers="localhost:9092")
 
 def publish(event_id):
-    producer.send("events", b"payload-%d" % event_id, key=b"%d" % event_id)
+    producer.send("events", b"payload-%d" % event_id, key=b"%d" % event_id, headers=[("source", b"cli"), ("api_token", b"t0k")])
 
 for i in (1, 2):
     publish(i)
@@ -197,6 +197,14 @@ for msg in KafkaConsumer("events", group_id="audit"):
   assert.equal(audit.length, 2, "one recording per message");
   assert.deepEqual(audit.map((d) => [d.request.method, d.request.path, d.messaging.group, d.messaging.key]).sort(), [["CONSUME", "events", "audit", "1"], ["CONSUME", "events", "audit", "2"]]);
   for (const d of audit) assert.deepEqual(d.calls.map((c) => c.qualname), ["handle", "AuditLog.write"]);
+  // the payload and headers, as sent and as received; a secret-looking header's value hidden
+  const sent = JSON.parse(fs.readFileSync(path.join(dir, "run.json"), "utf8")).hops;
+  assert.deepEqual(sent.map((h) => [h.payload, h.headers.filter(([k]) => k !== "traceparent")]), [1, 2].map((i) => [`payload-${i}`, [["source", "cli"], ["api_token", "<hidden>"]]]));
+  assert.ok(sent.every((h) => h.headers.some(([k, v]) => k === "traceparent" && v.includes(h.span))));
+  for (const d of audit) {
+    assert.equal(d.messaging.payload, `payload-${d.messaging.key}`);
+    assert.deepEqual(d.messaging.headers.filter(([k]) => k !== "traceparent"), [["source", "cli"], ["api_token", "<hidden>"]]);
+  }
   const [r] = stitchRecordings(fs.readdirSync(runs).filter((f) => f.endsWith(".json")).map((f) => JSON.parse(fs.readFileSync(path.join(runs, f), "utf8"))));
   assert.match(r.source, /producer__send_py-\)events__Kafka_topic_: publish key=1\n\s+events__Kafka_topic_-\)audit: consume \(group audit\)( · [\d.]+ m?s later)?\n\s+audit->>audit__consume_py: handle\(msg=/,
     "the script publishes (it's the start of the trace), the topic delivers, and the consumer's code follows");
@@ -228,6 +236,18 @@ test("Kafka with FastAPI: each order reaches both consumer groups (aiokafka and 
     assert.match(h.source, new RegExp(`notifications__worker_py->>notifications__Mailer: send\\(to='customer-${id}@example.com'`));
     assert.doesNotMatch(h.source, /main\(\)/, "the consumer loop, started before any message, isn't part of one");
   }
+  // each order's payload, as published and as each group received it
+  const items = ["tea", "milk", "bread"];
+  for (const d of docs.filter((x) => x.service === "orders" && x.hops.some((h) => h.kind === "kafka"))) {
+    const hop = d.hops.find((h) => h.kind === "kafka"), id = Number(hop.key);
+    assert.equal(hop.payload, JSON.stringify({ id, item: items[id - 1], qty: 2 }).replace(/,/g, ", ").replace(/:/g, ": "));
+    const got = docs.filter((x) => x.trace === d.trace && x.messaging);
+    assert.deepEqual(got.map((x) => x.service).sort(), ["fulfillment", "notifications"]);
+    for (const x of got) assert.equal(x.messaging.payload, hop.payload, "aiokafka and confluent-kafka both");
+  }
+  const hit = hits[0].source;
+  assert.match(hit, /%% sql: \d+ \{"k":"kafka","q":"order-events","d":"sent","key":"1","h":\[\["traceparent",[^\n]*"pl":"\{\\"id\\": 1, \\"item\\": \\"tea\\"/);
+  assert.match(hit, /%% sql: \d+ \{"k":"kafka","q":"order-events","d":"received","key":"1",/);
 });
 
 /* The stand-ins must keep matching the real clients, or the tests above prove nothing. */
