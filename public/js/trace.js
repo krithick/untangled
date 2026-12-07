@@ -297,8 +297,9 @@ export function stitchRecordings(input, opts = {}) {
 }
 
 function stitchTrace(group, opts) {
-  const reached = new Map(); // span of an outgoing call → the recording it reached
-  for (const d of group) if (d.parentSpan) reached.set(d.parentSpan, d);
+  const reached = new Map(); // span of an outgoing call → the recordings it reached (HTTP: one; Kafka: one per consumer)
+  for (const d of group) if (d.parentSpan) { if (!reached.has(d.parentSpan)) reached.set(d.parentSpan, []); reached.get(d.parentSpan).push(d); }
+  for (const list of reached.values()) list.sort((a, b) => (a.startedAt || 0) - (b.startedAt || 0));
   const hopSpans = new Set(group.flatMap((d) => (d.hops || []).map((h) => h.span)));
   const roots = group.filter((d) => !d.parentSpan || !hopSpans.has(d.parentSpan)).sort((a, b) => (a.startedAt || 0) - (b.startedAt || 0));
   const base = commonDir(group.map((d) => d.root).filter(Boolean));
@@ -322,8 +323,29 @@ function stitchTrace(group, opts) {
     const node = (c, from) => { const to = keyOf(c); return callNode(fix(c), from, to, under(c.id, to)); };
     return under(null, entry);
   }
+  /* Kafka: the producer publishes to the topic and goes on; each consumer that processed the message takes it
+     from the topic later. Async arrows (-)) and no replies, because nothing answers a message. */
+  const topicKey = (t) => name(`topic|${t}`, `${t} (Kafka topic)`);
+  function consumeNode(c, from, publishedAt) {
+    const m = c.messaging || {}, entry = name(svcKey(c.service || "service"), c.service || "service");
+    const lag = publishedAt != null && c.startedAt != null ? c.startedAt - publishedAt : null;
+    const n = { from, to: entry, arrow: "-)", quiet: true, error: false, callAt: null, retAt: null,
+      label: `consume${m.count > 1 ? ` ${m.count} messages` : ""}${m.group ? ` (group ${m.group})` : ""}${lag != null && lag >= 0 ? ` · ${ms(lag)} later` : ""}`,
+      kids: nodesOf(c, entry) };
+    n.sig = `consume:${c.span}`;
+    return n;
+  }
   function hopNode(d, h, from) {
-    const target = reached.get(h.span);
+    if (h.kind === "kafka") {
+      const to = topicKey(h.topic);
+      const publishedAt = d.startedAt != null && h.at != null ? d.startedAt + h.at : null;
+      const n = { from, to, arrow: "-)", quiet: true, error: false, retAt: null,
+        label: `publish${h.key != null ? ` key=${h.key}` : ""}`, callAt: whereAt(rel(d, h.callFile), h.callLine, h.callCode),
+        kids: (reached.get(h.span) || []).map((c) => consumeNode(c, to, publishedAt)) };
+      n.sig = `hop:${h.span}`;
+      return n;
+    }
+    const target = (reached.get(h.span) || [])[0];
     const to = target ? name(svcKey(target.service || "service"), target.service || "service") : name(`ext|${h.host}`, h.host || "outside service");
     const took = h.end != null && h.at != null ? ` · ${ms(h.end - h.at)}` : "";
     const failed = !!h.error || (h.status >= 500);
@@ -336,7 +358,11 @@ function stitchTrace(group, opts) {
 
   const top = [], first = [];
   for (const r of roots) {
-    if (r.request) {
+    if (r.messaging && r.messaging.system === "kafka") { // a consumed message whose producer wasn't recorded
+      const from = topicKey(r.messaging.topic);
+      first.push(from);
+      top.push(consumeNode(r, from, null));
+    } else if (r.request) {
       const entry = name(svcKey(r.service || "service"), r.service || "service");
       const client = name("client", "Client", true);
       first.push(client);
@@ -351,7 +377,7 @@ function stitchTrace(group, opts) {
     }
   }
   const root = roots[0] || group[0];
-  const what = root.request ? `${root.request.method} ${root.request.path}` : `Run of ${scriptName(root)}`;
+  const what = root.messaging ? `Message on ${root.messaging.topic}` : root.request ? `${root.request.method} ${root.request.path}` : `Run of ${scriptName(root)}`;
   const calls = group.reduce((t, d) => t + (d.calls || []).length, 0);
   const res = emitSequence(top, { names, first, title: opts.title || what, max: opts.maxCalls,
     comment: `%% Recorded by Untangle across ${services.size} service${services.size === 1 ? "" : "s"} (${[...services].map(clean).join(", ")}): trace ${clean(root.trace)}, ${calls} calls.` });
@@ -374,7 +400,8 @@ const argText = (c) => {
   return t.length > 70 ? t.slice(0, 67) + "…" : t;
 };
 const whereAt = (file, line, src) => (file && line ? `${file}:${line}${src ? " " + clean(src) : ""}` : null);
-/* A message for one recorded call: { from, to, label, reply, error, callAt, retAt, quiet (no reply line), kids, sig } */
+/* A message for one recorded call: { from, to, label, reply, error, callAt, retAt, quiet (no reply line), kids, sig };
+   arrow is optional ("->>" by default; Kafka uses "-)", an async message). */
 function callNode(c, from, to, kids) {
   const hasValue = c.returns && c.returns !== "None";
   const n = { from, to, kids, error: !!c.error,
@@ -402,7 +429,7 @@ function emitSequence(top, o) {
     if (shown >= max) { truncated = true; return; }
     shown++;
     const a = see(n.from), b = see(n.to);
-    L.push(`${ind(d)}${a}->>${b}: ${lbl(n.label)}`);
+    L.push(`${ind(d)}${a}${n.arrow || "->>"}${b}: ${lbl(n.label)}`);
     if (n.callAt) code.push(`%% code: ${msgs} ${n.callAt}`);
     msgs++;
     list(n.kids, d);

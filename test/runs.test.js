@@ -140,3 +140,109 @@ test("FastAPI: five concurrent checkouts stay separate, each linked to its own p
   const one = fs.readFileSync(path.join(runs, fs.readdirSync(runs).find((f) => /POST-checkout/.test(f) && f.endsWith(".mmd"))), "utf8");
   assert.match(one, /shop__PaymentsClient->>payments: POST \/charge\n\s+payments->>payments__app: charge\(body=Charge\(amount=\d+\)\)\n\s+payments__app->>payments__FraudCheck: score/);
 });
+
+/* ---- Kafka ----
+   No broker here: test/kafka-standins holds stand-ins for aiokafka, kafka-python and confluent_kafka with the same
+   classes, method signatures and record fields, passing messages (with headers) between processes through a file.
+   The recorder patches them exactly as it patches the real clients. The last test checks the stand-ins still match
+   the real libraries, when those are installed (CI installs them). */
+const standins = path.join(root, "test/kafka-standins");
+const runPy = (python, args, opts) => spawn(python, [path.join(root, "bin/flowtrace.py"), ...args], { stdio: ["ignore", "ignore", "pipe"], ...opts });
+const waitForFiles = async (dir, test, n) => { for (let i = 0; i < 150; i++) { if (fs.readdirSync(dir).filter(test).length >= n) return; await new Promise((r) => setTimeout(r, 100)); } throw new Error("recordings didn't appear"); };
+
+test("Kafka (kafka-python): a published message is followed into the consumer that processed it", { skip: !python && "python3 isn't installed", timeout: 30000 }, async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "untangle-kafka-"));
+  const runs = path.join(dir, "runs");
+  for (const svc of ["producer", "audit"]) fs.mkdirSync(path.join(dir, svc));
+  fs.writeFileSync(path.join(dir, "producer/send.py"), `from kafka import KafkaProducer
+producer = KafkaProducer(bootstrap_servers="localhost:9092")
+
+def publish(event_id):
+    producer.send("events", b"payload-%d" % event_id, key=b"%d" % event_id)
+
+for i in (1, 2):
+    publish(i)
+`);
+  fs.writeFileSync(path.join(dir, "audit/consume.py"), `from kafka import KafkaConsumer
+
+class AuditLog:
+    def write(self, key):
+        return "logged " + key
+
+def handle(msg):
+    return AuditLog().write(msg.key.decode())
+
+for msg in KafkaConsumer("events", group_id="audit"):
+    handle(msg)
+`);
+  const env = { ...process.env, PYTHONPATH: standins, UNTANGLE_TEST_BROKER: path.join(dir, "broker.jsonl") };
+  const consumer = runPy("python3", ["--requests", "--runs", runs, "--service", "audit", "consume.py"], { cwd: path.join(dir, "audit"), env });
+  const producer = runPy("python3", ["--out", path.join(dir, "run.json"), "--runs", runs, "--service", "producer", "send.py"], { cwd: path.join(dir, "producer"), env });
+  await new Promise((r) => producer.on("exit", r));
+  try { await waitForFiles(runs, (f) => f.includes("-audit-"), 1); await new Promise((r) => setTimeout(r, 300)); }
+  finally { await stopAll([consumer]); } // Ctrl+C ends the second message's recording too
+  const audit = fs.readdirSync(runs).filter((f) => f.includes("-audit-")).map((f) => JSON.parse(fs.readFileSync(path.join(runs, f), "utf8")));
+  assert.equal(audit.length, 2, "one recording per message");
+  assert.deepEqual(audit.map((d) => [d.request.method, d.request.path, d.messaging.group, d.messaging.key]).sort(), [["CONSUME", "events", "audit", "1"], ["CONSUME", "events", "audit", "2"]]);
+  for (const d of audit) assert.deepEqual(d.calls.map((c) => c.qualname), ["handle", "AuditLog.write"]);
+  const [r] = stitchRecordings(fs.readdirSync(runs).filter((f) => f.endsWith(".json")).map((f) => JSON.parse(fs.readFileSync(path.join(runs, f), "utf8"))));
+  assert.match(r.source, /producer__send_py-\)events__Kafka_topic_: publish key=1\n\s+events__Kafka_topic_-\)audit: consume \(group audit\)( · [\d.]+ m?s later)?\n\s+audit->>audit__consume_py: handle\(msg=/,
+    "the script publishes (it's the start of the trace), the topic delivers, and the consumer's code follows");
+  assert.match(r.source, /%% code: \d+ producer\/send\.py:5 producer\.send\("events"/, "the publish points at the line that sent it");
+});
+
+test("Kafka with FastAPI: each order reaches both consumer groups (aiokafka and confluent-kafka)", { skip: !hasFastapi && "fastapi, uvicorn and httpx aren't installed", timeout: 60000 }, async () => {
+  const runs = fs.mkdtempSync(path.join(os.tmpdir(), "untangle-kafka-fastapi-"));
+  const env = { ...process.env, PYTHONPATH: standins, UNTANGLE_TEST_BROKER: path.join(runs, "broker.jsonl") };
+  const port = freePort();
+  const start = (svc, args) => runPy(py, ["--requests", "--runs", runs, "--service", svc, ...args], { cwd: path.join(root, "examples/kafka", svc), env });
+  const procs = [start("fulfillment", ["worker.py"]), start("notifications", ["worker.py"]),
+    start("orders", ["-m", "uvicorn", "app:app", "--port", String(port), "--log-level", "warning"])];
+  try {
+    await waitFor(`http://127.0.0.1:${port}/docs`);
+    for (const item of ["tea", "milk", "bread"]) await fetch(`http://127.0.0.1:${port}/orders?item=${item}&qty=2`, { method: "POST" });
+    await waitForFiles(runs, (f) => f.includes("-fulfillment-"), 2);
+    await waitForFiles(runs, (f) => f.includes("-notifications-"), 2);
+  } finally { await stopAll(procs); }
+  const docs = fs.readdirSync(runs).filter((f) => f.endsWith(".json")).map((f) => JSON.parse(fs.readFileSync(path.join(runs, f), "utf8")));
+  const hits = stitchRecordings(docs).filter((r) => /POST-orders/.test(r.name));
+  assert.equal(hits.length, 3);
+  for (const [i, h] of hits.entries()) {
+    const id = i + 1;
+    assert.match(h.source, new RegExp(`orders__OrderService-\\)order_events__Kafka_topic_: publish key=${id}\\n`));
+    assert.match(h.source, /order_events__Kafka_topic_-\)fulfillment: consume \(group fulfillment\)/);
+    assert.match(h.source, /order_events__Kafka_topic_-\)notifications: consume \(group notifications\)/);
+    assert.match(h.source, new RegExp(`fulfillment__worker_py->>fulfillment__Courier: book\\(order_id=${id},`), "each consumer handled this order, not another");
+    assert.match(h.source, new RegExp(`notifications__worker_py->>notifications__Mailer: send\\(to='customer-${id}@example.com'`));
+    assert.doesNotMatch(h.source, /main\(\)/, "the consumer loop, started before any message, isn't part of one");
+  }
+});
+
+/* The stand-ins must keep matching the real clients, or the tests above prove nothing. */
+const realPy = process.env.UNTANGLE_TEST_PYTHON || "python3";
+const hasRealKafka = spawnSync(realPy, ["-c", "import aiokafka, kafka, confluent_kafka"]).status === 0;
+test("the Kafka stand-ins match the real aiokafka, kafka-python and confluent-kafka", { skip: !hasRealKafka && "the real Kafka clients aren't installed", timeout: 30000 }, () => {
+  const probe = `
+import inspect, json, sys
+def describe():
+    import aiokafka, kafka, confluent_kafka
+    from aiokafka.structs import ConsumerRecord as ARec
+    from kafka.consumer.fetcher import ConsumerRecord as KRec
+    sig = lambda f: [[p.name, str(p.kind), repr(p.default)] for p in inspect.signature(f).parameters.values()]  # names, kinds, defaults (not type hints)
+    return {
+        "aiokafka.send": sig(aiokafka.AIOKafkaProducer.send),
+        "aiokafka.getone": sig(aiokafka.AIOKafkaConsumer.getone),
+        "aiokafka.getmany": sig(aiokafka.AIOKafkaConsumer.getmany),
+        "aiokafka.record": list(getattr(ARec, "__dataclass_fields__", {}) or ARec._fields),
+        "kafka.send": sig(kafka.KafkaProducer.send),
+        "kafka.record": list(KRec._fields),
+        "kafka.consumer": [m for m in ("__next__", "poll", "close") if hasattr(kafka.KafkaConsumer, m)],
+        "confluent.consumer": [m for m in ("poll", "consume", "close", "subscribe") if hasattr(confluent_kafka.Consumer, m)],
+        "confluent.message": [m for m in ("topic", "partition", "offset", "key", "value", "headers", "error") if hasattr(confluent_kafka.Message, m)],
+    }
+print(json.dumps(describe()))
+`;
+  const real = JSON.parse(spawnSync(realPy, ["-c", probe], { encoding: "utf8", env: { ...process.env, PYTHONPATH: "" } }).stdout);
+  const stand = JSON.parse(spawnSync(realPy, ["-c", probe.replace("import inspect, json, sys", "import inspect, json, sys, os\nos.environ['UNTANGLE_TEST_BROKER'] = '/dev/null'")], { encoding: "utf8", env: { ...process.env, PYTHONPATH: standins } }).stdout);
+  assert.deepEqual(stand, real);
+});

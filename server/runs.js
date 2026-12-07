@@ -19,7 +19,9 @@ export function writeStitched(dir, out) {
     catch { /* half-written or not a recording: skip */ }
   }
   if (!docs.length) return [`No recordings in ${dir} yet.`];
-  const results = stitchRecordings(docs);
+  const all = stitchRecordings(docs);
+  const results = all.filter((r) => r.stats.calls > 0); // API hits that ran none of your code (a health check, /docs)
+  if (!results.length) return [`${all.length} API hit${all.length === 1 ? "" : "s"} recorded, but none ran your own code.`];
   fs.mkdirSync(out, { recursive: true });
   for (const f of fs.readdirSync(out)) {
     if (!f.endsWith(".mmd")) continue;
@@ -32,6 +34,7 @@ export function writeStitched(dir, out) {
     fs.writeFileSync(file, r.source);
     lines.push(`${file}: ${r.stats.calls} calls in ${r.stats.services} service${r.stats.services === 1 ? "" : "s"}${r.stats.errors ? `, ${r.stats.errors} failed` : ""}`);
   }
+  if (all.length > results.length) lines.push(`Skipped ${all.length - results.length} that ran none of your code.`);
   lines.push(`${results.length} API hit${results.length === 1 ? "" : "s"}. Step through one with: untangled ${path.join(out, `${results[0].name}.mmd`)}`);
   return lines;
 }

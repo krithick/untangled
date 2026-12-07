@@ -20,7 +20,11 @@ as soon as the request ends. Code outside requests (start-up, background jobs) i
 Across services. Every recording has a trace id and a span id (the W3C traceparent format OpenTelemetry uses).
 An incoming request with a `traceparent` header continues that trace. Outgoing HTTP calls made through
 http.client (urllib, requests, urllib3 and most clients built on them) get a traceparent header added, and are
-saved as "hops" with the call and the line of your code that made them. httpx (sync and async) is covered too. `untangled runs` then joins the
+saved as "hops" with the call and the line of your code that made them. httpx (sync and async) is covered too.
+
+Kafka (aiokafka, kafka-python, confluent-kafka). Sending adds a traceparent message header and records a "kafka"
+hop. With --requests, each message a consumer receives becomes its own recording, from receiving it until the
+consumer asks for the next one, continuing the trace that published it (install_kafka_hooks). `untangled runs` then joins the
 recordings of one trace, from every service, into one diagram (stitchRecordings in public/js/trace.js).
 
 asyncio (FastAPI, Starlette, any ASGI app under uvicorn). Requests are told apart with a context variable, as
@@ -128,6 +132,7 @@ class Request:
         self.method = self.path = self.trace = self.parent_span = None
         self.span = new_id(8)
         self.truncated = self.done = False
+        self.messaging = None             # for a Kafka message: {system, topic, partition, offset, key, group, count}
 
     def fill(self, method, path, traceparent):
         self.method, self.path = method, path
@@ -153,6 +158,8 @@ CURRENT = contextvars.ContextVar("untangle_request", default=None)
 RUNNING = contextvars.ContextVar("untangle_running", default=None)
 SKIP = object()         # a frame whose calls are not recorded (imports, class bodies)
 TRANSPARENT = object()  # comprehensions, lambdas, generator expressions: their calls belong to the enclosing function
+OUTSIDE = object()      # a project coroutine or generator that started outside any request (a consumer loop, a
+                        # lifespan handler): its later resumes aren't new calls of whatever request is current then
 GEN = 0x20 | 0x80 | 0x100 | 0x200  # CO_GENERATOR, CO_COROUTINE, CO_ITERABLE_COROUTINE, CO_ASYNC_GENERATOR
 AWAIT_MACHINERY = (StopIteration, StopAsyncIteration, GeneratorExit)  # raised by Python itself at every await
 
@@ -173,6 +180,7 @@ class Recorder:
         self.on_request = on_request
         self.run = None if requests else Request("run")
         self.frames = {}
+        self.open_messages = set()  # Kafka message recordings still being processed (finished at exit)
         self._inside = {}  # file name -> is it part of the project?
 
     # ---- helpers ----
@@ -259,6 +267,8 @@ class Recorder:
         if event != "call":
             return None
         known = self.frames.get(frame)
+        if known is OUTSIDE:
+            return None
         if known is not None:  # a coroutine or generator resuming
             if isinstance(known, dict):
                 RUNNING.set((self.current(), known))
@@ -276,8 +286,10 @@ class Recorder:
         if not self.inside(code.co_filename):
             return None
         req = self.current()
-        if req is None or req.done:
-            return None  # --requests: code outside a request isn't recorded
+        if req is None or req.done:  # --requests: code outside a request isn't recorded
+            if code.co_flags & GEN:
+                self.frames[frame] = OUTSIDE
+            return None
         name = code.co_name
         is_main = not self.requests and name == "<module>" and os.path.realpath(code.co_filename) == self.main_file
         parent = self.parent(frame.f_back)
@@ -427,6 +439,63 @@ class Recorder:
             else:
                 hop["status"] = status
 
+    # ---- Kafka (see install_kafka_hooks) ----
+    def start_publish(self, topic, key):
+        """A message being sent: notes the hop and returns the traceparent header value to add (or None)."""
+        req = self.current()
+        if req is None or req.done:
+            return None
+        span = new_id(8)
+        f = sys._getframe(2)
+        caller, line_frame = None, None
+        while f is not None and (caller is None or line_frame is None):
+            m = self.frames.get(f)
+            if caller is None and isinstance(m, dict):
+                caller = m
+            if line_frame is None and self.inside(f.f_code.co_filename):
+                line_frame = f
+            f = f.f_back
+        now = req.since(time.perf_counter())
+        hop = {"span": span, "kind": "kafka", "topic": str(topic), "caller": caller["id"] if caller else None, "at": now, "end": now}
+        if key is not None:
+            hop["key"] = key_text(key)
+        if line_frame is not None:
+            hop.update(callFile=self.rel(line_frame.f_code.co_filename), callLine=line_frame.f_lineno,
+                       callCode=self.code_line(line_frame.f_code.co_filename, line_frame.f_lineno))
+        req.hops.append(hop)
+        return "00-%s-%s-01" % (req.trace_id(), span)
+
+    def message_done(self, consumer):
+        """The consumer asks for the next message: the previous one has been processed."""
+        req = getattr(consumer, "_untangle_msg", None)
+        if req is not None:
+            try:
+                consumer._untangle_msg = None
+            except Exception:
+                pass
+            self.open_messages.discard(req)
+            self.finish(req)
+
+    def message_start(self, consumer, records, group=None):
+        """Messages received: everything until the next fetch is their processing, recorded on its own and
+        continuing the producer's trace (from the first message's traceparent header, for a batch)."""
+        if not self.requests or not records:
+            return
+        current = CURRENT.get()
+        if current is not None and current.kind != "kafka":
+            return  # consumed inside an HTTP request: it belongs to that request
+        first = records[0]
+        req = Request("kafka")
+        req.fill("CONSUME", first["topic"], first.get("traceparent"))
+        req.messaging = {"system": "kafka", "topic": first["topic"], "partition": first.get("partition"),
+                         "offset": first.get("offset"), "key": first.get("key"), "group": group, "count": len(records)}
+        try:
+            consumer._untangle_msg = req
+        except Exception:
+            return
+        self.open_messages.add(req)
+        CURRENT.set(req)
+
     def to_doc(self, req, command, end=None):
         end = end or time.perf_counter()
         for c in req.calls:  # milliseconds since the request (or run) started; anything still open ended now
@@ -439,7 +508,7 @@ class Recorder:
                 "trace": req.trace_id(), "span": req.span, "parentSpan": req.parent_span,
                 "request": {"method": req.method, "path": req.path} if req.kind != "run" else None,
                 "startedAt": req.wall, "duration": req.since(end), "truncated": req.truncated,
-                "hops": req.hops, "calls": req.calls}
+                "messaging": req.messaging, "hops": req.hops, "calls": req.calls}
 
 
 def install_http_hooks(rec):
@@ -513,6 +582,225 @@ def install_http_hooks(rec):
     httpx.AsyncHTTPTransport.handle_async_request = handle_async_request
 
 
+def key_text(key):
+    """A message key as short text (keys are often bytes)."""
+    if isinstance(key, (bytes, bytearray)):
+        try:
+            key = bytes(key).decode("utf-8")
+        except UnicodeDecodeError:
+            return "<%d bytes>" % len(key)
+    text = str(key)
+    return text if len(text) <= 40 else text[:37] + "..."
+
+
+def header_value(headers, name="traceparent"):
+    """A header from Kafka message headers: a list of (name, bytes) pairs, or a dict (confluent-kafka)."""
+    if not headers:
+        return None
+    pairs = headers.items() if isinstance(headers, dict) else headers
+    for pair in pairs:
+        try:
+            k, v = pair[0], pair[1]
+        except Exception:
+            continue
+        if k == name:
+            return v.decode("latin-1") if isinstance(v, (bytes, bytearray)) else (None if v is None else str(v))
+    return None
+
+
+def with_traceparent(headers, value):
+    """headers (list of pairs, dict, or None) with traceparent set; always returns a new list of (str, bytes)."""
+    pairs = list(headers.items()) if isinstance(headers, dict) else list(headers or [])
+    pairs = [p for p in pairs if not (isinstance(p, (tuple, list)) and p and p[0] == "traceparent")]
+    pairs.append(("traceparent", value.encode("latin-1")))
+    return pairs
+
+
+def record_info(msg):
+    """topic, partition, offset, key and traceparent of a consumed message, from any of the three clients."""
+    try:
+        if callable(getattr(msg, "topic", None)):  # confluent-kafka Message: methods
+            if msg.error():
+                return None
+            info = {"topic": msg.topic(), "partition": msg.partition(), "offset": msg.offset(), "key": msg.key(), "headers": msg.headers()}
+        else:  # aiokafka and kafka-python ConsumerRecord: attributes
+            info = {"topic": msg.topic, "partition": msg.partition, "offset": msg.offset, "key": msg.key, "headers": getattr(msg, "headers", None)}
+    except Exception:
+        return None
+    info["traceparent"] = header_value(info.pop("headers"))
+    if info["key"] is not None:
+        info["key"] = key_text(info["key"])
+    return info
+
+
+def install_kafka_hooks(rec):
+    """Kafka, for the three common clients, if installed. Sending adds a traceparent header and records a "kafka"
+    hop; receiving starts a recording per message (or per batch) that continues the producer's trace and ends
+    when the consumer fetches again. aiokafka and kafka-python classes are patched; confluent-kafka's are C types
+    that can't be changed, so the module gets subclasses before the program imports from it."""
+    import functools
+    import inspect
+
+    def bind_send(orig):
+        sig = inspect.signature(orig)
+
+        def prepared(args, kwargs):
+            bound = sig.bind(*args, **kwargs)
+            topic = bound.arguments.get("topic")
+            value = rec.start_publish(topic, bound.arguments.get("key"))
+            if value is not None:
+                bound.arguments["headers"] = with_traceparent(bound.arguments.get("headers"), value)
+            return bound.args, bound.kwargs
+        return prepared
+
+    def wrap_send(cls, name, is_async):
+        orig = getattr(cls, name)
+        prepared = bind_send(orig)
+        if is_async:
+            @functools.wraps(orig)
+            async def send(*args, **kwargs):
+                try:
+                    args, kwargs = prepared(args, kwargs)
+                except Exception:
+                    pass
+                return await orig(*args, **kwargs)
+        else:
+            @functools.wraps(orig)
+            def send(*args, **kwargs):
+                try:
+                    args, kwargs = prepared(args, kwargs)
+                except Exception:
+                    pass
+                return orig(*args, **kwargs)
+        setattr(cls, name, send)
+
+    def started(consumer, result, many=False):
+        try:
+            if many:  # a batch: {TopicPartition: [records]}, or a list of messages
+                msgs = [m for batch in result.values() for m in batch] if isinstance(result, dict) else list(result or [])
+            else:
+                msgs = [result] if result is not None else []
+            records = [r for r in (record_info(m) for m in msgs) if r]
+            group = getattr(consumer, "_group_id", None) or (getattr(consumer, "config", {}) or {}).get("group_id")
+            rec.message_start(consumer, records, group if isinstance(group, str) else None)
+        except Exception:
+            pass
+
+    def wrap_receive(cls, name, is_async, many=False):
+        # Receive methods call each other (aiokafka's __anext__ awaits getone): only the outermost one counts.
+        orig = getattr(cls, name)
+        if is_async:
+            @functools.wraps(orig)
+            async def receive(self, *args, **kwargs):
+                if getattr(self, "_untangle_receiving", False):
+                    return await orig(self, *args, **kwargs)
+                rec.message_done(self)
+                self._untangle_receiving = True
+                try:
+                    result = await orig(self, *args, **kwargs)
+                finally:
+                    self._untangle_receiving = False
+                started(self, result, many)
+                return result
+        else:
+            @functools.wraps(orig)
+            def receive(self, *args, **kwargs):
+                if getattr(self, "_untangle_receiving", False):
+                    return orig(self, *args, **kwargs)
+                rec.message_done(self)
+                self._untangle_receiving = True
+                try:
+                    result = orig(self, *args, **kwargs)
+                finally:
+                    self._untangle_receiving = False
+                started(self, result, many)
+                return result
+        setattr(cls, name, receive)
+
+    def wrap_close(cls, name, is_async):
+        orig = getattr(cls, name, None)
+        if orig is None:
+            return
+        if is_async:
+            @functools.wraps(orig)
+            async def close(self, *args, **kwargs):
+                rec.message_done(self)
+                return await orig(self, *args, **kwargs)
+        else:
+            @functools.wraps(orig)
+            def close(self, *args, **kwargs):
+                rec.message_done(self)
+                return orig(self, *args, **kwargs)
+        setattr(cls, name, close)
+
+    try:
+        import aiokafka
+        wrap_send(aiokafka.AIOKafkaProducer, "send", True)
+        for name in ("__anext__", "getone"):
+            wrap_receive(aiokafka.AIOKafkaConsumer, name, True)
+        wrap_receive(aiokafka.AIOKafkaConsumer, "getmany", True, many=True)
+        wrap_close(aiokafka.AIOKafkaConsumer, "stop", True)
+    except Exception:
+        pass
+    try:
+        import kafka
+        wrap_send(kafka.KafkaProducer, "send", False)
+        wrap_receive(kafka.KafkaConsumer, "__next__", False)
+        wrap_receive(kafka.KafkaConsumer, "poll", False, many=True)
+        wrap_close(kafka.KafkaConsumer, "close", False)
+    except Exception:
+        pass
+    try:
+        import confluent_kafka
+        base_producer, base_consumer = confluent_kafka.Producer, confluent_kafka.Consumer
+
+        class Producer(base_producer):
+            # produce(topic, [value], [key], [partition], [on_delivery], [timestamp], [headers])
+            def produce(self, topic, *args, **kwargs):
+                try:
+                    key = kwargs.get("key", args[1] if len(args) > 1 else None)
+                    value = rec.start_publish(topic, key)
+                    if value is not None:
+                        if len(args) > 5:
+                            args = args[:5] + (with_traceparent(args[5], value),) + args[6:]
+                        else:
+                            kwargs["headers"] = with_traceparent(kwargs.get("headers"), value)
+                except Exception:
+                    pass
+                return super().produce(topic, *args, **kwargs)
+
+        class Consumer(base_consumer):
+            def __init__(self, *args, **kwargs):  # Consumer(config_dict) or Consumer(**config)
+                super().__init__(*args, **kwargs)
+                config = args[0] if args and isinstance(args[0], dict) else kwargs
+                self._untangle_group = config.get("group.id") if isinstance(config.get("group.id"), str) else None
+
+            def poll(self, *args, **kwargs):
+                rec.message_done(self)
+                msg = super().poll(*args, **kwargs)
+                if msg is not None:
+                    records = [r for r in [record_info(msg)] if r]
+                    rec.message_start(self, records, self._untangle_group)
+                return msg
+
+            def consume(self, *args, **kwargs):
+                rec.message_done(self)
+                msgs = super().consume(*args, **kwargs)
+                rec.message_start(self, [r for r in (record_info(m) for m in msgs or []) if r], self._untangle_group)
+                return msgs
+
+            def close(self, *args, **kwargs):
+                rec.message_done(self)
+                return super().close(*args, **kwargs)
+
+        Producer.__name__ = Producer.__qualname__ = "Producer"
+        Consumer.__name__ = Consumer.__qualname__ = "Consumer"
+        Producer.__module__ = Consumer.__module__ = getattr(base_producer, "__module__", "confluent_kafka")
+        confluent_kafka.Producer, confluent_kafka.Consumer = Producer, Consumer
+    except Exception:
+        pass
+
+
 def write_json(path, doc):
     tmp = "%s.%d.tmp" % (path, os.getpid())
     with open(tmp, "w", encoding="utf-8") as f:
@@ -573,6 +861,7 @@ def main(argv):
 
     rec = Recorder(opts.root, opts.max_calls, main_file, service, opts.requests, save_request)
     install_http_hooks(rec)
+    install_kafka_hooks(rec)
     status, failure = 0, None
     threading.settrace(rec.tracer)
     sys.settrace(rec.tracer)
@@ -590,6 +879,8 @@ def main(argv):
     finally:
         sys.settrace(None)
         threading.settrace(None)
+        for req in list(rec.open_messages):  # the message being processed when the consumer stopped
+            rec.finish(req)
 
     if opts.requests:
         sys.stderr.write("untangled: %d request%s recorded in %s\n" % (count[0], "" if count[0] == 1 else "s", opts.runs))
