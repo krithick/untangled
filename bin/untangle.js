@@ -48,6 +48,27 @@ async function pythonFor(given) {
   const { findPython } = await import("../server/up.js");
   return findPython(process.cwd(), process.cwd());
 }
+/* Stop early when the script to run isn't there, and say what could be run instead: the services untangled up
+   would find (a FastAPI or Flask app, a Procfile, manage.py, a main.py...), and the tests. */
+async function checkTarget(cmd, rest) {
+  if (rest[0] === "-m" || fs.existsSync(rest[0])) return;
+  const lines = [`There's no ${rest[0]} in ${process.cwd()}.`];
+  const ideas = [];
+  try {
+    const { detectServices, recorderArgs } = await import("../server/up.js");
+    for (const svc of detectServices(process.cwd()).slice(0, 8)) {
+      let a; try { a = recorderArgs(svc.run).args; } catch { continue; }
+      const where = svc.dir === "." ? "" : `cd ${svc.dir}   then   `;
+      ideas.push(`  ${where}untangled ${cmd} ${a.map((x) => (/\s/.test(x) ? `"${x}"` : x)).join(" ")}      (${svc.why})`);
+    }
+  } catch { /* nothing found */ }
+  for (const t of ["tests", "test"]) if (fs.existsSync(t) && fs.statSync(t).isDirectory()) { ideas.push(`  untangled ${cmd} -m pytest ${t} -x      (your tests; add -k name for one test)`); break; }
+  if (ideas.length) lines.push("These look like things to run here:", ...ideas);
+  else lines.push(`Run it from the folder that holds your script, or name it: untangled ${cmd} path/to/script.py, or a module: untangled ${cmd} -m package.module`);
+  lines.push("A server is recorded until you stop it with Ctrl+C. To see its requests live, each with a Debug link, use: untangled up");
+  console.error(lines.join("\n"));
+  process.exit(1);
+}
 const stamp = () => new Date().toISOString().replace(/[-:]/g, "").replace("T", "-").slice(0, 15);
 if (args[0] === "debug") {
   // untangled debug <script.py | -m module | recording.json> [args...]: record with every line, then step through it
@@ -78,6 +99,7 @@ Examples:
   const root = fs.realpathSync(process.cwd());
   let file = rest[0];
   if (!/\.json$/i.test(file)) {
+    await checkTarget("debug", rest);
     const python = await pythonFor(opts["--python"]);
     const name = (rest[0] === "-m" ? rest[1] || "module" : path.basename(rest[0]).replace(/\.py$/i, "")).replace(/[^\w.-]+/g, "-");
     file = path.join("untangled-runs", `${name}-${stamp()}.json`);
@@ -88,6 +110,7 @@ Examples:
     if (run.error) { console.error(run.error.code === "ENOENT" ? `Couldn't find ${python}. Install Python 3.8 or newer, or pass --python /path/to/python.` : run.error.message); process.exit(1); }
     if (!fs.existsSync(file)) { console.error("The program didn't produce a recording (see the output above)."); process.exit(run.status || 1); }
     const d = JSON.parse(fs.readFileSync(file, "utf8"));
+    if (!d.calls.length) { fs.rmSync(file); console.error("\nNone of your code ran, so there's nothing to step through (see the output above)."); process.exit(run.status || 1); }
     console.log(`\nRecorded ${(d.steps || []).length} steps in ${d.calls.length} calls${d.stepsTruncated ? " (stopped early: see --max-steps)" : ""}: ${file}`);
   }
   const rel = path.relative(root, path.resolve(file)).split(path.sep).join("/");
@@ -233,6 +256,7 @@ Examples:
   }
   const fs2 = await import("node:fs"), path2 = await import("node:path"), os2 = await import("node:os"), cp = await import("node:child_process");
   const { codeFlowToMermaid } = await import("../public/js/trace.js");
+  await checkTarget("run", rest);
   const python = await pythonFor(opts["--python"]);
   const json = opts["--keep-json"] || path2.join(fs2.mkdtempSync(path2.join(os2.tmpdir(), "untangle-run-")), "run.json");
   const tracer = TRACER;

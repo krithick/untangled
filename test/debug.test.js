@@ -129,6 +129,18 @@ test("untangled run finds its recorder from a folder with a space, and uses the 
   assert.ok(fs.existsSync(marker), "ran with $VIRTUAL_ENV/bin/python");
 });
 
+test("untangled debug on a script that isn't there says what could be run instead, and records nothing", () => {
+  const dir = tmp("no-script");
+  fs.mkdirSync(path.join(dir, "orders")); fs.mkdirSync(path.join(dir, "tests"));
+  fs.writeFileSync(path.join(dir, "orders", "main.py"), 'def main():\n    print("hi")\n\nif __name__ == "__main__":\n    main()\n');
+  const r = spawnSync(process.execPath, [path.join(root, "bin/untangle.js"), "debug", "app.py"], { cwd: dir, encoding: "utf8" });
+  assert.equal(r.status, 1);
+  assert.match(r.stderr, /There's no app\.py in /);
+  assert.match(r.stderr, /cd orders\s+then\s+untangled debug main\.py/);
+  assert.match(r.stderr, /untangled debug -m pytest tests -x/);
+  assert.equal(fs.existsSync(path.join(dir, "untangled-runs")), false);
+});
+
 /* Attaching needs a Python with sys.remote_exec (3.14+), and permission to attach (Linux: kernel.yama.ptrace_scope 0,
    or root). UNTANGLE_TEST_PY314 names one; otherwise python3.14, or the test Python itself, is tried. */
 const py314 = [process.env.UNTANGLE_TEST_PY314, "python3.14", py].find((p) => p && spawnSync(p, ["-c", "import sys; assert hasattr(sys, 'remote_exec')"]).status === 0);
