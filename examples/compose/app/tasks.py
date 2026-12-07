@@ -11,7 +11,7 @@ celery_app.conf.broker_connection_retry_on_startup = True
 if BROKER.startswith("filesystem://"):  # no Redis: a folder is the queue (handy for trying it without Docker)
     QUEUE = os.environ.get("CELERY_QUEUE_DIR", "celery-queue")
     os.makedirs(QUEUE, exist_ok=True)
-    celery_app.conf.broker_transport_options = {"data_folder_in": QUEUE, "data_folder_out": QUEUE}
+    celery_app.conf.broker_transport_options = {"data_folder_in": QUEUE, "data_folder_out": QUEUE, "control_folder": os.path.join(QUEUE, "control")}
 
 
 class OutOfStock(Exception):
