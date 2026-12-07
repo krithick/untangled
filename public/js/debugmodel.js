@@ -148,6 +148,7 @@ export function stepOfHop(m, hop) {
 
 /* A hop as one line: "POST payments:8001/charge → 200", "send task reserve_stock", "Catalog/GetItem (gRPC) → NOT_FOUND". */
 export function hopText(h) {
+  if (h.kind === "redis") return `Redis ${h.command}${h.args ? ` ${String(h.args).length > 80 ? String(h.args).slice(0, 79) + "…" : h.args}` : ""}${h.error ? ` → ${h.error}` : ""}`;
   if (h.kind === "sql" && h.outbox) return `event ${h.outbox.events.map((e) => e.type || "?").join(", ")} (outbox)${h.error ? ` → ${h.error}` : ""}`;
   if (h.kind === "sql") { const t = String(h.statement || "").replace(/\s+/g, " ").trim(); return `SQL ${t.length > 90 ? t.slice(0, 89) + "…" : t}${h.error ? ` → ${h.error}` : ""}`; }
   if (h.kind === "celery") return `send task ${String(h.task || "").split(".").pop()} to ${h.queue || "the queue"}`;

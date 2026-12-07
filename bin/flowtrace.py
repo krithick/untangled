@@ -1201,6 +1201,164 @@ def install_sql_hooks(rec):
         pass
 
 
+REDIS_HIDE_ALL = {"AUTH", "HELLO", "MIGRATE", "CONFIG", "ACL"}  # their arguments are passwords or settings
+
+
+def _text(value, cap):
+    t = bytes(value).decode("utf-8", "replace") if isinstance(value, (bytes, bytearray, memoryview)) else str(value)
+    return t if len(t) <= cap else t[:cap - 1] + "…"
+
+
+def redis_command(args):
+    """(command, arguments as text, secret): the key in full, other values cut short; values hidden when the key
+    looks like a secret (session:…, refresh_token:…), and everything for AUTH and the like."""
+    if not args:
+        return "?", "", False
+    cmd = _text(args[0], 40).upper()
+    rest = list(args[1:])
+    if cmd in REDIS_HIDE_ALL:
+        return cmd, "<hidden>" if rest else "", True
+    secret = bool(rest) and bool(SECRET.search(re.sub(r"[:.{}/]+", "_", _text(rest[0], 200))))
+    parts = [_text(a, 120) if i == 0 else ("<hidden>" if secret else _text(a, 60)) for i, a in enumerate(rest[:12])]
+    if len(rest) > 12:
+        parts.append("… %d more" % (len(rest) - 12))
+    return cmd, " ".join(parts), secret
+
+
+def redis_where(client):
+    try:
+        kw = client.connection_pool.connection_kwargs
+        if kw.get("path"):
+            return "redis (%s)" % os.path.basename(kw["path"])
+        return "redis (%s:%s/%s)" % (kw.get("host", "localhost"), kw.get("port", 6379), kw.get("db", 0))
+    except Exception:
+        return "redis"
+
+
+def from_queue_library():
+    """Is redis being used by Celery's or kombu's own machinery (sending a task, polling)? Those show as celery hops."""
+    f, n = sys._getframe(3), 0
+    while f is not None and n < 40:
+        name = f.f_code.co_filename.replace("\\", "/")
+        if "/kombu/" in name or "/celery/" in name:
+            return True
+        f, n = f.f_back, n + 1
+    return False
+
+
+def start_redis(rec, client, commands):
+    """A Redis command (or a pipeline of them) about to run: a "redis" hop {kind, db, command, args}."""
+    req = rec.current()
+    if req is None or req.done or from_queue_library():
+        return None
+    if len(commands) == 1:
+        cmd, args, secret = redis_command(commands[0])
+        fields = {"kind": "redis", "db": redis_where(client), "command": cmd, "args": args}
+    else:
+        parsed = [redis_command(c) for c in commands[:50]]
+        secret = any(p[2] for p in parsed)
+        fields = {"kind": "redis", "db": redis_where(client), "command": "PIPELINE",
+                  "args": "; ".join(("%s %s" % (c, a)).strip() for c, a, _ in parsed) + ("; … %d more" % (len(commands) - 50) if len(commands) > 50 else ""),
+                  "count": len(commands)}
+    return req, rec.new_hop(req, fields), secret
+
+
+def end_redis(pending, result=None, error=None):
+    if pending:
+        req, hop, secret = pending
+        hop["end"] = req.since(time.perf_counter())
+        if error is not None:
+            hop["error"] = describe_error(type(error), error)
+        else:
+            try:
+                hop["result"] = "<hidden>" if secret and result is not None else _text(var_text(unwrap_all(result) if not isinstance(result, (bytes, bytearray)) else result), 200)
+            except Exception:
+                pass
+
+
+def install_redis_hooks(rec):
+    """redis-py, sync and asyncio: Redis.execute_command (every command, whichever method made it) and
+    Pipeline.execute (the queued commands, as one hop). Calls made by Celery or kombu are left to the celery hops."""
+    try:
+        import redis.client as rc
+    except Exception:
+        return
+
+    def wrap(cls, sync=True):
+        original = cls.execute_command
+        if getattr(original, "_untangle", False):
+            return
+        if sync:
+            def execute_command(self, *args, **options):
+                pending = start_redis(rec, self, [args])
+                try:
+                    result = original(self, *args, **options)
+                except BaseException as e:
+                    end_redis(pending, error=e)
+                    raise
+                end_redis(pending, result=result)
+                return result
+        else:
+            async def execute_command(self, *args, **options):
+                pending = start_redis(rec, self, [args])
+                try:
+                    result = await original(self, *args, **options)
+                except BaseException as e:
+                    end_redis(pending, error=e)
+                    raise
+                end_redis(pending, result=result)
+                return result
+        execute_command._untangle = True
+        cls.execute_command = execute_command
+
+    def wrap_pipeline(cls, sync=True):
+        original = cls.execute
+        if getattr(original, "_untangle", False):
+            return
+        stack = lambda self: [c[0] for c in getattr(self, "command_stack", []) if isinstance(c, (tuple, list)) and c]
+        if sync:
+            def execute(self, *a, **kw):
+                cmds = stack(self)
+                pending = start_redis(rec, self, cmds) if cmds else None
+                try:
+                    result = original(self, *a, **kw)
+                except BaseException as e:
+                    end_redis(pending, error=e)
+                    raise
+                end_redis(pending, result=result)
+                return result
+        else:
+            async def execute(self, *a, **kw):
+                cmds = stack(self)
+                pending = start_redis(rec, self, cmds) if cmds else None
+                try:
+                    result = await original(self, *a, **kw)
+                except BaseException as e:
+                    end_redis(pending, error=e)
+                    raise
+                end_redis(pending, result=result)
+                return result
+        execute._untangle = True
+        cls.execute = execute
+
+    try:
+        wrap(rc.Redis)
+        wrap_pipeline(rc.Pipeline)
+    except Exception:
+        pass
+    try:
+        import redis.asyncio.client as ra
+        wrap(ra.Redis, sync=False)
+        wrap_pipeline(ra.Pipeline, sync=False)
+    except Exception:
+        pass
+    try:
+        import redis.cluster as rcl
+        wrap(rcl.RedisCluster)
+    except Exception:
+        pass
+
+
 def install_celery_hooks(rec):
     """Celery, if installed, through its signals: before_task_publish (in the program sending the task) adds a
     traceparent header and records a "celery" hop {kind, task, id, queue}; task_prerun and task_postrun (in the
@@ -1603,6 +1761,7 @@ def start_attached(o):
         install_grpc_hooks(rec)
         install_celery_hooks(rec)
         install_sql_hooks(rec)
+        install_redis_hooks(rec)
         threading.settrace(rec.tracer)              # threads started from now on
         threading.settrace_all_threads(rec.tracer)  # and every thread already running (calls they make from now on)
         ATTACHED = rec
@@ -1826,6 +1985,7 @@ def main(argv):
     install_grpc_hooks(rec)
     install_celery_hooks(rec)
     install_sql_hooks(rec)
+    install_redis_hooks(rec)
     if os.getpid() == 1:
         # The first process of a container ignores SIGTERM unless it handles it, so `docker compose stop` would wait
         # and then kill it. Exit cleanly instead (servers like uvicorn and celery put their own handler here, and

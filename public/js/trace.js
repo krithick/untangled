@@ -260,16 +260,13 @@ export function codeFlowToMermaid(doc, opts = {}) {
   for (const [k, v] of names) if (shown.filter((x) => x === v.name).length > 1) v.name = k.replace(/^__main__\./, `${script}.`); // same class name in two modules
 
   const sqlBy = new Map(); // the queries each call ran (SQLAlchemy, Django), drawn as messages to the database
-  for (const h of doc.hops || []) if (h.kind === "sql") { const k = h.caller ?? null; if (!sqlBy.has(k)) sqlBy.set(k, []); sqlBy.get(k).push(h); }
-  for (const h of doc.hops || []) if (h.kind === "sql") {
-    const [k, v] = h.outbox ? [`outbox|${h.db}|${h.outbox.table}`, outboxName(h)] : [`db|${dbName(h)}`, dbName(h)];
-    if (!names.has(k)) names.set(k, { name: v });
-  }
+  for (const h of doc.hops || []) if (h.kind === "sql" || h.kind === "redis") { const k = h.caller ?? null; if (!sqlBy.has(k)) sqlBy.set(k, []); sqlBy.get(k).push(h); }
+  for (const h of doc.hops || []) if (h.kind === "sql" || h.kind === "redis") { const [k, v] = storeOf(h); if (!names.has(k)) names.set(k, { name: v }); }
   const tree = (c, from) => {
     const to = keyOf(c);
     const kidsOf = [...(kids.get(c.id) || []).map((k) => ({ t: k.start, n: () => tree(k, to) })),
-      ...(sqlBy.get(c.id) || []).map((h) => ({ t: h.at, n: () => (h.outbox ? eventNodes(h, to, `outbox|${h.db}|${h.outbox.table}`, whereAt(h.callFile, h.callLine, h.callCode))
-        : [sqlNode(h, to, `db|${dbName(h)}`, whereAt(h.callFile, h.callLine, h.callCode))]) }))]
+      ...(sqlBy.get(c.id) || []).map((h) => ({ t: h.at, n: () => { const at = whereAt(h.callFile, h.callLine, h.callCode), [k] = storeOf(h);
+        return h.outbox ? eventNodes(h, to, k, at) : [(h.kind === "redis" ? redisNode : sqlNode)(h, to, k, at)]; } }))]
       .sort((a, b) => (a.t ?? 0) - (b.t ?? 0)).flatMap((x) => [].concat(x.n()));
     return callNode(c, from, to, kidsOf);
   };
@@ -394,7 +391,7 @@ function stitchTrace(group, opts) {
     return eventNodes(h, from, to, whereAt(rel(d, h.callFile), h.callLine, h.callCode), (e) => (reached.get(e.span) || []).map((c) => consumeNode(c, to, publishedAt)));
   }
   function hopNode(d, h, from) {
-    if (h.kind === "sql") return sqlNode(h, from, name(`db|${dbName(h)}`, dbName(h)), whereAt(rel(d, h.callFile), h.callLine, h.callCode));
+    if (h.kind === "sql" || h.kind === "redis") { const [k, v] = storeOf(h); return (h.kind === "redis" ? redisNode : sqlNode)(h, from, name(k, v), whereAt(rel(d, h.callFile), h.callLine, h.callCode)); }
     if (h.kind === "kafka" || h.kind === "celery") {
       const to = h.kind === "celery" ? queueKey(h.queue || "celery") : topicKey(h.topic);
       const publishedAt = d.startedAt != null && h.at != null ? d.startedAt + h.at : null;
@@ -531,6 +528,22 @@ function sqlNode(h, from, to, callAt) {
   return n;
 }
 const dbName = (h) => `${h.db || "database"}`;
+/* A Redis command as a message to the Redis server: "GET tasks:ws1" answered "'[1, 2, 3]' · 0.2 ms" ("(nil)" for
+   nothing); a pipeline is one message, "pipeline: INCRBY, EXPIRE". */
+const redisReply = (r) => (r == null || r === "None" ? "(nil)" : r.length > 60 ? r.slice(0, 59) + "…" : r);
+function redisNode(h, from, to, callAt) {
+  const took = h.end != null && h.at != null ? ` · ${ms(h.end - h.at)}` : "";
+  const label = h.command === "PIPELINE" ? `pipeline: ${[...new Set(String(h.args || "").split("; ").map((c) => c.split(" ")[0]))].slice(0, 6).join(", ")}`
+    : `${h.command}${h.args ? ` ${String(h.args).split(" ")[0]}` : ""}`;
+  const n = { from, to, label, error: !!h.error, callAt, retAt: null, quiet: false, kids: [],
+    reply: h.error ? `failed: ${h.error}` : `${redisReply(h.result)}${took}` };
+  n.sql = { k: "redis", q: `${h.command} ${h.args || ""}`.trim(), db: h.db, ...(h.result != null ? { r: h.result } : {}),
+    ...(h.end != null && h.at != null ? { ms: ms(h.end - h.at) } : {}), ...(h.error ? { e: h.error } : {}) };
+  n.sig = `${from}>${to}:redis:${h.command} ${h.args}:${callAt}`;
+  return n;
+}
+/* Where a store call (SQL, outbox, Redis) goes: [participant key, name]. */
+const storeOf = (h) => (h.kind === "redis" ? [`redis|${h.db}`, h.db || "redis"] : h.outbox ? [`outbox|${h.db}|${h.outbox.table}`, outboxName(h)] : [`db|${dbName(h)}`, dbName(h)]);
 const outboxName = (h) => `${h.outbox.table} (${String(h.db || "database").split(" (")[0]})`;
 /* The events of an outbox insert, each an async message "event TimeEntryLogged → time.entries" with no reply
    (unless the insert failed); kidsOf(event) gives what consumed it. The insert's SQL goes with the first. */

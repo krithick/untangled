@@ -190,6 +190,36 @@ test("SQL: SQLAlchemy queries are recorded on the line that ran them, with param
   assert.match(source, /%% sql: \d+ \{"q":"INSERT INTO users \(email, password_hash\) VALUES \(\?, \?\)"/);
 });
 
+/* Redis (redis-py; fakeredis stands in for the server and goes through redis-py's own Redis and Pipeline classes;
+   CI installs both). Every command, sync and asyncio, and a pipeline as one call, with secrets hidden by key. */
+const hasRedis = python && spawnSync(py, ["-c", "import redis, fakeredis"]).status === 0;
+test("Redis: commands and pipelines are recorded on the line that ran them, session values hidden", { skip: !hasRedis && "redis and fakeredis aren't installed", timeout: 30000 }, async () => {
+  const dir = tmp("redis");
+  fs.copyFileSync(path.join(root, "test/redis/cache.py"), path.join(dir, "cache.py"));
+  const out = path.join(dir, "run.json");
+  const r = spawnSync(py, [tracer, "--out", out, "--lines", "--root", dir, "cache.py"], { cwd: dir, encoding: "utf8" });
+  assert.equal(r.status, 0, r.stderr);
+  const doc = JSON.parse(fs.readFileSync(out, "utf8"));
+  const hops = doc.hops.filter((h) => h.kind === "redis").map((h) => [h.command, h.args, h.result ?? null, h.error ?? null, h.callLine]);
+  assert.deepEqual(hops, [
+    ["PIPELINE", "INCRBY rate:ana 1; EXPIRE rate:ana 60", "[1, True]", null, 14],
+    ["SET", "session:abc123 <hidden> <hidden> <hidden>", "<hidden>", null, 20],
+    ["GET", "session:abc123", "<hidden>", null, 21],
+    ["GET", "tasks:ws1", "None", null, 25],
+    ["SET", "tasks:ws1 [1, 2, 3] EX 30", "True", null, 27],
+    ["HGETALL", "ws:ws1", "{}", null, 28],
+    ["INCRBY", "tasks:ws1 1", null, "ResponseError: value is not an integer or out of range", 41],
+    ["INCRBY", "views:ws1 1", "1", null, 33],
+  ]);
+  assert.equal(doc.hops[0].db, "redis (cache:6379/0)");
+  assert.equal(doc.calls.find((c) => c.id === doc.hops[0].caller).qualname, "RateLimiter.hit");
+  const { codeFlowToMermaid } = await import("../public/js/trace.js");
+  const { source } = codeFlowToMermaid(doc);
+  assert.match(source, /RateLimiter->>redis__cache_6379_0_: pipeline: INCRBY, EXPIRE\n\s+redis__cache_6379_0_-->>RateLimiter: \[1, True\] · /);
+  assert.match(source, /cache_py->>redis__cache_6379_0_: GET tasks:ws1\n\s+redis__cache_6379_0_-->>cache_py: \(nil\) · /);
+  assert.match(source, /redis__cache_6379_0_--xcache_py: failed: ResponseError/);
+});
+
 /* Attaching needs a Python with sys.remote_exec (3.14+), and permission to attach (Linux: kernel.yama.ptrace_scope 0,
    or root). UNTANGLE_TEST_PY314 names one; otherwise python3.14, or the test Python itself, is tried. */
 const py314 = [process.env.UNTANGLE_TEST_PY314, "python3.14", py].find((p) => p && spawnSync(p, ["-c", "import sys; assert hasattr(sys, 'remote_exec')"]).status === 0);

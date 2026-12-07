@@ -135,7 +135,7 @@ function draw() {
 function drawHops() {
   const m = cur.m, hops = D.hopsAt(m, idx), parts = [];
   for (const h of hops) {
-    if (h.kind === "sql" && !h.outbox) { parts.push(sqlHtml(h)); continue; }
+    if ((h.kind === "sql" && !h.outbox) || h.kind === "redis") { parts.push(sqlHtml(h)); continue; }
     const to = recs.filter((x) => hopSpans(h).includes(x.doc.parentSpan));
     if (h.outbox) { parts.push(sqlHtml(h).replace(/<\/div>$/, `${to.map((x) => `<br><button class="btn" data-go="${x.n}">Step into ${esc(recName(x))}</button>`).join("")}</div>`)); continue; }
     parts.push(`<div class="hop">${esc(D.hopText(h))}${to.map((x) => `<br><button class="btn" data-go="${x.n}">Step into ${esc(recName(x))}</button>`).join("")}</div>`);
@@ -144,7 +144,7 @@ function drawHops() {
   const from = recs.map((x) => ({ x, h: (x.doc.hops || []).find((h) => hopSpans(h).includes(cur.doc.parentSpan)) })).find((y) => y.h);
   if (from && idx === 0) parts.push(`<div class="hop">Called by ${esc(from.x.doc.service || "service")}: ${esc(D.hopText(from.h))}<br><button class="btn" data-back="${from.x.n}">Go to the caller</button></div>`);
   $("hops-panel").hidden = !parts.length;
-  $("hops-title").textContent = !hops.length ? "Called by" : hops.every((h) => h.kind === "sql") ? "This line ran" : "This line calls";
+  $("hops-title").textContent = !hops.length ? "Called by" : hops.every((h) => h.kind === "sql" || h.kind === "redis") ? "This line ran" : "This line calls";
   $("hops").innerHTML = parts.join("");
   $("hops").querySelectorAll("[data-go]").forEach((b) => (b.onclick = () => { trail.push({ rec: cur, at: idx }); open(recs[+b.dataset.go], 0); }));
   $("hops").querySelectorAll("[data-back]").forEach((b) => (b.onclick = () => { const x = recs[+b.dataset.back]; trail = []; open(x, D.stepOfHop(x.m, from.h)); }));
@@ -154,20 +154,24 @@ function drawHops() {
 const SQL_BREAK = /\s+(?=(?:FROM|WHERE|GROUP BY|ORDER BY|HAVING|LIMIT|OFFSET|RETURNING|VALUES|SET|ON CONFLICT|(?:LEFT |RIGHT |INNER |FULL |CROSS )?(?:OUTER )?JOIN|UNION(?: ALL)?)\b)/g;
 const took = (h) => (h.end != null && h.at != null ? `${(h.end - h.at).toFixed(h.end - h.at >= 10 ? 0 : 1)} ms` : "");
 function sqlHtml(h) {
+  if (h.kind === "redis") {
+    const facts = [h.db, h.command === "PIPELINE" ? `${h.count} commands` : "", took(h)].filter(Boolean).join(" · ");
+    return `<div class="hop sql"><small>${esc(facts)}</small><pre>${esc(h.command === "PIPELINE" ? String(h.args || "").split("; ").join("\n") : `${h.command} ${h.args || ""}`)}</pre>${h.result != null ? `<small>Result: ${esc(h.result === "None" ? "(nil)" : h.result)}</small>` : ""}${h.error ? `<div class="bad">${esc(h.error)}</div>` : ""}</div>`;
+  }
   const facts = [h.db, h.rows != null ? `${h.rows} row${h.rows === 1 ? "" : "s"}` : "", took(h)].filter(Boolean).join(" · ");
   const events = ((h.outbox && h.outbox.events) || []).map((e) => `<div class="event-row"><b>event ${esc(e.type || "?")}</b>${e.topic ? ` → ${esc(e.topic)}` : ""}${e.key ? ` · key ${esc(e.key)}` : ""}${e.payload ? `<pre>${esc(e.payload)}</pre>` : ""}</div>`).join("");
   return `<div class="hop sql">${events ? `<small>Written to the outbox table ${esc(h.outbox.table)}:</small>${events}` : ""}<small>${esc(facts)}</small><pre>${esc(String(h.statement || "").replace(SQL_BREAK, "\n  "))}</pre>${h.params ? `<small>Parameters: ${esc(h.params)}</small>` : ""}${h.error ? `<div class="bad">${esc(h.error)}</div>` : ""}</div>`;
 }
 /* Every query of this recording, in order: click one to go to the line that ran it. */
 function drawSql() {
-  const m = cur.m, list = (cur.doc.hops || []).filter((h) => h.kind === "sql");
+  const m = cur.m, list = (cur.doc.hops || []).filter((h) => h.kind === "sql" || h.kind === "redis");
   $("sql-panel").hidden = !list.length;
   $("sql-count").textContent = `${list.length}${cur.doc.sqlSkipped ? ` (+${cur.doc.sqlSkipped} not kept)` : ""}`;
   $("sql").innerHTML = list.map((h, n) => `<li><button data-n="${n}" title="${esc(h.statement || "")}"><span class="m${h.error ? " bad" : ""}">${esc(D.hopText(h))}</span><small>${esc([h.rows != null ? `${h.rows} row${h.rows === 1 ? "" : "s"}` : "", took(h), h.callFile ? `${h.callFile}:${h.callLine}` : ""].filter(Boolean).join(" · "))}</small></button></li>`).join("");
   $("sql").querySelectorAll("button").forEach((b) => (b.onclick = () => go(D.stepOfHop(m, list[+b.dataset.n]))));
 }
 function markSql() {
-  const list = (cur.doc.hops || []).filter((h) => h.kind === "sql"), here = new Set(D.hopsAt(cur.m, idx));
+  const list = (cur.doc.hops || []).filter((h) => h.kind === "sql" || h.kind === "redis"), here = new Set(D.hopsAt(cur.m, idx));
   $("sql").querySelectorAll("button").forEach((b) => b.classList.toggle("on", here.has(list[+b.dataset.n])));
 }
 
