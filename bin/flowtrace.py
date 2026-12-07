@@ -220,6 +220,7 @@ class Recorder:
 
     def __init__(self, root, max_calls, main_file, service, requests=False, on_request=None, lines=False, max_steps=20000):
         self.root = os.path.realpath(root)
+        self._root_case = os.path.normcase(os.path.join(self.root, ""))  # normcase: C: and c: are the same folder on Windows
         self.max_calls = max_calls
         self.lines = lines
         self.max_steps = max_steps
@@ -244,7 +245,7 @@ class Recorder:
         hit = self._inside.get(filename)
         if hit is None:
             real = os.path.realpath(filename) if filename and not filename.startswith("<") else ""
-            hit = bool(real) and real != THIS and real.startswith(self.root + os.sep) and \
+            hit = bool(real) and real != THIS and os.path.normcase(real).startswith(self._root_case) and \
                 "site-packages" not in real and "dist-packages" not in real
             self._inside[filename] = hit
         return hit

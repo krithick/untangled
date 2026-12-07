@@ -9,6 +9,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { spawn } from "node:child_process";
+import { fileURLToPath } from "node:url";
 
 const major = Number(process.versions.node.split(".")[0]);
 if (major < 20) { console.error(`Untangle needs Node.js 20 or newer. You have ${process.versions.node}.`); process.exit(1); }
@@ -38,6 +39,14 @@ Then open it with: untangled diagram.mmd`);
     console.log(`Open it with: untangled ${dest}`);
     process.exit(0);
   } catch (e) { console.error(e.code === "ENOENT" ? `${input} doesn't exist.` : e.message); process.exit(1); }
+}
+const TRACER = path.join(path.dirname(fileURLToPath(import.meta.url)), "flowtrace.py");
+/* The Python for a program in this folder: --python or $PYTHON, else the activated virtualenv or conda environment, else
+   a .venv / venv / env in the folder, else python3 (python on Windows). */
+async function pythonFor(given) {
+  if (given || process.env.PYTHON) return given || process.env.PYTHON;
+  const { findPython } = await import("../server/up.js");
+  return findPython(process.cwd(), process.cwd());
 }
 const stamp = () => new Date().toISOString().replace(/[-:]/g, "").replace("T", "-").slice(0, 15);
 if (args[0] === "debug") {
@@ -69,11 +78,11 @@ Examples:
   const root = fs.realpathSync(process.cwd());
   let file = rest[0];
   if (!/\.json$/i.test(file)) {
-    const python = opts["--python"] || process.env.PYTHON || (process.platform === "win32" ? "python" : "python3");
+    const python = await pythonFor(opts["--python"]);
     const name = (rest[0] === "-m" ? rest[1] || "module" : path.basename(rest[0]).replace(/\.py$/i, "")).replace(/[^\w.-]+/g, "-");
     file = path.join("untangled-runs", `${name}-${stamp()}.json`);
     fs.mkdirSync("untangled-runs", { recursive: true });
-    const tracer = path.join(path.dirname(new URL(import.meta.url).pathname), "flowtrace.py");
+    const tracer = TRACER;
     const run = cp.spawnSync(python, [tracer, "--out", file, "--lines", "--root", root,
       ...(opts["--max-steps"] ? ["--max-steps", opts["--max-steps"]] : []), ...(opts["--max-calls"] ? ["--max-calls", opts["--max-calls"]] : []), ...rest], { stdio: "inherit" });
     if (run.error) { console.error(run.error.code === "ENOENT" ? `Couldn't find ${python}. Install Python 3.8 or newer, or pass --python /path/to/python.` : run.error.message); process.exit(1); }
@@ -125,7 +134,7 @@ Needs Python 3.14 or newer in the program (it uses sys.remote_exec). Run it as t
   }
   const cp = await import("node:child_process");
   const root = fs.realpathSync(process.cwd());
-  const tracer = path.join(path.dirname(new URL(import.meta.url).pathname), "flowtrace.py");
+  const tracer = TRACER;
   const runs = path.resolve(opts["--runs"] || "untangled-runs");
   fs.mkdirSync(runs, { recursive: true });
   try { fs.chmodSync(runs, 0o777); } catch { /* the program may not be able to write: it says so */ }
@@ -224,9 +233,9 @@ Examples:
   }
   const fs2 = await import("node:fs"), path2 = await import("node:path"), os2 = await import("node:os"), cp = await import("node:child_process");
   const { codeFlowToMermaid } = await import("../public/js/trace.js");
-  const python = opts["--python"] || process.env.PYTHON || (process.platform === "win32" ? "python" : "python3");
+  const python = await pythonFor(opts["--python"]);
   const json = opts["--keep-json"] || path2.join(fs2.mkdtempSync(path2.join(os2.tmpdir(), "untangle-run-")), "run.json");
-  const tracer = path2.join(path2.dirname(new URL(import.meta.url).pathname), "flowtrace.py");
+  const tracer = TRACER;
   const extra = [...(opts.noLines ? [] : ["--lines"]), ...(opts["--max-calls"] ? ["--max-calls", opts["--max-calls"]] : []), ...(opts["--service"] ? ["--service", opts["--service"]] : [])];
   if (opts.requests) {
     const runs = opts["--runs"] || "untangled-runs";

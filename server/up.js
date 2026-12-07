@@ -90,6 +90,10 @@ export function findPython(root, dir, given) {
     const p = path.join(base, v, ...bin);
     if (fs.existsSync(p)) return p;
   }
+  for (const [env, sub] of [["VIRTUAL_ENV", bin], ["CONDA_PREFIX", process.platform === "win32" ? ["python.exe"] : bin]]) { // the activated one
+    const p = process.env[env] && path.join(process.env[env], ...sub);
+    if (p && fs.existsSync(p)) return p;
+  }
   return process.env.PYTHON || (process.platform === "win32" ? "python" : "python3");
 }
 

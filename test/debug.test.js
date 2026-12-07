@@ -110,6 +110,25 @@ test("untangled debug records a script line by line and serves it to the debugge
   }
 });
 
+/* Installed by npx, the package can sit under a path the URL of a module would spell differently: on Windows
+   (file:///C:/...) and with spaces (%20). The recorder must still be found. Also: with no --python, the
+   activated virtualenv's Python runs the program. */
+test("untangled run finds its recorder from a folder with a space, and uses the activated virtualenv", { skip: (!python || process.platform === "win32") && "python3 isn't installed (or Windows)", timeout: 30000 }, () => {
+  const pkg = path.join(tmp("pkg"), "npm cache", "untangle");
+  for (const d of ["bin", "server", "public"]) fs.cpSync(path.join(root, d), path.join(pkg, d), { recursive: true });
+  fs.copyFileSync(path.join(root, "package.json"), path.join(pkg, "package.json"));
+  fs.symlinkSync(path.join(root, "node_modules"), path.join(pkg, "node_modules"));
+  const dir = tmp("venv-run"), venv = path.join(dir, "elsewhere-env"), marker = path.join(dir, "used-venv");
+  fs.copyFileSync(path.join(root, "examples/codeflow/shop.py"), path.join(dir, "shop.py"));
+  fs.mkdirSync(path.join(venv, "bin"), { recursive: true });
+  const real = spawnSync(py, ["-c", "import sys; print(sys.executable)"], { encoding: "utf8" }).stdout.trim();
+  fs.writeFileSync(path.join(venv, "bin", "python"), `#!/bin/sh\ntouch '${marker}'\nexec '${real}' "$@"\n`, { mode: 0o755 });
+  const r = spawnSync(process.execPath, [path.join(pkg, "bin/untangle.js"), "run", "shop.py"], { cwd: dir, encoding: "utf8", env: { ...process.env, VIRTUAL_ENV: venv, PYTHON: "" } });
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  assert.match(r.stdout, /Wrote shop-flow\.mmd/);
+  assert.ok(fs.existsSync(marker), "ran with $VIRTUAL_ENV/bin/python");
+});
+
 /* Attaching needs a Python with sys.remote_exec (3.14+), and permission to attach (Linux: kernel.yama.ptrace_scope 0,
    or root). UNTANGLE_TEST_PY314 names one; otherwise python3.14, or the test Python itself, is tried. */
 const py314 = [process.env.UNTANGLE_TEST_PY314, "python3.14", py].find((p) => p && spawnSync(p, ["-c", "import sys; assert hasattr(sys, 'remote_exec')"]).status === 0);
