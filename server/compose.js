@@ -82,7 +82,7 @@ function hostPath(svc, dir) {
 /** Decides, for every service, whether and how it is recorded. images: name → imageInfo() (or null).
     record: names to record even if they don't look like Python; skip: names never to record.
     Returns { services: [{ name, recorded, why, notes, command?, entrypoint?, workdir, hostRoot }], override }. */
-export function planCompose(config, { runs, images = {}, record = [], skip = [], only = null, tracer = TRACER }) {
+export function planCompose(config, { runs, images = {}, record = [], skip = [], only = null, lines = true, tracer = TRACER }) {
   const services = [], override = { services: {} };
   for (const [name, svc] of Object.entries(config.services || {})) {
     const image = svc.image || `${config.name}-${name}`;
@@ -107,7 +107,7 @@ export function planCompose(config, { runs, images = {}, record = [], skip = [],
     const hostRoot = hostPath(svc, root);
     Object.assign(plan, { recorded: true, workdir: root, hostRoot, notes: parsed.notes });
     if (!hostRoot) plan.notes.push("its code isn't mounted from this folder, so the code view can't show it");
-    const recArgs = ["/untangled/flowtrace.py", "--requests", "--runs", "/untangled/runs", "--service", name, "--root", root,
+    const recArgs = ["/untangled/flowtrace.py", "--requests", ...(lines ? ["--lines"] : []), "--runs", "/untangled/runs", "--service", name, "--root", root,
       ...(hostRoot ? ["--host-root", hostRoot] : []), ...parsed.args];
     const python = PY.test(program[0]) && program[0].includes("/") ? program[0] : null; // an explicit interpreter (a venv's) is kept
     const command = python ? [python, ...recArgs]

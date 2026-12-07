@@ -417,7 +417,7 @@ function stitchTrace(group, opts) {
 }
 
 /* What a recording was: "POST /checkout", "gRPC shop.Inventory/Reserve", "Message on order-events", "Run of x.py". */
-function hitTitle(d) {
+export function hitTitle(d) {
   if (d.messaging && d.messaging.system === "celery") return `Task ${d.messaging.task}`;
   if (d.messaging) return `Message on ${d.messaging.topic}`;
   if (!d.request) return `Run of ${scriptName(d)}`;

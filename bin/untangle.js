@@ -39,12 +39,164 @@ Then open it with: untangled diagram.mmd`);
     process.exit(0);
   } catch (e) { console.error(e.code === "ENOENT" ? `${input} doesn't exist.` : e.message); process.exit(1); }
 }
+const stamp = () => new Date().toISOString().replace(/[-:]/g, "").replace("T", "-").slice(0, 15);
+if (args[0] === "debug") {
+  // untangled debug <script.py | -m module | recording.json> [args...]: record with every line, then step through it
+  const rest = args.slice(1), opts = {};
+  while (rest.length && ["--python", "--port", "--max-steps", "--max-calls", "--no-open"].includes(rest[0])) {
+    if (rest[0] === "--no-open") { opts.noOpen = true; rest.shift(); } else opts[rest.shift()] = rest.shift();
+  }
+  if (!rest.length || rest[0] === "--help" || rest[0] === "-h") {
+    console.log(`untangled debug <script.py | -m module> [args...]
+untangled debug <recording.json>
+
+Runs a Python program recorded line by line, then opens a debugger on the recording in your browser: the
+source with the line about to run, the local variables at that line (changed ones marked), the call stack,
+and Step over, Step into, Step out, Back, Continue to a breakpoint. It's a recording, so you can step
+backwards too. Only code inside the current folder is recorded; secrets (password, token...) are hidden.
+
+Examples:
+  untangled debug scripts/import_orders.py --dry-run
+  untangled debug -m pytest tests/test_checkout.py -k declined
+  untangled debug untangled-runs/<a recording>.json      (one from untangled run, untangled up or attach)
+
+  --python /path/to/python   the Python to use (default: python3; a virtualenv's for your project)
+  --max-steps 20000          stop recording lines after this many
+  --port 4747 / --no-open`);
+    process.exit(rest.length ? 0 : 1);
+  }
+  const cp = await import("node:child_process");
+  const root = fs.realpathSync(process.cwd());
+  let file = rest[0];
+  if (!/\.json$/i.test(file)) {
+    const python = opts["--python"] || process.env.PYTHON || (process.platform === "win32" ? "python" : "python3");
+    const name = (rest[0] === "-m" ? rest[1] || "module" : path.basename(rest[0]).replace(/\.py$/i, "")).replace(/[^\w.-]+/g, "-");
+    file = path.join("untangled-runs", `${name}-${stamp()}.json`);
+    fs.mkdirSync("untangled-runs", { recursive: true });
+    const tracer = path.join(path.dirname(new URL(import.meta.url).pathname), "flowtrace.py");
+    const run = cp.spawnSync(python, [tracer, "--out", file, "--lines", "--root", root,
+      ...(opts["--max-steps"] ? ["--max-steps", opts["--max-steps"]] : []), ...(opts["--max-calls"] ? ["--max-calls", opts["--max-calls"]] : []), ...rest], { stdio: "inherit" });
+    if (run.error) { console.error(run.error.code === "ENOENT" ? `Couldn't find ${python}. Install Python 3.8 or newer, or pass --python /path/to/python.` : run.error.message); process.exit(1); }
+    if (!fs.existsSync(file)) { console.error("The program didn't produce a recording (see the output above)."); process.exit(run.status || 1); }
+    const d = JSON.parse(fs.readFileSync(file, "utf8"));
+    console.log(`\nRecorded ${(d.steps || []).length} steps in ${d.calls.length} calls${d.stepsTruncated ? " (stopped early: see --max-steps)" : ""}: ${file}`);
+  }
+  const rel = path.relative(root, path.resolve(file)).split(path.sep).join("/");
+  if (rel.startsWith("..")) { console.error(`Run it from a folder that holds ${file} (the debugger shows files inside the folder it's started in).`); process.exit(1); }
+  if (!fs.existsSync(rel)) { console.error(`${file} doesn't exist.`); process.exit(1); }
+  const { createLocalApp } = await import("../server/local.js");
+  const app = createLocalApp({ root });
+  listenAndOpen(app, Number(opts["--port"]) || 4747, `/debug?file=${encodeURIComponent(rel)}`, !opts.noOpen, (url) => {
+    console.log(`Step through it here:\n  ${url}\nPress Ctrl+C to stop.`);
+  });
+  await new Promise(() => {});
+}
+if (args[0] === "attach") {
+  // untangled attach <pid> | --container <name>: record a Python program that is already running (Python 3.14+)
+  const rest = args.slice(1), opts = { pids: [] };
+  while (rest.length) {
+    const a = rest.shift();
+    if (["--container", "--runs", "--service", "--python", "--port", "--root"].includes(a)) opts[a] = rest.shift();
+    else if (a === "--no-lines" || a === "--no-open" || a === "--no-children" || a === "--help" || a === "-h") opts[a] = true;
+    else if (/^\d+$/.test(a)) opts.pids.push(a);
+    else { console.error(`Unknown option ${a}. See: untangled attach --help`); process.exit(1); }
+  }
+  if (opts["--help"] || opts["-h"] || (!opts.pids.length && !opts["--container"])) {
+    console.log(`untangled attach <pid> [pid...]
+untangled attach --container <name or compose service>
+
+Starts recording a Python program that is already running, without restarting it, and opens the live page of
+its requests, as untangled up does: every request, task or message it handles from now on, line by line with
+the variables. Debug on a request steps through it. Ctrl+C stops recording; the program goes on running.
+
+Needs Python 3.14 or newer in the program (it uses sys.remote_exec). Run it as the same user as the program
+(or with sudo). On Linux, attaching to a process that isn't your own child may need ptrace permission
+(kernel.yama.ptrace_scope); in Docker it uses docker exec as the program's own user, which usually works.
+
+  --container api        a container (or a Docker Compose service, from this folder): its first process
+  --runs untangled-runs  where the recordings go
+  --service name         its name in the recordings (default: its folder's name)
+  --root dir             only record code inside this folder (default: the program's working directory)
+  --no-children          only that process, not its worker processes (gunicorn, Celery)
+  --no-lines             calls only, not every line
+  --python path          the Python that attaches (default: the program's own)
+  --port 4747 / --no-open`);
+    process.exit(opts.pids.length || opts["--container"] ? 0 : 1);
+  }
+  const cp = await import("node:child_process");
+  const root = fs.realpathSync(process.cwd());
+  const tracer = path.join(path.dirname(new URL(import.meta.url).pathname), "flowtrace.py");
+  const runs = path.resolve(opts["--runs"] || "untangled-runs");
+  fs.mkdirSync(runs, { recursive: true });
+  try { fs.chmodSync(runs, 0o777); } catch { /* the program may not be able to write: it says so */ }
+  const common = [...(opts["--no-lines"] ? [] : ["--lines"]), ...(opts["--no-children"] ? [] : ["--children"]), ...(opts["--service"] ? ["--service", opts["--service"]] : [])];
+  let attachCmd, detachAll, sync = null, syncNow = null;
+  if (opts["--container"]) {
+    const sh = (argv) => cp.spawnSync("docker", argv, { encoding: "utf8" });
+    let name = opts["--container"], info = sh(["inspect", name]);
+    if (info.status !== 0) { // a Compose service name?
+      const id = sh(["compose", "ps", "-q", name]).stdout?.trim().split("\n")[0];
+      if (id) { name = id; info = sh(["inspect", name]); }
+    }
+    if (info.status !== 0) { console.error(`No container named ${opts["--container"]} (docker ps lists them; a Compose service works from its project folder).`); process.exit(1); }
+    const c = JSON.parse(info.stdout)[0];
+    const pid = opts.pids[0] || "1";
+    const who = sh(["exec", name, "stat", "-c", "%u:%g", `/proc/${pid}`]).stdout?.trim() || "0:0"; // attach as the program's own user
+    const py = opts["--python"] || sh(["exec", name, "readlink", `/proc/${pid}/exe`]).stdout?.trim() || "python3";
+    const cwd = opts["--root"] || sh(["exec", name, "readlink", `/proc/${pid}/cwd`]).stdout?.trim() || c.Config.WorkingDir || "/";
+    const mounts = (c.Mounts || []).filter((m) => m.Type === "bind").sort((a, b) => b.Destination.length - a.Destination.length);
+    const under = (dir, m) => dir === m.Destination || dir.startsWith(m.Destination.replace(/\/$/, "") + "/");
+    const codeMount = mounts.find((m) => under(cwd, m));
+    const hostRoot = codeMount ? path.join(codeMount.Source, path.posix.relative(codeMount.Destination, cwd)) : null;
+    const runsMount = mounts.find((m) => runs === m.Source || runs.startsWith(m.Source + path.sep));
+    const inRuns = runsMount ? path.posix.join(runsMount.Destination, path.relative(runsMount.Source, runs).split(path.sep).join("/")) : "/tmp/untangled-runs";
+    if (sh(["cp", tracer, `${name}:/tmp/untangled-flowtrace.py`]).status !== 0) { console.error("Couldn't copy the recorder into the container (docker cp)."); process.exit(1); }
+    const run = (what, extra = []) => cp.spawnSync("docker", ["exec", "-u", who, name, py, "/tmp/untangled-flowtrace.py", what, pid, ...extra], { stdio: "inherit" });
+    if (!runsMount) { // the container can't write here: copy its recordings out every 2 s
+      sh(["exec", "-u", "0", name, "sh", "-c", `mkdir -p ${inRuns} && chmod 777 ${inRuns}`]);
+      sync = () => cp.spawn("docker", ["cp", `${name}:${inRuns}/.`, runs], { stdio: "ignore" }).on("error", () => {});
+      syncNow = () => sh(["cp", `${name}:${inRuns}/.`, runs]);
+    }
+    attachCmd = () => run("attach", ["--runs", inRuns, "--root", cwd, ...(hostRoot ? ["--host-root", hostRoot] : []), ...common]);
+    detachAll = () => run("detach", ["--children"]);
+    if (!hostRoot) console.log(`Note: the code in ${cwd} isn't mounted from this machine, so the debugger shows only the lines that ran.`);
+  } else {
+    const pid = opts.pids;
+    const pyOf = (p) => { try { return fs.readlinkSync(`/proc/${p}/exe`); } catch { return null; } };
+    const py = opts["--python"] || pyOf(pid[0]) || process.env.PYTHON || "python3";
+    attachCmd = () => { let ok = null; for (const p of pid) { const r = cp.spawnSync(py, [tracer, "attach", p, "--runs", runs, ...(opts["--root"] ? ["--root", opts["--root"]] : []), ...common], { stdio: "inherit" }); if (r.error) { console.error(r.error.message); process.exit(1); } ok = ok === 0 ? 0 : r.status; } return { status: ok }; };
+    detachAll = () => { for (const p of pid) cp.spawnSync(py, [tracer, "detach", p, "--children"], { stdio: "inherit" }); };
+  }
+  const r = attachCmd();
+  if (r.status !== 0) process.exit(r.status || 1);
+  const timer = sync ? setInterval(sync, 2000) : null;
+  const { createLocalApp } = await import("../server/local.js");
+  const app = createLocalApp({ root, runs });
+  listenAndOpen(app, Number(opts["--port"]) || 4747, "/runs", !opts["--no-open"], (url) => {
+    console.log(`\nUse the program as usual. Every request it handles from now on shows up here, live:\n  ${url}\nPress Ctrl+C to stop recording (the program goes on running).`);
+  });
+  let stopping = false;
+  const stop = () => {
+    if (stopping) process.exit(130);
+    stopping = true;
+    console.log("\nStopping the recording…");
+    detachAll();
+    if (syncNow) { clearInterval(timer); syncNow(); }
+    const n = fs.readdirSync(runs).filter((f) => f.endsWith(".json")).length;
+    console.log(`${n} recording${n === 1 ? "" : "s"} in ${path.relative(process.cwd(), runs) || runs}. Browse them again any time with: untangled .  (then "Recorded requests")`);
+    process.exit(0);
+  };
+  process.on("SIGINT", stop);
+  process.on("SIGTERM", stop);
+  await new Promise(() => {});
+}
 if (args[0] === "run") {
   // untangled run [-o out.mmd] [--python python3] [--max-calls N] [--keep-json f.json] <script.py | -m module> [args...]
   // Runs a Python program under bin/flowtrace.py and turns the recording into a sequence diagram (public/js/trace.js).
   const rest = args.slice(1), opts = {};
   while (rest.length) {
     if (rest[0] === "--requests") { opts.requests = true; rest.shift(); }
+    else if (rest[0] === "--no-lines") { opts.noLines = true; rest.shift(); }
     else if (["-o", "--out", "--python", "--max-calls", "--keep-json", "--runs", "--service"].includes(rest[0])) opts[rest.shift()] = rest.shift();
     else break;
   }
@@ -53,8 +205,9 @@ if (args[0] === "run") {
 untangled run --requests [--service name] [--runs untangled-runs] <server.py | -m module> [args...]
 
 Runs a Python program and records which of its functions call which: arguments, return values,
-exceptions and the line of code for each step. The recording becomes a sequence diagram; step through
-it with Walkthrough to follow the code like a debugger. Only code inside the current folder is recorded.
+exceptions and the line of code for each step, and every line your functions run with their local variables
+(--no-lines to leave those out). The recording becomes a sequence diagram (step through it with Walkthrough),
+and is kept in untangled-runs/ for untangled debug. Only code inside the current folder is recorded.
 
 --requests is for servers (FastAPI and other ASGI apps, Flask, Django and other WSGI apps, http.server, gRPC
 servers, Kafka consumers): each incoming request, gRPC call or message is recorded on its own, in every thread.
@@ -74,7 +227,7 @@ Examples:
   const python = opts["--python"] || process.env.PYTHON || (process.platform === "win32" ? "python" : "python3");
   const json = opts["--keep-json"] || path2.join(fs2.mkdtempSync(path2.join(os2.tmpdir(), "untangle-run-")), "run.json");
   const tracer = path2.join(path2.dirname(new URL(import.meta.url).pathname), "flowtrace.py");
-  const extra = [...(opts["--max-calls"] ? ["--max-calls", opts["--max-calls"]] : []), ...(opts["--service"] ? ["--service", opts["--service"]] : [])];
+  const extra = [...(opts.noLines ? [] : ["--lines"]), ...(opts["--max-calls"] ? ["--max-calls", opts["--max-calls"]] : []), ...(opts["--service"] ? ["--service", opts["--service"]] : [])];
   if (opts.requests) {
     const runs = opts["--runs"] || "untangled-runs";
     const run = cp.spawnSync(python, [tracer, "--requests", "--runs", runs, "--root", process.cwd(), ...extra, ...rest], { stdio: "inherit" });
@@ -90,10 +243,17 @@ Examples:
   try {
     const name = (rest[0] === "-m" ? rest[1] : path2.basename(rest[0]).replace(/\.py$/i, "")).replace(/[^\w.-]+/g, "-");
     const dest = opts["-o"] || opts["--out"] || `${name}-flow.mmd`;
-    const { source, stats } = codeFlowToMermaid(JSON.parse(fs2.readFileSync(json, "utf8")));
+    const recording = JSON.parse(fs2.readFileSync(json, "utf8"));
+    const { source, stats } = codeFlowToMermaid(recording);
     fs2.writeFileSync(dest, source);
     console.log(`\nWrote ${dest}: ${stats.calls} calls between ${stats.participants} participants${stats.errors ? `, ${stats.errors} raised an exception` : ""}${stats.truncated ? " (recording stopped early; see --max-calls)" : ""}.`);
-    console.log(`Step through it with: untangled ${dest}`);
+    console.log(`Step through the diagram with: untangled ${dest}`);
+    if (!opts["--keep-json"] && recording.steps) { // keep it for the debugger, with the other recordings
+      const kept = path2.join("untangled-runs", `${name}-${stamp()}.json`);
+      fs2.mkdirSync("untangled-runs", { recursive: true });
+      fs2.copyFileSync(json, kept);
+      console.log(`Or line by line, with the variables at every line: untangled debug ${kept}`);
+    }
     process.exit(0);
   } catch (e) { console.error(e.message); process.exit(1); }
 }
@@ -117,11 +277,12 @@ if (args[0] === "up") {
   const rest = args.slice(1), has = (n) => { const i = rest.indexOf(n); if (i < 0) return false; rest.splice(i, 1); return true; };
   const take = (n) => { const i = rest.indexOf(n); if (i < 0) return null; const v = rest[i + 1]; rest.splice(i, 2); return v; };
   if (has("--help") || has("-h")) {
-    console.log(`untangled up [folder] [--only name,name] [--port 4747] [--no-open] [--dry-run] [--compose | --local]
+    console.log(`untangled up [folder] [--only name,name] [--port 4747] [--no-open] [--dry-run] [--compose | --local] [--no-lines]
 
 Starts every service in the folder at once, each recorded (as with untangled run --requests), and opens a
 page listing every request they handle and every method that ran, live. Pick a request to see its whole
-flow across services, or a method to see each time it ran and open the flow from that call down.
+flow across services, or a method to see each time it ran and open the flow from that call down. Debug on a
+request steps through it line by line, with the variables at each line, from service to service.
 
 The services are listed in untangled.json in the folder. Without one, Untangle looks for them (a Procfile,
 a main.py or app.py that starts a server, a FastAPI or Flask app...) and writes what it found to
@@ -141,13 +302,14 @@ To record or skip particular services: { "compose": { "record": ["name"], "skip"
 
   --only orders,catalog   start just these services (with Compose: record just these; the others still run)
   --compose / --local     use the compose file, or untangled.json's services, when both are there
+  --no-lines              record calls only, not every line and its variables (faster, smaller recordings)
   --dry-run               show what would be started (with Compose: the override file too), and stop`);
     process.exit(0);
   }
   const { readConfig, detectServices, writeConfig, startServices, recorderArgs, findPython, CONFIG } = await import("../server/up.js");
   const dryRun = has("--dry-run"), noOpen2 = has("--no-open"), only = take("--only"), port = Number(take("--port")) || 4747;
   const root = fs.realpathSync(path.resolve(rest[0] || "."));
-  const useCompose = has("--compose"), useLocal = has("--local");
+  const useCompose = has("--compose"), useLocal = has("--local"), noLines = has("--no-lines");
   let cfg;
   try { cfg = readConfig(root); } catch (e) { console.error(e.message); process.exit(1); }
   if (cfg && !cfg.services.length && !cfg.compose) { console.error(`${CONFIG} lists no services.`); process.exit(1); }
@@ -171,7 +333,7 @@ To record or skip particular services: { "compose": { "record": ["name"], "skip"
   const composeSet = cfg && cfg.compose ? cfg.compose : {};
   const composeFiles = composeSet.file ? [].concat(composeSet.file) : (compose.findComposeFile(root) ? [compose.findComposeFile(root)] : []);
   if (!useLocal && composeFiles.length && (useCompose || cfg?.compose || !cfg)) {
-    await upCompose({ root, cfg, files: composeFiles, set: composeSet, names, dryRun, open: !noOpen2, port, compose, auto: !useCompose && !cfg?.compose });
+    await upCompose({ root, cfg, files: composeFiles, set: composeSet, names, dryRun, open: !noOpen2, port, compose, auto: !useCompose && !cfg?.compose, lines: !noLines });
   }
   if (useCompose) { console.error(`There's no compose file in ${root} (${compose.COMPOSE_FILES.join(", ")}).`); process.exit(1); }
   if (!cfg) cfg = detected();
@@ -186,7 +348,7 @@ To record or skip particular services: { "compose": { "record": ["name"], "skip"
     process.exit(0);
   }
   fs.mkdirSync(runs, { recursive: true });
-  const running = startServices(root, cfg, { runs, only: names });
+  const running = startServices(root, cfg, { runs, only: names, lines: !noLines });
   const { createLocalApp } = await import("../server/local.js");
   const app = createLocalApp({ root, runs, services: running.services });
   listenAndOpen(app, port, "/runs", !noOpen2, (url) => {
@@ -222,6 +384,8 @@ Usage:
   untangled run <script.py>     record a Python program's calls and step through them (see: untangled run --help)
   untangled runs [folder]       join per-request recordings from several services, one diagram per API hit
   untangled up [folder]         start all your services recorded, and browse every request and method (see: untangled up --help)
+  untangled debug <script.py>   record a run line by line and step through it in a debugger (see: untangled debug --help)
+  untangled attach <pid>        record a Python program that's already running (3.14+; see: untangled attach --help)
 
 Examples:
   untangled                   every .mmd file, and every Markdown file with a
@@ -286,7 +450,7 @@ function listenAndOpen(app, port, openPath, openBrowser, ready, triesLeft = 20) 
 }
 
 /** `untangled up` for a Docker Compose project: the Python services run in their containers, recorded (server/compose.js). */
-async function upCompose({ root, cfg, files, set, names, dryRun, open, port, compose, auto }) {
+async function upCompose({ root, cfg, files, set, names, dryRun, open, port, compose, auto, lines }) {
   const { spawnSync } = await import("node:child_process");
   const fail = (m) => { console.error(m); process.exit(1); };
   let config;
@@ -308,7 +472,7 @@ async function upCompose({ root, cfg, files, set, names, dryRun, open, port, com
     if (pull.length) { console.log(`Pulling ${pull.join(", ")}…`); if (spawnSync("docker", ["compose", ...fileArgs, "pull", ...pull], { cwd: root, stdio: "inherit" }).status !== 0) fail("docker compose pull failed."); }
   }
   const images = Object.fromEntries(all.map((n) => [imageOf(n), compose.imageInfo(imageOf(n))]));
-  const plan = compose.planCompose(config, { runs, images, record: set.record || [], skip: set.skip || [], only: names });
+  const plan = compose.planCompose(config, { runs, images, record: set.record || [], skip: set.skip || [], only: names, lines });
   console.log(`Docker Compose project ${config.name} (${files.join(", ")}):`);
   for (const s of plan.services) {
     console.log(`  ${s.name.padEnd(16)} ${s.recorded ? `recorded (code in ${s.workdir}${s.hostRoot ? `, here ${path.relative(root, s.hostRoot) || "."}` : ""})` : `runs as usual: ${s.why}`}`);

@@ -12,7 +12,8 @@ Untangle turns Mermaid diagrams into something you can move, edit, walk through 
 - **Export:** PNG at 1×, 2× or 4×, SVG, light, dark or transparent, Markdown, or plain Mermaid. Account settings can download every diagram at once.
 - **Try without an account:** `/demo`; work stays in that browser.
 - **Accessible to keyboard and screen-reader users:** focus the canvas and use the arrow keys to move between boxes (participants and messages in a sequence diagram). Each one is described in plain language: "Pay?, decision. Comes from Cart. Leads to Charge card (Yes)". The **Text** tab gives the whole diagram as text, and one click writes a description into the file (Mermaid's `accTitle` and `accDescr`), so the diagram can be read on GitHub too.
-- **Step through your own code like a debugger:** `untangled run app.py` runs a Python program and records which of its functions call which, with arguments, return values and exceptions. You get a sequence diagram where each step shows the line of code that ran; in local mode, with the lines around it.
+- **Step through your own code like a debugger:** `untangled debug app.py` (or `-m pytest`) runs a Python program, records every line it ran with the local variables at each, and opens a debugger page: step over, into and out, step back, breakpoints, the call stack and the variables, and follow a request from one service into the next. `untangled run app.py` also gives a sequence diagram of which function called which.
+- **Attach to a program that's already running:** `untangled attach <pid>` (or `--container api` for Docker Compose) starts recording a running Python 3.14 process without restarting it, and stops again on Ctrl+C.
 - **See the code flow of any request or method, across all your services:** run `untangled up` in the folder that holds your services (or your `docker-compose.yml`). It starts them all under the recorder, in their containers with Docker Compose, and opens a live page listing every request they handle and every method that ran. Search, then open a request's whole flow, or one call of a method and everything under it, and step through it with the code beside each step.
 - **Follow one API hit through your microservices:** run each Python service (FastAPI, Flask, Django, gRPC servers, Kafka consumers and others) with `untangled run --requests`, hit your API, and `untangled runs` gives one diagram per request. It starts at the client, goes through the first service's code, across each HTTP or gRPC call into the next service's code, and back, with the code line at every step.
 - **Diagrams from real traces:** upload a recorded trace (OpenTelemetry, Jaeger or Zipkin JSON) and get a sequence diagram of what actually happened: every call between services, databases and queues, in order, with replies, timings, failures, loops and parallel calls. Then step through it with Walkthrough.
@@ -78,6 +79,39 @@ npx github:krithick/untangled run examples/codeflow/shop.py
 Your program runs as usual, and `shop-flow.mmd` shows every call between your own classes and functions. `-m` runs a module the way `python -m` does, which also records test runs: `untangled run -m unittest test_checkout`. Only code inside the current folder is recorded, so the standard library and installed packages stay out. Open the diagram with `untangled shop-flow.mmd` and press Walkthrough: each step shows its arguments, return value or exception, and the code around that line.
 
 It needs Python 3.8 or newer and nothing else. It follows the main thread only, and calls that run while a module is imported aren't recorded.
+
+### Step through it line by line, with the variables (`untangled debug`)
+
+```bash
+npx github:krithick/untangled debug examples/codeflow/shop.py
+npx github:krithick/untangled debug -m pytest tests/test_checkout.py
+```
+
+This runs the program, keeps the recording in `untangled-runs/`, and opens the debugger page on it. It works like a debugger, except that the program has already run, so you can also go backwards:
+
+- **Step over** (↓ or F10) goes to the next line in the same function, **Step into** (→ or F11) goes into the call on this line, **Step out** (↑ or Shift+F11) runs to where this function returns, **Back** (←) undoes one step, and **Continue** (F5) runs to the next breakpoint, or the next exception. Drag the slider to move anywhere.
+- **Variables:** the function's local variables and `self`'s attributes as they were at that line, with the ones the last line changed marked. Names that look like secrets (`password`, `token`, `api_key`...) show as `<hidden>`.
+- **Call stack:** click a caller to see its line and its variables at that moment.
+- **Breakpoints:** click a line number. Click a line to jump to the next time it ran; the number beside each line is how often it ran.
+- **Across services:** on a line that called another service (HTTP, gRPC, Celery, Kafka), Step into goes into that service's code, if it was recorded too, and Step out at its end comes back.
+
+`untangled run` and `untangled up` record lines too, so every request on the Recorded page has a **Debug** link, and `untangled debug untangled-runs/<file>.json` opens an earlier recording. Recording makes your own code much slower while it runs: a tight loop of small functions ran about 60 times slower with calls only and about 300 times slower with every line, in a test. The standard library and installed packages run at full speed, so a request that spends most of its time in a database, a framework or the network slows down far less. Record a test or a few requests, not production traffic. Pass `--no-lines` to `run` or `up` to record calls only; the debugger then steps from call to call. A recording stops at 20,000 lines per request (`--max-steps`).
+
+### Attach to a program that's already running (`untangled attach`)
+
+```bash
+npx github:krithick/untangled attach 4242
+npx github:krithick/untangled attach --container api
+```
+
+This starts recording a Python process that's already running (a server, a worker), without restarting it, and opens the Recorded page, where each request it handles from then on shows up with its Debug link. Press Ctrl+C to stop: the program keeps running, without the recorder. `--container` takes a Docker container or a Docker Compose service name; the recordings are copied out of the container if the folder isn't mounted. Worker processes started by the same program (gunicorn, Celery's pool, uvicorn `--workers`) are attached too; `--no-children` attaches to the one process only.
+
+It needs:
+
+- **Python 3.14 or newer in the program**, which added a supported way to run code in another Python process (`sys.remote_exec`). Older programs have to be started with `untangled run` or `untangled up` instead.
+- **Permission to look into the process:** the same user as the program, or `sudo`. On Linux distributions that restrict `ptrace` (Ubuntu's default `kernel.yama.ptrace_scope=1`), use `sudo`, or set it to 0 with `sudo sysctl -w kernel.yama.ptrace_scope=0`. `untangled attach --container` runs the attach inside the container as the program's own user; if the host restricts `ptrace`, give the service `cap_add: [SYS_PTRACE]` in your compose file. On macOS, run it with `sudo`.
+
+Only calls that start after it attaches are recorded: a function that was already running when you attached (a request in progress, or a long `while True` loop) is skipped until it calls something new. gRPC servers and channels created before you attached aren't linked to other services; HTTP, Celery and Kafka are.
 
 ### See any request or method, across all your services (`untangled up`)
 
@@ -159,7 +193,7 @@ You get one diagram per API hit, such as `untangled-runs/001-POST-checkout.mmd`.
 - **Kafka:** messages sent with `aiokafka`, `kafka-python` or `confluent-kafka` get a `traceparent` message header. Run your consumers under the recorder too (`untangled run --requests worker.py`): each message they process becomes its own recording, from receiving it to asking for the next one, and joins the trace that published it. In the diagram, the publisher sends to the topic, and every consumer group that processed the message takes it from there, with how much later it did. Batch reads (`poll`, `getmany`, `consume`) are recorded as one unit, linked to the first message's trace.
 - **Celery:** a task sent with `.delay()`, `.apply_async()` or `send_task` carries a `traceparent` header, and its hop records the task, the queue and the line that sent it. Run the worker under the recorder (`untangled run --requests -m celery -A tasks worker`, or let `untangled up` do it): each task it runs becomes its own recording, in whichever pool process ran it, and joins the trace of the request that sent it. In the diagram, the sender sends the task to the queue, and the worker takes it from there, with how much later, the code it ran, and `FAILURE: OutOfStock: ...` when it raised. Retries are numbered. Works with any broker (Redis, RabbitMQ, SQS...), since only Celery's own signals are used.
 - **gRPC** (`grpcio`, sync and `grpc.aio`): channels made with `grpc.insecure_channel` or `grpc.secure_channel` (and the `grpc.aio` ones, which generated stubs use too) add `traceparent` to each call's metadata and record the method, the status code (`OK`, `NOT_FOUND`...) and the line that made the call. Servers made with `grpc.server` or `grpc.aio.server` record each call they handle as its own request, continuing the caller's trace. Unary and streaming calls (server, client and bidirectional) are covered. A call that ends with a status other than `OK` is drawn as failed, and `context.abort(...)` is shown with its code and details.
-- **What it doesn't handle yet:** `aiohttp`'s client, queues other than Kafka and Celery (RQ, Dramatiq: calls through them aren't linked), uvicorn `--reload` or several workers (they start processes the recorder doesn't follow), and services in other languages. For those, OpenTelemetry traces and `untangled trace` show the service-level picture.
+- **What it doesn't handle yet:** `aiohttp`'s client, queues other than Kafka and Celery (RQ, Dramatiq: calls through them aren't linked), uvicorn `--reload` or several workers under `untangled run` (they start processes the recorder doesn't follow; `untangled attach` on Python 3.14 attaches to the workers too), and services in other languages. For those, OpenTelemetry traces and `untangled trace` show the service-level picture.
 
 Each example folder works with `untangled up`: `examples/compose` (Docker Compose: FastAPI, Redis and a Celery worker), `examples/grpc` (a sync and an asyncio gRPC service, no protoc needed), `examples/kafka` (FastAPI and two Kafka consumers), `examples/fastapi` (two FastAPI services) and `examples/microservices` (WSGI and http.server) are ready to try. In the demo, Import trace accepts several recordings at once and joins them.
 

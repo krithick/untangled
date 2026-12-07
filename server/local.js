@@ -12,7 +12,7 @@ import { fileURLToPath } from "node:url";
 import { createRequire } from "node:module";
 import { detectKind } from "./app.js";
 import { findMermaidBlocks, replaceBlock, blockHash, withPlaceholders } from "./markdown.js";
-import { listHits, listMethods, methodCalls, writeDiagram } from "./runs.js";
+import { listHits, listMethods, methodCalls, writeDiagram, loadRecordings } from "./runs.js";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC = path.join(here, "..", "public");
@@ -98,9 +98,9 @@ export function createLocalApp({ root, runs, services = null }) {
   });
 
   /** Turns a path from the browser into a safe absolute path inside root, or refuses. */
-  function resolveFile(rel, { mustExist = true, images = false, source = false } = {}) {
+  function resolveFile(rel, { mustExist = true, images = false, source = false, json = false } = {}) {
     rel = String(rel || "").replace(/\\/g, "/");
-    if (!rel || rel.includes("\0") || !(EXT.test(rel) || MD.test(rel) || (images && IMAGE.test(rel)) || (source && SOURCE.test(rel)))) fail(400, "Only .mmd, .mermaid and Markdown files can be opened.");
+    if (!rel || rel.includes("\0") || !(EXT.test(rel) || MD.test(rel) || (images && IMAGE.test(rel)) || (source && SOURCE.test(rel)) || (json && /\.json$/i.test(rel)))) fail(400, "Only .mmd, .mermaid and Markdown files can be opened.");
     if (rel.split("/").some((s) => s === ".." || s === "." || s === "" || s.startsWith("."))) fail(400, "That file path isn't allowed.");
     const full = path.resolve(root, rel);
     if (!full.startsWith(root + path.sep)) fail(400, "That file is outside this folder.");
@@ -254,12 +254,36 @@ export function createLocalApp({ root, runs, services = null }) {
     catch (e) { fail(e.status || 400, e.message); }
     res.json({ path: `${runsRel}/${file}` });
   }));
+  /* The debugger (/debug): one recording (?file=, a recording's .json inside this folder), or every recording
+     of one API hit (?trace=), each with base: where its root is in this folder, for GET /api/source. */
+  api.get("/debug", wrap((req, res) => {
+    let docs = [];
+    if (req.query.trace) {
+      const trace = String(req.query.trace);
+      if (!/^[0-9a-f]{32}$/.test(trace)) fail(400, "Which request?");
+      docs = loadRecordings(runs).filter((d) => d.trace === trace).sort((a, b) => (a.startedAt || 0) - (b.startedAt || 0));
+      if (!docs.length) fail(404, "That request isn't in the recordings any more.");
+    } else {
+      const full = resolveFile(String(req.query.file || ""), { json: true });
+      let d = null;
+      try { d = JSON.parse(readText(full).text); } catch { /* not JSON */ }
+      if (!d || d.format !== "untangle-code-trace") fail(400, "That file isn't a recording made by untangled run.");
+      docs = [d];
+    }
+    const base = (d) => {
+      if (!d.root) return "";
+      const rel = path.relative(root, d.root);
+      return rel.startsWith("..") || path.isAbsolute(rel) ? null : rel.split(path.sep).join("/");
+    };
+    res.json({ name: path.basename(root), recordings: docs.map((d) => ({ doc: d, base: base(d) })) });
+  }));
   api.use((req, res) => res.status(404).json({ error: "Not found." }));
   app.use("/api", api);
 
   const page = (file) => (req, res) => res.sendFile(path.join(PUBLIC, file));
   app.get("/", page("local.html"));
   app.get("/runs", page("runs.html"));
+  app.get("/debug", page("debug.html"));
   app.get(/^\/f\/.+/, page("editor.html"));
   // The viewer may show images from anywhere (README badges are usually on other sites); everything else stays 'self'.
   app.get(/^\/m\/.+/, (req, res) => {

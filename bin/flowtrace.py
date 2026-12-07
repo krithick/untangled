@@ -5,11 +5,18 @@ the recording into a sequence diagram you can step through like a debugger (publ
     python3 flowtrace.py --out run.json [--root DIR] [--max-calls N] script.py [args...]
     python3 flowtrace.py --out run.json -m package.module [args...]
     python3 flowtrace.py --requests --runs DIR [--service NAME] app.py      (a server: one recording per request)
+    python3 flowtrace.py attach PID --runs DIR [--lines]                   (a program already running: Python 3.14+)
+    python3 flowtrace.py detach PID
 
 How it works: sys.settrace (and threading.settrace, for new threads) is the hook debuggers use. Python calls our
 tracer for every function call; we only record functions whose file is inside --root (your project), so the
-standard library and installed packages are left out. Line-by-line events are switched off, so the program
-runs at close to normal speed.
+standard library and installed packages are left out. Line-by-line events are off unless --lines is given,
+so the program runs at close to normal speed.
+
+Lines (--lines). Inside your own functions, every line is recorded as a step, as a debugger would stop on it:
+the line about to run, and the local variables that changed since the previous line in that call (and
+self's attributes), so the debugger page (public/js/debug.js) can show each variable's value at every line.
+Where an exception was raised and what each call returned are steps too. Steps are capped (--max-steps).
 
 Requests (--requests). A request starts when an ASGI app is called (a function taking scope, receive and send,
 with an http scope: FastAPI, Starlette, Django async), when a WSGI app is called (environ and start_response:
@@ -39,6 +46,12 @@ each runs in its own task; who called whom comes from the frame chain, which fol
 its own task (asyncio.gather, create_task) is attached to the call that created it; and a request ends when its
 task does. FastAPI's sync endpoints run in a thread pool that copies the context, so they are attached too.
 
+Attaching (attach PID). Python 3.14's sys.remote_exec asks a running program to run a small script the next time
+its main thread runs Python code. The script loads this file in the program and starts recording as --requests
+does (start_attached): the tracer is set in every thread (threading.settrace_all_threads), so the calls they make
+from then on are followed, and each request, task or message that starts afterwards is recorded. detach stops it
+(stop_attached). gRPC servers and channels made before attaching aren't hooked.
+
 What is skipped, on purpose:
   - code that runs while a module is imported, and class bodies (definitions, not behaviour)
   - comprehensions, lambdas and generator expressions: calls inside them are shown as made by the enclosing function
@@ -58,6 +71,7 @@ import sys
 import threading
 import time
 import traceback
+import types
 
 THIS = os.path.realpath(__file__)
 CO_OPTIMIZED = 0x0001  # set on functions, comprehensions and lambdas; not on module or class bodies
@@ -92,6 +106,9 @@ class SafeRepr(reprlib.Repr):
 
 _repr = SafeRepr()
 _repr.maxstring, _repr.maxother, _repr.maxlist, _repr.maxdict, _repr.maxlevel = 40, 40, 4, 4, 2
+_var_repr = SafeRepr()  # variables in the debugger: a bit more of each value than in a diagram's arguments
+_var_repr.maxstring, _var_repr.maxother, _var_repr.maxlist, _var_repr.maxdict, _var_repr.maxlevel = 120, 80, 10, 10, 3
+MISSING = object()
 
 
 def short(value):
@@ -106,6 +123,19 @@ def short(value):
     if re.search(r"\bat 0x[0-9a-f]{4,}", text):
         text = "<%s>" % type(value).__name__
     return text if len(text) <= 60 else text[:57] + "..."
+
+
+def var_text(value):
+    """A variable's value for the debugger: like short(), longer."""
+    if callable(value) and not isinstance(value, type) and getattr(value, "__qualname__", None):
+        return "<%s>" % value.__qualname__
+    try:
+        text = _var_repr.repr(value)
+    except Exception:
+        text = "<%s>" % type(value).__name__
+    if re.search(r"\bat 0x[0-9a-f]{4,}", text):
+        text = "<%s>" % type(value).__name__
+    return text if len(text) <= 300 else text[:297] + "..."
 
 
 def describe_error(exc_type, exc):
@@ -147,6 +177,9 @@ class Request:
         self.truncated = self.done = False
         self.messaging = None             # Kafka: {system, topic, partition, offset, key, group, count}; Celery: {system, task, id, queue, retries}
         self.status = self.error = None   # gRPC: its status code ("OK", "NOT_FOUND"...); Celery: the task's state; and what failed
+        self.steps = []                   # --lines: {c: call id, l: line, v?: changed variables, x?: raised, r?/p?: returned or paused}
+        self.sources = {}                 # --lines: file -> {line: its text}, for the lines that ran
+        self.steps_truncated = False
 
     def fill(self, method, path, traceparent):
         self.method, self.path = method, path
@@ -185,9 +218,11 @@ class Recorder:
     a resume calls the tracer again with the same frame, so it is recognised instead of counted as a new call,
     and their result is whatever the last "return" event said by the time the request ends."""
 
-    def __init__(self, root, max_calls, main_file, service, requests=False, on_request=None):
+    def __init__(self, root, max_calls, main_file, service, requests=False, on_request=None, lines=False, max_steps=20000):
         self.root = os.path.realpath(root)
         self.max_calls = max_calls
+        self.lines = lines
+        self.max_steps = max_steps
         self.main_file = os.path.realpath(main_file) if main_file else None
         self.service = service
         self.requests = requests
@@ -196,10 +231,13 @@ class Recorder:
         self.frames = {}
         self.open_messages = set()  # Kafka message recordings still being processed (finished at exit)
         self.stopped = False        # set at exit: threads still running (grpc's, a server's) must stop calling in
+        self.detached = False       # untangled attach, then detach: requests still open aren't saved
         self._inside = {}  # file name -> is it part of the project?
 
     # ---- helpers ----
     def current(self):
+        if self.stopped:
+            return None  # after exit, or detached: the hooks that stay installed do nothing
         return CURRENT.get() if self.requests else self.run
 
     def inside(self, filename):
@@ -234,7 +272,7 @@ class Recorder:
         self.frames[frame] = marker
         if req is not None and frame.f_code.co_flags & GEN:
             req.frames.append(frame)  # paused generators and coroutines, let go of when the request ends (others: on return)
-        frame.f_trace_lines = False
+        frame.f_trace_lines = self.lines and isinstance(marker, dict)
         return self.local
 
     @staticmethod
@@ -287,7 +325,7 @@ class Recorder:
         if known is not None:  # a coroutine or generator resuming
             if isinstance(known, dict):
                 RUNNING.set((self.current(), known))
-            frame.f_trace_lines = False
+            frame.f_trace_lines = self.lines and isinstance(known, dict)
             return self.local
         code = frame.f_code
         if self.requests and CURRENT.get() is None:
@@ -367,18 +405,75 @@ class Recorder:
             rec["callLine"] = f.f_lineno
             rec["callCode"] = self.code_line(f.f_code.co_filename, f.f_lineno)
         rec["defCode"] = self.code_line(code.co_filename, code.co_firstlineno)
+        if self.lines:
+            rec["step"] = len(req.steps)  # its first step's index
         req.calls.append(rec)
         return rec
 
+    # ---- lines (--lines) ----
+    def variables(self, frame):
+        """The frame's local variables as text (and self's attributes as "self.name"); secrets hidden."""
+        module = frame.f_code.co_name == "<module>"
+        out = {}
+        try:
+            items = list(frame.f_locals.items())
+        except Exception:
+            return out
+        for name, value in items:
+            if name.startswith("__") or not name.isidentifier() or (module and (isinstance(value, (types.ModuleType, type)) or callable(value))):
+                continue  # at a script's top level: imports, functions and classes aren't variables to watch
+            out[name] = "<hidden>" if SECRET.search(name) else var_text(value)
+            if name == "self" and not module:
+                try:
+                    attrs = list(vars(value).items())[:20]
+                except TypeError:
+                    attrs = []
+                for a, v in attrs:
+                    if not a.startswith("__") and not (callable(v) and not isinstance(v, type)):
+                        out["self." + a] = "<hidden>" if SECRET.search(a) else var_text(v)
+        return out
+
+    def step(self, frame, m, kind=None, value=None):
+        """One stop of the debugger: the line about to run with the variables that changed (kind None), where
+        an exception was raised ("x"), or a return ("r"; "p" for a generator or coroutine, which may be pausing)."""
+        req = self.current()
+        if req is None or req.done or not self.lines:
+            return
+        if len(req.steps) >= self.max_steps:
+            req.steps_truncated = True
+            frame.f_trace_lines = False  # full: the rest of this call runs without a stop at every line
+            return
+        line = frame.f_lineno
+        s = {"c": m["id"], "l": line}
+        now = self.variables(frame)  # what the previous line changed (at a return: what the last line did)
+        prev = m.get("_vars") or {}
+        changed = {k: v for k, v in now.items() if prev.get(k, MISSING) != v}
+        changed.update({k: None for k in prev if k not in now})  # deleted (del x)
+        m["_vars"] = now
+        if changed:
+            s["v"] = changed
+        if kind is not None:
+            s[kind] = value
+        req.steps.append(s)
+        src = req.sources.setdefault(m["file"], {})
+        if line not in src:
+            src[line] = linecache.getline(frame.f_code.co_filename, line).rstrip("\r\n")[:240]
+
     def local(self, frame, event, arg):
-        """Local trace function of a frame we follow: exceptions and returns (for a coroutine, also its pauses)."""
+        """Local trace function of a frame we follow: exceptions and returns (for a coroutine, also its pauses),
+        and with --lines each line."""
         if self.stopped:
             return None
         m = self.frames.get(frame)
-        if event == "exception":
+        if event == "line":
+            if isinstance(m, dict):
+                self.step(frame, m)
+        elif event == "exception":
             if isinstance(m, dict) and not issubclass(arg[0], AWAIT_MACHINERY):
                 # Remember where it was raised; if the frame ends at this same instruction, it didn't catch it.
                 m["_raised"] = (frame.f_lasti, describe_error(arg[0], arg[1]))
+                if self.lines:
+                    self.step(frame, m, "x", m["_raised"][1])
         elif event == "return":
             gen = frame.f_code.co_flags & GEN
             if isinstance(m, Request):
@@ -398,6 +493,11 @@ class Recorder:
                     m.pop("error", None)
                     if m["name"] != "<script>":
                         m["returns"] = short(arg)  # for a paused coroutine this is overwritten when it resumes and returns
+                if self.lines:
+                    if m.get("error"):
+                        self.step(frame, m, "e", m["error"])  # leaves by the exception
+                    else:
+                        self.step(frame, m, "p" if gen else "r", None if m["name"] == "<script>" else var_text(arg))
                 if not gen:
                     m.pop("_raised", None)
                     self.frames.pop(frame, None)
@@ -412,6 +512,8 @@ class Recorder:
         if req.done:
             return
         req.done = True
+        if self.detached:
+            return
         if req.kind != "asgi" and CURRENT.get() is req:
             CURRENT.set(None)  # sync requests: the thread may serve the next one (an asgi task's context ends with it)
         for f in req.frames:
@@ -454,6 +556,8 @@ class Recorder:
     def new_hop(self, req, fields):
         caller, line_frame = self.callsite(req)
         hop = dict(fields, caller=caller["id"] if caller else None, at=req.since(time.perf_counter()))
+        if self.lines:
+            hop["step"] = len(req.steps)  # made during the step before this index (the debugger shows it there)
         if line_frame is not None:
             hop.update(callFile=self.rel(line_frame.f_code.co_filename), callLine=line_frame.f_lineno,
                        callCode=self.code_line(line_frame.f_code.co_filename, line_frame.f_lineno))
@@ -510,7 +614,7 @@ class Recorder:
     def message_start(self, consumer, records, group=None):
         """Messages received: everything until the next fetch is their processing, recorded on its own and
         continuing the producer's trace (from the first message's traceparent header, for a batch)."""
-        if not self.requests or not records:
+        if not self.requests or not records or self.stopped:
             return
         current = CURRENT.get()
         if current is not None and current.kind != "kafka":
@@ -543,6 +647,7 @@ class Recorder:
         for c in req.calls:  # milliseconds since the request (or run) started; anything still open ended now
             c.pop("_raised", None)
             c.pop("_parent", None)
+            c.pop("_vars", None)
             c["start"] = req.since(c["start"])
             c["end"] = req.since(c.get("end", end))
         return {"format": "untangle-code-trace", "version": 2, "language": "python", "python": sys.version.split()[0],
@@ -550,7 +655,8 @@ class Recorder:
                 "trace": req.trace_id(), "span": req.span, "parentSpan": req.parent_span,
                 "request": self.request_doc(req),
                 "startedAt": req.wall, "duration": req.since(end), "truncated": req.truncated,
-                "messaging": req.messaging, "hops": req.hops, "calls": req.calls}
+                "messaging": req.messaging, "hops": req.hops, "calls": req.calls,
+                **({"steps": req.steps, "sources": req.sources, "stepsTruncated": req.steps_truncated} if self.lines else {})}
 
 
 def install_http_hooks(rec):
@@ -872,7 +978,7 @@ def install_celery_hooks(rec):
 
     def started(sender=None, task_id=None, task=None, **kw):
         try:
-            if not rec.requests or task is None:
+            if not rec.requests or task is None or rec.stopped:
                 return
             current = CURRENT.get()
             if current is not None and current.kind != "celery" and not current.done:
@@ -1209,7 +1315,191 @@ def write_json(path, doc):
     os.replace(tmp, path)
 
 
+# ---- untangled attach: recording a program that is already running (Python 3.14+, sys.remote_exec) ----
+ATTACHED = None  # the Recorder, in the program attached to
+
+
+def _ack(path, text):
+    if path:
+        try:
+            with open(path, "w") as f:
+                f.write(text)
+        except OSError:
+            pass
+
+
+def start_attached(o):
+    """Runs inside the attached program (main thread, at a point where it is safe to run Python code)."""
+    global ATTACHED
+    if ATTACHED is not None:
+        return _ack(o.get("ack"), "already")
+    try:
+        root = o.get("root") or os.getcwd()
+        service = o.get("service") or os.path.basename(os.path.realpath(root)) or "service"
+        runs = o["runs"]
+        os.makedirs(runs, exist_ok=True)
+        command = list(sys.argv)
+
+        def save(req):
+            doc = rec.to_doc(req, command)
+            write_json(os.path.join(runs, "%s-%s-%s.json" % (doc["trace"], re.sub(r"[^\w.-]+", "-", service), req.span)), doc)
+
+        rec = Recorder(root, o.get("max_calls") or 3000, None, service, True, save, bool(o.get("lines")), o.get("max_steps") or 20000)
+        rec.host_root = o.get("host_root")
+        install_http_hooks(rec)
+        install_kafka_hooks(rec)
+        install_grpc_hooks(rec)
+        install_celery_hooks(rec)
+        threading.settrace(rec.tracer)              # threads started from now on
+        threading.settrace_all_threads(rec.tracer)  # and every thread already running (calls they make from now on)
+        ATTACHED = rec
+        _ack(o.get("ack"), "attached %s %s" % (os.getpid(), root))
+    except BaseException as e:
+        _ack(o.get("ack"), "error %s: %s" % (type(e).__name__, e))
+
+
+def stop_attached(o):
+    """Runs inside the attached program: stops recording; the program goes on as before."""
+    global ATTACHED
+    rec = ATTACHED
+    if rec is None:
+        return _ack(o.get("ack"), "not attached")
+    rec.stopped = rec.detached = True
+    threading.settrace(None)
+    threading.settrace_all_threads(None)
+    rec.frames.clear()
+    ATTACHED = None
+    _ack(o.get("ack"), "detached")
+
+
+def attach_command(argv):
+    """python3 flowtrace.py attach|detach PID [--runs DIR] [--service NAME] [--root DIR] [--lines] [--wait SECONDS]
+    Asks a running Python program (3.14 or newer) to load this file and start (or stop) recording its requests,
+    as --requests would. Prints what happened; exit code 0 when the program confirmed it."""
+    p = argparse.ArgumentParser(prog="flowtrace " + argv[0])
+    p.add_argument("pid", type=int)
+    p.add_argument("--runs", default="untangled-runs")
+    p.add_argument("--service")
+    p.add_argument("--root", help="only record code inside this folder (default: the program's current folder)")
+    p.add_argument("--host-root", help="where the root is on the host (attaching inside a container)")
+    p.add_argument("--children", action="store_true", help="also the program's child processes running Python (gunicorn, Celery workers)")
+    p.add_argument("--lines", action="store_true")
+    p.add_argument("--max-steps", type=int, default=20000)
+    p.add_argument("--max-calls", type=int, default=3000)
+    p.add_argument("--wait", type=float, default=20, help="how long to wait for the program to confirm")
+    opts = p.parse_args(argv[1:])
+    if not hasattr(sys, "remote_exec"):
+        sys.stderr.write("untangled: attaching needs Python 3.14 or newer (this is %s). The program you attach to must "
+                         "be 3.14 or newer too; start it under the recorder otherwise (untangled up, or untangled run --requests).\n" % sys.version.split()[0])
+        return 2
+    pids = [opts.pid] + (python_children(opts.pid) if opts.children else [])
+    codes = [attach_one(argv[0], pid, opts) for pid in pids]
+    return 0 if any(c == 0 for c in codes) else max(codes)
+
+
+def python_children(pid):
+    """The process's descendants running the same program (Linux): gunicorn's and Celery's worker processes."""
+    try:
+        exe = os.readlink("/proc/%d/exe" % pid)
+        parents = {}
+        for d in os.listdir("/proc"):
+            if d.isdigit():
+                try:
+                    with open("/proc/%s/stat" % d) as f:
+                        parents[int(d)] = int(f.read().rsplit(")", 1)[1].split()[1])
+                except (OSError, ValueError, IndexError):
+                    pass
+        found, todo = [], [pid]
+        while todo:
+            p = todo.pop()
+            for child, parent in parents.items():
+                if parent == p and child not in found:
+                    found.append(child)
+                    todo.append(child)
+        return [c for c in found if os.path.exists("/proc/%d/exe" % c) and os.readlink("/proc/%d/exe" % c) == exe]
+    except OSError:
+        return []
+
+
+def attach_one(what, pid, opts):
+    import tempfile
+    tmp = tempfile.mkdtemp(prefix="untangled-attach-")
+    os.chmod(tmp, 0o755)
+    ack = os.path.join(tmp, "ack")
+    o = {"ack": ack}
+    if what == "attach":
+        runs = os.path.abspath(opts.runs)
+        os.makedirs(runs, exist_ok=True)
+        try:
+            os.chmod(runs, 0o777)  # the program may run as another user
+        except OSError:
+            pass
+        o.update(runs=runs, service=opts.service, root=os.path.abspath(opts.root) if opts.root else None, host_root=opts.host_root,
+                 lines=opts.lines, max_steps=opts.max_steps, max_calls=opts.max_calls)
+        call = "start_attached"
+    else:
+        call = "stop_attached"
+    script = os.path.join(tmp, "untangled_attach.py")
+    with open(script, "w") as f:
+        f.write("import importlib.util, sys\n"
+                "m = sys.modules.get('untangled_flowtrace')\n"
+                "if m is None or (%r == 'start_attached' and getattr(m, 'ATTACHED', None) is None):  # this version of the recorder\n"
+                "    spec = importlib.util.spec_from_file_location('untangled_flowtrace', %r)\n"
+                "    m = importlib.util.module_from_spec(spec)\n"
+                "    sys.modules['untangled_flowtrace'] = m\n"
+                "    spec.loader.exec_module(m)\n"
+                "m.%s(%r)\n" % (call, THIS, call, o))
+    os.chmod(script, 0o644)
+    os.chmod(tmp, 0o777)  # the program writes its answer here
+    try:
+        sys.remote_exec(pid, script)
+    except PermissionError:
+        sys.stderr.write("untangled: not allowed to attach to process %d. Run as the same user as the program, or with sudo. "
+                         "On Linux, attaching to a process that isn't your own child needs ptrace permission "
+                         "(kernel.yama.ptrace_scope); in a container, the SYS_PTRACE capability.\n" % pid)
+        return 1
+    except ProcessLookupError:
+        sys.stderr.write("untangled: there's no process %d.\n" % pid)
+        return 1
+    except (RuntimeError, OSError) as e:
+        sys.stderr.write("untangled: couldn't attach to process %d: %s\n" % (pid, e))
+        return 1
+    deadline = time.time() + opts.wait
+    while time.time() < deadline and not os.path.exists(ack):
+        time.sleep(0.1)
+    if not os.path.exists(ack):
+        sys.stderr.write("untangled: process %d hasn't answered yet. It runs the request the next time its main thread runs "
+                         "Python code (a program blocked waiting, with nothing to do, answers when it next wakes up).\n" % pid)
+        return 3  # the script stays in place, so it still works when the program gets to it
+    time.sleep(0.05)
+    with open(ack) as f:
+        answer = f.read().strip()
+    for name in ("ack", "untangled_attach.py"):
+        try:
+            os.remove(os.path.join(tmp, name))
+        except OSError:
+            pass
+    try:
+        os.rmdir(tmp)
+    except OSError:
+        pass
+    if answer.startswith("attached"):
+        _, _, root = answer.split(" ", 2)
+        print("untangled: recording process %d (code in %s) into %s" % (pid, root, o["runs"]))
+        return 0
+    if answer == "already":
+        print("untangled: process %d is already being recorded" % pid)
+        return 0
+    if answer in ("detached", "not attached"):
+        print("untangled: process %d: %s" % (pid, "stopped recording; it goes on running" if answer == "detached" else "wasn't being recorded"))
+        return 0
+    sys.stderr.write("untangled: process %d couldn't start recording: %s\n" % (pid, answer))
+    return 1
+
+
 def main(argv):
+    if argv and argv[0] in ("attach", "detach"):
+        return attach_command(argv)
     p = argparse.ArgumentParser(prog="flowtrace", description="Record the calls a Python program makes.")
     p.add_argument("--out", help="where to write the recording of the whole run (JSON)")
     p.add_argument("--requests", action="store_true", help="record each incoming HTTP request separately (for servers)")
@@ -1218,13 +1508,15 @@ def main(argv):
     p.add_argument("--root", default=os.getcwd(), help="only record code inside this folder (default: current folder)")
     p.add_argument("--host-root", help="where --root is on the host, written into recordings (in a container: its bind mount)")
     p.add_argument("--max-calls", type=int, default=3000, help="stop recording after this many calls (per request with --requests)")
+    p.add_argument("--lines", action="store_true", help="also record every line your functions run, with their local variables (for the debugger)")
+    p.add_argument("--max-steps", type=int, default=20000, help="with --lines: stop recording lines after this many (per request with --requests)")
     p.add_argument("-m", dest="module", help="run a module, like python -m")
     p.add_argument("target", nargs="?", help="the script to run")
     p.add_argument("args", nargs=argparse.REMAINDER, help="arguments for the script")
     # Everything after "-m module" belongs to that module (celery -A tasks worker...), as with python -m.
     own, passthrough = list(argv), None
     for i, a in enumerate(argv):
-        if i > 0 and argv[i - 1] in ("--out", "--runs", "--service", "--root", "--max-calls", "--host-root"):
+        if i > 0 and argv[i - 1] in ("--out", "--runs", "--service", "--root", "--max-calls", "--host-root", "--max-steps"):
             continue
         if a == "-m" and i + 1 < len(argv):
             own, passthrough = argv[:i + 2], argv[i + 2:]
@@ -1274,7 +1566,7 @@ def main(argv):
         count[0] += 1
         sys.stderr.write("untangled: recorded %s %s (%d calls)\n" % (req.method or "?", req.path or "", len(req.calls)))
 
-    rec = Recorder(opts.root, opts.max_calls, main_file, service, opts.requests, save_request)
+    rec = Recorder(opts.root, opts.max_calls, main_file, service, opts.requests, save_request, opts.lines, opts.max_steps)
     rec.host_root = opts.host_root
     install_http_hooks(rec)
     install_kafka_hooks(rec)

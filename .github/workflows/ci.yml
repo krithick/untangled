@@ -15,7 +15,17 @@ jobs:
           python-version: "3.12"
       - name: Python packages for the FastAPI, Kafka and gRPC recording tests
         run: pip install fastapi==0.115.6 uvicorn==0.32.1 httpx==0.28.1 aiokafka==0.12.0 kafka-python==2.3.3 confluent-kafka==2.6.1 grpcio==1.68.1 celery==5.4.0 kombu==5.4.2
+      - name: Python 3.14 for the attach test (sys.remote_exec)
+        id: py314
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+          update-environment: false
+      - name: Allow attaching to a running process (the attach test)
+        run: sudo sysctl -w kernel.yama.ptrace_scope=0
       - run: npm test
+        env:
+          UNTANGLE_TEST_PY314: ${{ steps.py314.outputs.python-path }}
       - name: Browser smoke test
         run: |
           npm install --no-save playwright

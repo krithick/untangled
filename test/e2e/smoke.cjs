@@ -367,6 +367,29 @@ const ISLANDS = "erDiagram\n" + ["A", "B", "C", "D", "E", "F"].map((p) => `  ${p
     await page.goto(L + "/"); await page.waitForSelector("#files li");
     assert.doesNotMatch(await page.textContent("#files"), /untangled-runs/, "drawn recordings don't clutter the file list");
   });
+  step("local mode: Debug opens a recorded request in the debugger and steps through it across services", async () => {
+    await page.goto(L + "/runs"); await page.waitForSelector("#list .dbg-link");
+    await Promise.all([page.waitForURL(/\/debug\?trace=c{32}/), page.click("#list .dbg-link")]);
+    await page.waitForSelector("#bar:not([hidden])");
+    assert.match(await page.textContent("#msg"), /calls only/);
+    assert.equal(await page.textContent("#pos"), "step 1 of 4");
+    assert.match(await page.textContent("#now"), /^checkout\(\)/);
+    await page.keyboard.press("ArrowRight");
+    assert.equal(await page.textContent("#pos"), "step 2 of 4");
+    assert.match(await page.textContent("#now"), /PaymentsClient\.charge\(amount=240\)/);
+    assert.match(await page.textContent("#vars"), /amount\s*240/);
+    assert.match(await page.textContent("#stack"), /PaymentsClient\.charge[\s\S]*checkout/);
+    await page.waitForSelector("#hops-panel:not([hidden])");
+    await page.click("#hops button:has-text('payments')");
+    await page.waitForFunction(() => /payments/.test(document.getElementById("crumbs").textContent));
+    assert.match(await page.textContent("#now"), /Charges\.charge/);
+    await page.keyboard.press("ArrowUp"); // step out of payments: back in orders, past the line that called it
+    await page.waitForSelector("#crumbs[hidden]", { state: "attached" });
+    assert.match(await page.textContent("#recs .chip.on"), /^orders/);
+    assert.match(await page.textContent("#now"), /^checkout\(\)/);
+    await page.keyboard.press("End");
+    assert.equal(await page.textContent("#pos"), "step 4 of 4");
+  });
   step("no script errors and no requests to other sites", async () => {
     assert.deepEqual(errors, [], `script errors: ${JSON.stringify(errors)}`);
     assert.deepEqual([...new Set(foreign)], [], `requests to other sites: ${JSON.stringify([...new Set(foreign)])}`);

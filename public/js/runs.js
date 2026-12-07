@@ -31,16 +31,18 @@ function render() {
   let rows;
   if (tab === "hits") {
     const list = useful.filter((h) => has(h.title, ...h.services));
-    rows = list.map((h) => `<li><button class="row" data-trace="${esc(h.trace)}"><span class="fname"><b>${esc(h.title)}</b><span class="svc">${esc(h.services.join(" → "))}</span></span>` +
-      `<span class="fmeta">${plural(h.calls, "call")}${failed(h.errors)} · ${ms(h.duration)} · ${ago(h.startedAt)}</span></button></li>`);
+    rows = list.map((h) => `<li class="with-dbg"><button class="row" data-trace="${esc(h.trace)}" title="Open its flow as a diagram"><span class="fname"><b>${esc(h.title)}</b><span class="svc">${esc(h.services.join(" → "))}</span></span>` +
+      `<span class="fmeta">${plural(h.calls, "call")}${failed(h.errors)} · ${ms(h.duration)} · ${ago(h.startedAt)}</span></button>` +
+      `<a class="dbg-link" href="/debug?trace=${encodeURIComponent(h.trace)}" title="Step through it line by line">Debug</a></li>`);
   } else {
     const list = (methods || []).filter((m) => has(m.qualname, m.file, m.service));
     rows = list.map((m) => {
       let row = `<li><button class="row" data-key="${esc(m.key)}" aria-expanded="${open === m.key}"><span class="fname"><b>${esc(m.qualname)}</b><span class="svc">${esc(m.service)} · ${esc(m.file)}:${m.line}</span></span>` +
         `<span class="fmeta">ran ${m.count === 1 ? "once" : `${m.count} times`}${failed(m.errors)} · avg ${ms(m.avgMs)} · ${ago(m.lastAt)}</span></button></li>`;
-      if (open === m.key) row += calls.map((c) => `<li class="sub"><button class="row" data-trace="${esc(c.trace)}" data-span="${esc(c.span)}" data-call="${c.call}">` +
+      if (open === m.key) row += calls.map((c) => `<li class="sub with-dbg"><button class="row" data-trace="${esc(c.trace)}" data-span="${esc(c.span)}" data-call="${c.call}" title="Open the flow from this call as a diagram">` +
         `<span class="fname">${esc(m.qualname.split(".").pop())}(${esc(argText(c.args))})<span class="detail${c.error ? " bad" : ""}">${c.error ? `raised ${esc(c.error)}` : `returned ${esc(c.returns ?? "None")}`} · in ${esc(c.hit)}</span></span>` +
-        `<span class="fmeta">${ms(c.ms)} · ${ago(c.at)}</span></button></li>`).join("");
+        `<span class="fmeta">${ms(c.ms)} · ${ago(c.at)}</span></button>` +
+        `<a class="dbg-link" href="/debug?trace=${encodeURIComponent(c.trace)}&amp;span=${encodeURIComponent(c.span)}&amp;call=${c.call}" title="Step through this call line by line">Debug</a></li>`).join("");
       return row;
     });
   }

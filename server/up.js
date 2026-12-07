@@ -166,7 +166,7 @@ export function writeConfig(root, services, runs = "untangled-runs") {
 const COLORS = [36, 35, 33, 32, 34, 91, 96, 95, 93, 92];
 
 /** Starts the services. Returns { services: () => status list, stop: () => Promise }. log(line) prints. */
-export function startServices(root, cfg, { runs, only, log = console.log } = {}) {
+export function startServices(root, cfg, { runs, only, lines: recordLines = true, log = console.log } = {}) {
   const width = Math.max(...cfg.services.map((s) => s.name.length));
   const color = process.stdout.isTTY && !process.env.NO_COLOR;
   const state = [];
@@ -185,7 +185,7 @@ export function startServices(root, cfg, { runs, only, log = console.log } = {})
     if (parsed) {
       st.notes = parsed.notes;
       python = findPython(root, dir, s.python);
-      child = spawn(python, [TRACER, "--requests", "--runs", runs, "--service", s.name, "--root", root, ...parsed.args],
+      child = spawn(python, [TRACER, "--requests", ...(recordLines ? ["--lines"] : []), "--runs", runs, "--service", s.name, "--root", root, ...parsed.args],
         { cwd: dir, env: { ...process.env, ...parsed.env, ...(s.env || {}), PYTHONUNBUFFERED: "1" }, stdio: ["ignore", "pipe", "pipe"] });
     } else { // not Python (a Node gateway, a database...), or "record": false: started as it is, so the others can reach it
       const { tokens, env } = splitCommand(s.run);

@@ -202,7 +202,7 @@ test("Compose: Python services get the recorder in their container; databases an
   assert.match(by.rooted.why, /working directory is \//);
   const api = override.services.api;
   assert.deepEqual(api.command.slice(0, 4), ["sh", "-c", 'exec "$(command -v python || command -v python3)" "$@"', "untangled"]);
-  assert.deepEqual(api.command.slice(4), ["/untangled/flowtrace.py", "--requests", "--runs", "/untangled/runs", "--service", "api", "--root", "/srv/app",
+  assert.deepEqual(api.command.slice(4), ["/untangled/flowtrace.py", "--requests", "--lines", "--runs", "/untangled/runs", "--service", "api", "--root", "/srv/app",
     "--host-root", path.join(dir, "app"), "-m", "uvicorn", "main:app", "--port", "8000"]);
   assert.deepEqual(api.volumes, ["/u/flowtrace.py:/untangled/flowtrace.py:ro", "/runs:/untangled/runs"]);
   assert.equal(api.environment.PYTHONUNBUFFERED, "1");

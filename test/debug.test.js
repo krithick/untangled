@@ -1,0 +1,190 @@
+/* The debugger: recording lines and variables (bin/flowtrace.py --lines), stepping through them
+   (public/js/debugmodel.js), `untangled debug`, and attaching to a running program (Python 3.14+). Run with: npm test */
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { spawn, spawnSync } from "node:child_process";
+import * as D from "../public/js/debugmodel.js";
+
+const root = path.join(import.meta.dirname, "..");
+const tracer = path.join(root, "bin/flowtrace.py");
+const py = process.env.UNTANGLE_TEST_PYTHON || "python3";
+const python = spawnSync(py, ["--version"]).status === 0;
+const tmp = (name) => fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), `untangle-${name}-`)));
+
+function recordShop() {
+  const dir = tmp("lines"), out = path.join(dir, "run.json");
+  const r = spawnSync(py, [tracer, "--out", out, "--lines", "--root", path.join(root, "examples/codeflow"), path.join(root, "examples/codeflow/shop.py")], { encoding: "utf8" });
+  assert.equal(r.status, 0, r.stderr);
+  return JSON.parse(fs.readFileSync(out, "utf8"));
+}
+
+test("--lines records every line of your functions, with the variables that changed, raises and returns", { skip: !python && "python3 isn't installed" }, () => {
+  const doc = recordShop();
+  const calls = new Map(doc.calls.map((c) => [c.id, c]));
+  const of = (name) => doc.steps.filter((s) => calls.get(s.c).qualname === name);
+  assert.equal(doc.stepsTruncated, false);
+  assert.match(doc.sources["shop.py"]["62"], /^\s+for name, qty in cart\.items:$/, "the source of each line that ran, indentation kept");
+  // Inventory.reserve: called three times; the stock goes down, and biscuits raise
+  const reserve = of("Inventory.reserve");
+  assert.deepEqual(reserve.filter((s) => s.v && s.v["self.stock"]).map((s) => s.v["self.stock"]), [
+    "{'biscuits': 0, 'milk': 9, 'tea': 5}", "{'biscuits': 0, 'milk': 9, 'tea': 3}", "{'biscuits': 0, 'milk': 9, 'tea': 3}",
+    "{'biscuits': 0, 'milk': 9, 'tea': 3}", "{'biscuits': 0, 'milk': 8, 'tea': 3}"], "self's attributes are variables too; a change made by a function's last line is on its return step");
+  assert.ok(reserve.some((s) => s.x === "OutOfStock: biscuits"), "where it raised");
+  assert.ok(reserve.some((s) => s.e === "OutOfStock: biscuits"), "and that it left with the exception");
+  const all = of("OrderService.reserve_all");
+  assert.deepEqual(all.filter((s) => s.v && "reserved" in s.v).map((s) => s.v.reserved), ["[]", "['tea']", "['tea', 'milk']"]);
+  assert.equal(all.at(-1).r, "['tea', 'milk']");
+  const pay = of("OrderService.pay");
+  assert.deepEqual(pay.filter((s) => s.v && "attempt" in s.v).map((s) => s.v.attempt), ["1", "2"]);
+  assert.ok(pay.some((s) => s.v && s.v.e === null), "a variable that goes away (except ... as e) is marked deleted");
+  for (const c of doc.calls) assert.ok(!("_vars" in c), "no internal state in the recording");
+});
+
+test("the debugger model steps over, into and out, back, to breakpoints and exceptions, with variables and the call stack", { skip: !python && "python3 isn't installed" }, () => {
+  const m = D.prepare(recordShop());
+  assert.equal(m.callsOnly, false);
+  const at = (i) => `${m.calls.get(m.steps[i].c).qualname}:${m.steps[i].l}`;
+  const first = (name, line) => m.steps.findIndex((s) => m.calls.get(s.c).qualname === name && s.l === line && D.isLine(s));
+  const i = first("OrderService.checkout", 55); // reserved = self.reserve_all(cart)
+  assert.equal(at(D.stepInto(m, i)), "OrderService.reserve_all:61");
+  assert.equal(at(D.stepOver(m, i)), "OrderService.checkout:56", "step over runs reserve_all and everything it calls");
+  const inside = first("Inventory.reserve", 33);
+  assert.equal(at(D.stepOut(m, inside)), "OrderService.reserve_all:65", "step out: back in the caller, after the call");
+  assert.equal(D.stepBack(m, i + 1), i);
+  assert.deepEqual(D.stackAt(m, inside).map((f) => `${f.call.qualname}:${f.line}`), ["Inventory.reserve:33", "OrderService.reserve_all:64", "OrderService.checkout:55", "main:92", "<module>:97"]);
+  const { vars, changed } = D.variablesAt(m, D.stepOver(m, i), m.steps[D.stepOver(m, i)].c);
+  assert.equal(vars.reserved, "['tea', 'milk']");
+  assert.ok(changed.has("reserved"), "the variable the previous step changed is marked");
+  // breakpoints, exceptions
+  const bp = D.nextStop(m, 0, new Set(["shop.py:76"]), false);
+  assert.equal(at(bp), "OrderService.pay:76");
+  assert.equal(at(D.nextStop(m, bp, new Set(["shop.py:76"]), false)), "OrderService.pay:76", "again, the second attempt");
+  const raise = D.nextStop(m, 0, new Set(), true);
+  assert.deepEqual([at(raise), D.eventAt(m, raise)], ["Inventory.reserve:34", { kind: "raise", text: "OutOfStock: biscuits" }]);
+  assert.equal(at(D.nextRunOf(m, 0, "shop.py", 67)), "OrderService.reserve_all:67");
+  assert.equal(D.nextRunOf(m, 0, "shop.py", 79), null, "a line that never ran");
+  assert.equal(m.counts["shop.py"][62], 4, "how many times each line ran");
+  assert.equal(D.eventAt(m, m.steps.length - 1).kind, "return");
+});
+
+test("recordings without lines (calls only) still step, a call at a time", () => {
+  const doc = { calls: [
+    { id: 1, parent: null, name: "checkout", qualname: "checkout", file: "app.py", line: 10, args: [["cart", "[1, 2]"]], start: 0, end: 5, returnLine: 14, returns: "3", defCode: "def checkout(cart):" },
+    { id: 2, parent: 1, name: "total", qualname: "total", file: "app.py", line: 20, args: [["items", "[1, 2]"]], start: 1, end: 2, returnLine: 21, error: "ValueError: bad", callFile: "app.py", callLine: 12, callCode: "t = total(cart)" },
+  ], hops: [{ span: "s1", caller: 1, method: "POST", host: "pay:80", path: "/charge", status: 200 }] };
+  const m = D.prepare(doc);
+  assert.equal(m.callsOnly, true);
+  assert.deepEqual(m.steps.map((s) => [s.c, s.l, s.r ?? s.e ?? null]), [[1, 10, null], [2, 20, null], [2, 21, "ValueError: bad"], [1, 14, "3"]]);
+  assert.deepEqual(D.variablesAt(m, 1, 2).vars, { items: "[1, 2]" });
+  assert.equal(D.stepOver(m, 0), 3);
+  assert.equal(m.sources["app.py"][12], "t = total(cart)");
+  assert.equal(D.hopText(D.hopsAt(m, 0)[0]), "POST pay:80/charge → 200");
+});
+
+test("untangled debug records a script line by line and serves it to the debugger page", { skip: !python && "python3 isn't installed", timeout: 30000 }, async () => {
+  const dir = tmp("debug-cli");
+  fs.copyFileSync(path.join(root, "examples/codeflow/shop.py"), path.join(dir, "shop.py"));
+  const port = 21000 + Math.floor(Math.random() * 8000);
+  const p = spawn(process.execPath, [path.join(root, "bin/untangle.js"), "debug", "--no-open", "--port", String(port), "--python", py, "shop.py"], { cwd: dir, stdio: ["ignore", "pipe", "pipe"] });
+  let out = "";
+  p.stdout.on("data", (d) => { out += d; }); p.stderr.on("data", (d) => { out += d; });
+  try {
+    for (let i = 0; i < 100 && !/localhost:\d+\/debug/.test(out); i++) await new Promise((r) => setTimeout(r, 100));
+    assert.match(out, /Recorded \d+ steps in \d+ calls: untangled-runs[/\\]shop-\d{8}-\d{6}\.json/);
+    const url = out.match(/http:\/\/localhost:\d+(\/debug\?file=\S+)/);
+    const file = decodeURIComponent(url[1].split("file=")[1]);
+    const r = await (await fetch(`http://localhost:${url[0].split(":")[2].split("/")[0]}/api/debug?file=${encodeURIComponent(file)}`)).json();
+    assert.equal(r.recordings.length, 1);
+    assert.equal(r.recordings[0].base, "", "its code is in the folder the debugger serves");
+    assert.ok(r.recordings[0].doc.steps.length > 50);
+    const page = await fetch(`http://localhost:${port}/debug?file=${encodeURIComponent(file)}`);
+    assert.equal(page.status, 200);
+    fs.writeFileSync(path.join(dir, "settings.json"), '{"password": "x"}');
+    assert.equal((await fetch(`http://localhost:${port}/api/debug?file=settings.json`)).status, 400, "only recordings");
+    assert.equal((await fetch(`http://localhost:${port}/api/debug?file=..%2Fother.json`)).status, 400, "only inside the folder");
+  } finally {
+    p.kill("SIGINT");
+  }
+});
+
+/* Attaching needs a Python with sys.remote_exec (3.14+), and permission to attach (Linux: kernel.yama.ptrace_scope 0,
+   or root). UNTANGLE_TEST_PY314 names one; otherwise python3.14, or the test Python itself, is tried. */
+const py314 = [process.env.UNTANGLE_TEST_PY314, "python3.14", py].find((p) => p && spawnSync(p, ["-c", "import sys; assert hasattr(sys, 'remote_exec')"]).status === 0);
+test("attach: a running server and its worker processes are recorded from then on, line by line, and detach stops it", { skip: !py314 && "no Python 3.14 (sys.remote_exec) to attach with", timeout: 60000 }, async () => {
+  const dir = tmp("attach"), runs = path.join(dir, "runs");
+  fs.copyFileSync(path.join(root, "test/attach/server.py"), path.join(dir, "server.py"));
+  const port = 23000 + Math.floor(Math.random() * 8000);
+  const server = spawn(py314, ["server.py", String(port), "2"], { cwd: dir, stdio: ["ignore", "pipe", "pipe"] });
+  let log = "";
+  server.stdout.on("data", (d) => { log += d; }); server.stderr.on("data", (d) => { log += d; });
+  const workers = new Set();
+  const get = async (w, p) => { const r = await (await fetch(`http://127.0.0.1:${port + w}/${p}`)).json(); workers.add(r.pid); return r; };
+  const recordings = () => (fs.existsSync(runs) ? fs.readdirSync(runs).filter((f) => f.endsWith(".json")).map((f) => JSON.parse(fs.readFileSync(path.join(runs, f), "utf8"))) : []);
+  try {
+    for (let i = 0; i < 100 && !log.includes("listening"); i++) await new Promise((r) => setTimeout(r, 100));
+    for (let i = 0; i < 50; i++) { try { await get(1, "tea/1"); await get(2, "tea/1"); break; } catch { await new Promise((r) => setTimeout(r, 100)); } }
+    const at = spawnSync(py314, [tracer, "attach", String(server.pid), "--runs", runs, "--children", "--lines", "--service", "shop"], { encoding: "utf8" });
+    assert.equal(at.status, 0, at.stderr + at.stdout);
+    assert.equal((at.stdout.match(/untangled: recording process \d+/g) || []).length, 3, "the parent and its two workers");
+    const a = await get(1, "mug/2"), b = await get(2, "tea/3");
+    assert.notEqual(a.pid, b.pid);
+    for (let i = 0; i < 30 && recordings().length < 2; i++) await new Promise((r) => setTimeout(r, 100));
+    const docs = recordings();
+    assert.deepEqual(docs.map((d) => d.request.path).sort(), ["/mug/2", "/tea/3"], "only what happened after attaching");
+    const mug = docs.find((d) => d.request.path === "/mug/2");
+    assert.equal(mug.service, "shop");
+    assert.equal(mug.root, dir);
+    const calls = new Map(mug.calls.map((c) => [c.id, c]));
+    assert.deepEqual(mug.steps.filter((s) => calls.get(s.c).qualname === "Prices.quote" && s.v && s.v.total).map((s) => s.v.total), ["1800", "1620"], "variables, line by line");
+    const de = spawnSync(py314, [tracer, "detach", String(server.pid), "--children"], { encoding: "utf8" });
+    assert.equal(de.status, 0, de.stderr);
+    await get(1, "tea/1"); await get(2, "tea/1");
+    await new Promise((r) => setTimeout(r, 300));
+    assert.equal(recordings().length, 2, "nothing is recorded after detaching");
+    const again = spawnSync(py314, [tracer, "detach", String(server.pid)], { encoding: "utf8" });
+    assert.match(again.stdout, /wasn't being recorded/);
+  } finally {
+    for (const pid of workers) { try { process.kill(pid, "SIGKILL"); } catch { /* gone */ } }
+    server.kill("SIGKILL");
+  }
+});
+
+/* With Docker running (UNTANGLE_TEST_DOCKER=1): untangled attach --container, on a Python 3.14 container whose code
+   isn't mounted from this folder, so its recordings are copied out. */
+const docker = process.env.UNTANGLE_TEST_DOCKER === "1";
+test("attach --container: a running container is recorded, its recordings copied out, and Ctrl+C detaches", { skip: !docker && "set UNTANGLE_TEST_DOCKER=1 to run it", timeout: 180000 }, async () => {
+  const code = tmp("attach-code"), here = tmp("attach-here"), name = `untangle-attach-${process.pid}`;
+  fs.copyFileSync(path.join(root, "test/attach/server.py"), path.join(code, "server.py"));
+  const port = 24000 + Math.floor(Math.random() * 8000);
+  const run = spawnSync("docker", ["run", "-d", "--name", name, "-p", `127.0.0.1:${port}:${port}`, "-v", `${code}:/srv/shop`, "-w", "/srv/shop",
+    "mirror.gcr.io/library/python:3.14-slim", "sh", "-c", `sed -i 's/127.0.0.1/0.0.0.0/' server.py && exec python server.py ${port}`], { encoding: "utf8" });
+  assert.equal(run.status, 0, run.stderr);
+  const get = async (p) => (await fetch(`http://127.0.0.1:${port}/${p}`)).json();
+  let up;
+  try {
+    for (let i = 0; i < 100; i++) { try { await get("tea/1"); break; } catch { await new Promise((r) => setTimeout(r, 200)); } }
+    up = spawn(process.execPath, [path.join(root, "bin/untangle.js"), "attach", "--container", name, "--no-open", "--port", String(port + 1)], { cwd: here, stdio: ["ignore", "pipe", "pipe"] });
+    let log = "";
+    up.stdout.on("data", (d) => { log += d; }); up.stderr.on("data", (d) => { log += d; });
+    for (let i = 0; i < 100 && !log.includes("/runs"); i++) await new Promise((r) => setTimeout(r, 100));
+    assert.match(log, /recording process 1 \(code in \/srv\/shop\)/);
+    await get("mug/2");
+    let hits = [];
+    for (let i = 0; i < 50 && !hits.length; i++) { await new Promise((r) => setTimeout(r, 200)); hits = (await (await fetch(`http://localhost:${port + 1}/api/runs`)).json()).hits; }
+    assert.deepEqual(hits.map((h) => h.title), ["GET /mug/2"]);
+    const r = await (await fetch(`http://localhost:${port + 1}/api/debug?trace=${hits[0].trace}`)).json();
+    assert.equal(r.recordings[0].doc.root, code, "the root is where the code is on this machine (its bind mount)");
+    assert.ok(r.recordings[0].doc.steps.length > 5);
+    const exited = new Promise((res) => up.on("exit", res));
+    up.kill("SIGINT");
+    await exited;
+    assert.match(log, /stopped recording; it goes on running/);
+    assert.equal((await get("tea/1")).total, 120, "the program goes on running");
+  } finally {
+    if (up && up.exitCode === null) up.kill("SIGKILL");
+    spawnSync("docker", ["rm", "-f", name]);
+  }
+});

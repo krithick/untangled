@@ -1,0 +1,159 @@
+/* The debugger's model: a recording (bin/flowtrace.py) as a list of steps to move through, like a debugger's
+   stops, with the variables and call stack at each. No DOM: public/js/debug.js draws it, and the tests use it.
+
+   A recording made with --lines has steps: { c: call id, l: line, v?: variables that changed (null: deleted),
+   x?: an exception raised here, e?: leaves by an exception, r?: returns (text), p?: a generator or coroutine
+   pausing or returning }. One without (calls only) gets a step where each call starts, with its arguments, and
+   one where it returns, so the debugger still works on every recording, a call at a time. */
+
+export function prepare(doc) {
+  const calls = new Map((doc.calls || []).map((c) => [c.id, c]));
+  let steps = Array.isArray(doc.steps) ? doc.steps : null, sources = doc.sources || {};
+  const callsOnly = !steps;
+  if (callsOnly) ({ steps, sources } = callSteps(doc));
+  const byCall = new Map(), counts = {};
+  steps.forEach((s, i) => {
+    if (!byCall.has(s.c)) byCall.set(s.c, []);
+    byCall.get(s.c).push(i);
+    const c = calls.get(s.c);
+    if (c && isLine(s)) { const f = counts[c.file] || (counts[c.file] = {}); f[s.l] = (f[s.l] || 0) + 1; }
+  });
+  const depth = new Map();
+  const depthOf = (id) => {
+    if (depth.has(id)) return depth.get(id);
+    let d = 0, c = calls.get(id), n = 0;
+    while (c && c.parent != null && n++ < 1000) { d++; c = calls.get(c.parent); }
+    depth.set(id, d);
+    return d;
+  };
+  return { doc, calls, steps, sources, callsOnly, byCall, counts, depthOf };
+}
+
+/* A line about to run (not a raise or a return). */
+export const isLine = (s) => !("x" in s || "e" in s || "r" in s || "p" in s);
+
+/* Steps from calls alone: each call's start (its arguments as the variables) and its end, in time order. */
+function callSteps(doc) {
+  const ev = [], sources = {};
+  const note = (file, line, text) => { if (file && line && text) (sources[file] || (sources[file] = {}))[line] = text; };
+  for (const c of doc.calls || []) {
+    if (c.name === "<script>") continue;
+    ev.push({ t: c.start || 0, o: 1, d: c.id, s: { c: c.id, l: c.line, v: Object.fromEntries((c.args || []).map(([k, v]) => [k, v])) } });
+    ev.push({ t: c.end ?? c.start ?? 0, o: 0, d: -c.id, s: { c: c.id, l: c.returnLine || c.line, ...(c.error ? { e: c.error } : { r: c.returns ?? "None" }) } });
+    note(c.file, c.line, c.defCode);
+    note(c.file, c.returnLine, c.returnCode);
+    note(c.callFile, c.callLine, c.callCode);
+  }
+  // In time order; at the same moment, ends before starts, and an inner call's end before its caller's.
+  ev.sort((a, b) => a.t - b.t || a.o - b.o || a.d - b.d);
+  return { steps: ev.map((e) => e.s), sources };
+}
+
+/* Is call a inside call b (called by it, or deeper)? */
+export function isInside(m, a, b) {
+  let c = m.calls.get(a), n = 0;
+  while (c && c.parent != null && n++ < 1000) { if (c.parent === b) return true; c = m.calls.get(c.parent); }
+  return false;
+}
+
+/* The calls from the step's call up to the outermost: [{ call, line, here }] (line: where each one is now). */
+export function stackAt(m, i) {
+  const s = m.steps[i];
+  if (!s) return [];
+  const out = [];
+  let c = m.calls.get(s.c), line = s.l, n = 0;
+  while (c && n++ < 1000) {
+    out.push({ call: c, line, here: out.length === 0 });
+    line = c.callLine; // where its caller is: the line that called it
+    c = c.parent != null ? m.calls.get(c.parent) : null;
+  }
+  return out;
+}
+
+/* The variables of one call as they are at step i: { vars: {name: text}, changed: Set of names changed by the
+   step before (only for the step's own call) }. */
+export function variablesAt(m, i, callId) {
+  const vars = {}, idx = m.byCall.get(callId) || [];
+  for (const j of idx) {
+    if (j > i) break;
+    for (const [k, v] of Object.entries(m.steps[j].v || {})) { if (v === null) delete vars[k]; else vars[k] = v; }
+  }
+  const s = m.steps[i];
+  const changed = new Set(s && s.c === callId ? Object.keys(s.v || {}).filter((k) => s.v[k] !== null) : []);
+  return { vars, changed };
+}
+
+/* What the step is, besides a line: { kind: "raise" | "leave" | "return" | "pause" | null, text }. */
+export function eventAt(m, i) {
+  const s = m.steps[i];
+  if (!s) return { kind: null };
+  if ("x" in s) return { kind: "raise", text: s.x };
+  if ("e" in s) return { kind: "leave", text: s.e };
+  if ("r" in s) return { kind: "return", text: s.r };
+  if ("p" in s) {
+    const idx = m.byCall.get(s.c) || [];
+    return idx[idx.length - 1] === i ? { kind: "return", text: s.p } : { kind: "pause", text: s.p };
+  }
+  return { kind: null };
+}
+
+/* ---- moving: each returns the index to go to, or null when there's nowhere further (the end) ---- */
+export function stepInto(m, i) { return i + 1 < m.steps.length ? i + 1 : null; }
+export function stepBack(m, i) { return i > 0 ? i - 1 : null; }
+/* The next step in this call or its callers: the calls this line makes run without stopping. */
+export function stepOver(m, i) {
+  const cur = m.steps[i] && m.steps[i].c;
+  for (let j = i + 1; j < m.steps.length; j++) if (!isInside(m, m.steps[j].c, cur)) return j;
+  return null;
+}
+/* The next step outside this call: back in its caller, after it returned. */
+export function stepOut(m, i) {
+  const cur = m.steps[i] && m.steps[i].c;
+  for (let j = i + 1; j < m.steps.length; j++) { const c = m.steps[j].c; if (c !== cur && !isInside(m, c, cur)) return j; }
+  return null;
+}
+/* The next step on a breakpoint ("file:line", file as in the recording), or an exception being raised. */
+export function nextStop(m, i, breakpoints, onErrors = true) {
+  for (let j = i + 1; j < m.steps.length; j++) {
+    const s = m.steps[j], c = m.calls.get(s.c);
+    if (onErrors && "x" in s) return j;
+    if (c && isLine(s) && breakpoints.has(`${c.file}:${s.l}`)) return j;
+  }
+  return null;
+}
+/* The next time a line ran after step i (or the first time, if not after). */
+export function nextRunOf(m, i, file, line) {
+  let first = null;
+  for (let j = 0; j < m.steps.length; j++) {
+    const s = m.steps[j], c = m.calls.get(s.c);
+    if (!c || c.file !== file || s.l !== line || !isLine(s)) continue;
+    if (j > i) return j;
+    if (first === null) first = j;
+  }
+  return first;
+}
+
+/* The outgoing calls (HTTP, gRPC, Kafka, Celery) made while step i's line ran. */
+export function hopsAt(m, i) {
+  const s = m.steps[i];
+  if (!s) return [];
+  return (m.doc.hops || []).filter((h) => (h.step != null ? h.step === i + 1 : m.callsOnly && h.caller === s.c && "v" in s));
+}
+/* Where a hop's own step is (for "go to caller"). */
+export function stepOfHop(m, hop) {
+  if (hop.step != null) return Math.max(0, Math.min(m.steps.length - 1, hop.step - 1));
+  const idx = m.byCall.get(hop.caller);
+  return idx ? idx[0] : 0;
+}
+
+/* A hop as one line: "POST payments:8001/charge → 200", "send task reserve_stock", "Catalog/GetItem (gRPC) → NOT_FOUND". */
+export function hopText(h) {
+  if (h.kind === "celery") return `send task ${String(h.task || "").split(".").pop()} to ${h.queue || "the queue"}`;
+  if (h.kind === "kafka") return `send to Kafka topic ${h.topic}`;
+  const end = h.error ? ` → ${h.error}` : h.status != null ? ` → ${h.status}${h.detail ? ` ${h.detail}` : ""}` : "";
+  if (h.kind === "grpc") return `${String(h.path || "").replace(/^\//, "")} (gRPC)${end}`;
+  return `${h.method || "GET"} ${h.host || ""}${h.path || ""}${end}`;
+}
+
+/* A call as text: "OrderService.reserve(name='tea', qty=2)". */
+export const callText = (c) => (c.name === "<script>" ? "the script's top level" : `${c.qualname || c.name}(${(c.args || []).map(([k, v]) => `${k}=${v}`).join(", ")})`);

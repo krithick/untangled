@@ -42,7 +42,7 @@ server/
   markdown.js Finding and replacing ```mermaid blocks in Markdown files, and the viewer's markers
 bin/
   untangle.js The `untangled` command: argument parsing, then starts local.js (or check, trace, run)
-  flowtrace.py Records a Python program's calls for `untangled run`, whole runs or one request at a time (standard library only)
+  flowtrace.py Records a Python program's calls (and with --lines, every line and its variables) for `untangled run`, whole runs or one request at a time, or attached to a running program (standard library only)
 public/
   index.html  Landing page                  js/landing.js
   signup / login / forgot / reset .html     js/auth.js   (one script, four forms)
@@ -50,6 +50,8 @@ public/
   account.html                              js/account.js
   local.html  File list in local mode       js/local.js
   md.html     Markdown viewer (local mode)  js/md.js
+  runs.html   Recorded requests and methods js/runs.js
+  debug.html  Debugger for a recording      js/debug.js, js/debugmodel.js (the stepping, no DOM)
   editor.html The editor, in four modes     js/editor.js  (the bulk of the project)
   privacy.html, terms.html, 404.html, 500.html, robots.txt
   js/api.js       fetch wrapper shared by the page scripts
@@ -219,7 +221,7 @@ Tests: `test/trace.test.js`; `examples/checkout-trace.json` is a sample.
 
 `untangled run` (bin/untangle.js) starts `python3 bin/flowtrace.py --out run.json --root <cwd> <script | -m module>`, then converts the recording.
 
-- **Recording.** `sys.settrace`, the debugger hook, calls the tracer for every new frame. Only files inside `--root` are recorded: not site-packages, and not the tracer itself. Line events are switched off (`frame.f_trace_lines = False`), so the program runs close to normal speed.
+- **Recording.** `sys.settrace`, the debugger hook, calls the tracer for every new frame. Only files inside `--root` are recorded: not site-packages, and not the tracer itself. Line events are switched off (`frame.f_trace_lines = False`) unless `--lines` is given, and then only for recorded frames.
   - Skipped: module bodies run by imports, class bodies (code without the `CO_OPTIMIZED` flag), and everything they call.
   - Looked through: comprehensions, lambdas and generator expressions.
 - **Exceptions.** A frame's `exception` event records where it was raised (`f_lasti`). If the frame then returns at that same instruction, it didn't catch it, so the call is marked with the error.
@@ -257,6 +259,8 @@ Tests: `test/trace.test.js` (the converter, and a real run of `examples/codeflow
 - **SIGTERM as PID 1:** a container's first process ignores SIGTERM unless it handles it. If the program hasn't installed a handler, the recorder installs one that exits with 0. A server's own handler (uvicorn, celery) replaces it; uvicorn re-raises SIGTERM after shutting down, which then exits cleanly.
 - **Shutdown.** At exit the tracer is switched off in every thread (`settrace_all_threads` on Python 3.12+, and a `stopped` flag), and the frame map is cleared. Otherwise threads that outlive the program, like grpc.aio's, would call it during interpreter teardown, and paused coroutines it holds would keep objects (a gRPC server) alive until then. Only generator and coroutine frames are kept on a request (`req.frames`); other frames are let go of when they return.
 - **Secrets.** `SafeRepr` never shows WSGI environ dicts, and hides dict values under secret-looking keys. Arguments with secret-looking names are hidden too. `SECRET` matches whole words in snake_case or camelCase.
+- **Lines** (`--lines`, `Recorder.step`). Line events are on for recorded frames only, so library code still runs without them. Each line event, raise, and return adds a step to the request: `{c: call id, l: line, v?: {name: value text}}`, where `v` holds only the variables that changed since that call's previous step (`null`: deleted), plus `x` (an exception raised here), `e` (the call leaves by an exception), `r` (returns, with the value) or `p` (a generator or coroutine pausing or returning). `variables()` takes the frame's locals and up to 20 of `self`'s attributes, leaving out dunder names, names that aren't identifiers (pytest's `@py_assert1`), and modules, classes and functions at module level; secret-looking names are `<hidden>`. Values go through `var_text` (reprlib, at most 300 characters, memory addresses removed). The text of each line that ran is kept in `sources` (`{file: {line: text}}`), so a recording can be read without the files. Hops and calls note `step`, the number of steps so far, so the debugger knows which line made them. `--max-steps` (20,000) caps each request (`stepsTruncated`), and line events are switched off for a frame once it's full.
+- **Attaching** (`untangled attach`, `attach_command`, `start_attached`, `stop_attached`). Python 3.14's `sys.remote_exec(pid, script)` runs a script file in another Python process the next time its main thread reaches a safe point. The script loads flowtrace.py as the module `untangled_flowtrace` (reusing it if it's already loaded and attached, so a second attach or a detach finds the same recorder) and calls `start_attached(options)`, which makes a `Recorder` in requests mode, installs the HTTP, Kafka, gRPC and Celery hooks, and sets the tracer in every thread (`threading.settrace` for new ones, `settrace_all_threads` for running ones). It answers through an ack file the attaching side waits for (`attached`, `already`, `error ...`). `detach` calls `stop_attached`, which sets `stopped` and `detached` (so requests in flight aren't written half-way) and switches tracing off in every thread. With `--children` it attaches to every descendant process running the same executable as well (found through `/proc`), which covers prefork and multiprocessing workers. Limits: frames already running when it attaches are never traced (the tracer only sees new calls), and gRPC servers and channels made before it aren't wrapped. `untangled attach --container` copies flowtrace.py into the container and runs the attach there with `docker exec -u <the program's uid:gid>` and the program's own interpreter; the runs folder is mapped to the host through a bind mount, else copied out with `docker cp` every 2 s.
 - **Joining** (`stitchRecordings` in trace.js, called by `server/runs.js`). It groups recordings by trace. A recording whose `parentSpan` is another recording's hop is nested under that hop. The rest are roots: a request root is drawn as Client → service. A hop to a host with no recording goes to a participant named after the host. File paths are rewritten relative to the services' common folder. Single runs and joined runs share `callNode()` and `emitSequence()`.
 
 ### `untangled up` and the Recorded page
@@ -268,6 +272,15 @@ Tests: `test/trace.test.js` (the converter, and a real run of `examples/codeflow
   - **Requests** come from `summarizeRecordings` in trace.js: one entry per trace, titled after its root recording (`hitTitle`, shared with the diagrams), services in the order they were reached.
   - **Methods** are grouped by service, qualname, file and line. `GET /api/runs/calls?key=` lists each call of one.
   - **Opening** (`POST /api/runs/open`, `writeDiagram`) draws a trace with `stitchRecordings`, or one call with `opts.focus = { span, call }`, writes it to `<runs>/diagrams/` and returns its path, so the editor opens it like any file, with the code view. A focused diagram starts at that call, from the participant of the call that made it, and follows its hops into other services. The recordings folder is left out of the file list (`listDiagramFiles(root, skip)`).
+
+### The debugger (`/debug`, `public/js/debug.js`, `public/js/debugmodel.js`)
+
+- **Opening.** `GET /api/debug?file=<recording.json>` (a code-trace file inside the served folder, else 400) or `?trace=<id>` (every recording of that trace in the runs folder, oldest first) returns `{name, recordings: [{doc, base}]}`, where `base` is the recording's root relative to the served folder, for `/api/source`. `untangled debug` records with `--lines` and opens `/debug?file=`; the Recorded page links each request to `/debug?trace=` (and each method call adds `&span=&call=`).
+- **The model** (`debugmodel.js`, no DOM). `prepare(doc)` indexes steps by call. A recording without steps (calls only) gets two synthetic steps per call, its start (arguments as variables) and its end, in time order. Variables at step i are rebuilt by replaying that call's diffs up to i; the stack is the call chain, each caller at its `callLine`. Step over is the next step not inside the current call; step out is the next step outside it; continue is the next breakpoint (`file:line`) or raise. `hopsAt` finds the hops a line made through their `step`.
+- **Across services.** Step into on a line with a hop opens the recording whose `parentSpan` is that hop, pushing the current place on a trail; step out (or back) at the edge of a recording pops it.
+- **Code.** The source pane loads the file through `/api/source`, falling back to the recorded `sources`, highlights it with a small tokenizer that carries triple-quoted strings across lines, and shows how many times each line ran. Breakpoints are per recording root and file.
+
+Tests: `test/debug.test.js` checks a `--lines` recording of `examples/codeflow/shop.py` (variables, raises, returns), the model's stepping on it and on a calls-only recording, and `untangled debug` end to end with the API's path checks. When a Python with `sys.remote_exec` is available (3.14; CI installs it and sets `ptrace_scope` to 0), it attaches to `test/attach/server.py` with forked workers, sends requests, checks the recordings and detaches while the server keeps running. With `UNTANGLE_TEST_DOCKER=1` it does the same with `untangled attach --container` in a python:3.14 container. `test/e2e/smoke.cjs` opens the debugger from the Recorded page and steps across two services.
 
 Tests: `test/runs.test.js`.
 - It joins hand-made recordings.
