@@ -29,6 +29,7 @@ const SERVES = /uvicorn\.run|\.run\(|serve_forever|wait_for_termination|run_fore
 const ASGI_APP = /^(\w+)\s*(?::\s*\w+\s*)?=\s*(?:fastapi\.)?(FastAPI|Starlette)\(/m;
 const FLASK_APP = /^(\w+)\s*=\s*(?:flask\.)?Flask\(/m;
 const PY = /^(?:.*[\\/])?(?:python(?:\d+(?:\.\d+)*)?|py)(?:\.exe)?$/i;
+const UWSGI = /^(?:.*[\\/])?uwsgi(?:\.exe)?$/i;
 // Programs that aren't Python, so there is nothing to record (anything else is run as `python -m <name>`).
 const NOT_PYTHON = new Set(["node", "npm", "npx", "yarn", "pnpm", "bun", "deno", "go", "java", "ruby", "rails", "bundle", "php", "dotnet",
   "cargo", "docker", "docker-compose", "make", "sh", "bash", "zsh", "nginx", "redis-server", "postgres", "mongod", "kafka-server-start", "envoy"]);
@@ -67,6 +68,7 @@ export function recorderArgs(run) {
     args = tokens.slice(i);
     if (!args.length) throw new Error(`"${run}" doesn't say what to run`);
   } else if (/\.py$/i.test(tokens[0])) args = tokens;
+  else if (UWSGI.test(tokens[0])) args = tokens; // a server in C: flowtrace.py starts it with the recorder loaded in it
   else if (/^[A-Za-z_][\w.-]*$/.test(tokens[0]) && !NOT_PYTHON.has(tokens[0].toLowerCase())) args = ["-m", MODULES[tokens[0]] || tokens[0].replace(/-/g, "_"), ...tokens.slice(1)]; // uvicorn, gunicorn, flask, celery...
   else throw new Error(`"${tokens[0]}" isn't a Python program, so it can't be recorded`);
   const before = args.length;
@@ -78,7 +80,8 @@ export function recorderArgs(run) {
     notes.push("--noreload added: Django's reloader runs the server in a new process, which isn't recorded");
   }
   const w = args.findIndex((a) => a === "--workers" || a === "-w");
-  if (w >= 0 && Number(args[w + 1]) > 1) notes.push("several workers: each is a separate process, and only some may be recorded; use one while recording");
+  // (uWSGI's workers are forked once the recorder is loaded in it, so all of them are recorded)
+  if (w >= 0 && Number(args[w + 1]) > 1 && !UWSGI.test(args[0])) notes.push("several workers: each is a separate process, and only some may be recorded; use one while recording");
   return { args, env, notes };
 }
 

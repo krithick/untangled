@@ -51,7 +51,7 @@ async function pythonFor(given) {
 /* Stop early when the script to run isn't there, and say what could be run instead: the services untangled up
    would find (a FastAPI or Flask app, a Procfile, manage.py, a main.py...), and the tests. */
 async function checkTarget(cmd, rest) {
-  if (rest[0] === "-m" || fs.existsSync(rest[0])) return;
+  if (rest[0] === "-m" || fs.existsSync(rest[0]) || (cmd === "run" && /^(?:.*[\\/])?uwsgi(?:\.exe)?$/i.test(rest[0]))) return; // uWSGI: started with the recorder in it
   const lines = [`There's no ${rest[0]} in ${process.cwd()}.`];
   const ideas = [];
   try {
@@ -234,7 +234,7 @@ if (args[0] === "run") {
   }
   if (!rest.length || rest[0] === "--help" || rest[0] === "-h") {
     console.log(`untangled run [-o diagram.mmd] [--python python3] [--max-calls 3000] <script.py | -m module> [args...]
-untangled run --requests [--service name] [--runs untangled-runs] <server.py | -m module> [args...]
+untangled run --requests [--service name] [--runs untangled-runs] <server.py | -m module | uwsgi> [args...]
 
 Runs a Python program and records which of its functions call which: arguments, return values,
 exceptions and the line of code for each step, and every line your functions run with their local variables
@@ -244,7 +244,8 @@ and is kept in untangled-runs/ for untangled debug. Only code inside the current
 --requests is for servers (FastAPI and other ASGI apps, Flask, Django and other WSGI apps, http.server, gRPC
 servers, Kafka consumers): each incoming request, gRPC call or message is recorded on its own, in every thread.
 Start each of your services this way with the same --runs folder; calls between them carry a traceparent
-header, so \`untangled runs\` can follow one API hit through all of them.
+header, so \`untangled runs\` can follow one API hit through all of them. uWSGI, a server written in C, is
+started with the recorder loaded in it, in every worker: untangled run --requests uwsgi --http :8000 --wsgi-file app.py
 Stop a server with Ctrl+C. Secrets (password, token, api_key... arguments and dict keys) are never recorded.
 
 Examples:

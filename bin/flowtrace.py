@@ -234,6 +234,7 @@ class Request:
         self.close = None                 # how it closed: {code, by: "client" | "server", reason?}
         self.protocol = None              # its subprotocol, as accepted ("graphql-transport-ws")
         self.sse = None                   # asgi: answered with server-sent events: {events: [{t, m}], eventCount}
+        self.c_stream = None              # wsgi under a server in C (uWSGI): what c_stream_frame has seen of the body
 
     def ws_message(self, direction, msg):
         """A WebSocket message received (websocket.receive) or sent (websocket.send)."""
@@ -297,6 +298,7 @@ class Recorder:
         self.max_steps = max_steps
         self.asgi_codes = {}  # code of the ASGI servers' receive and send -> "receive" or "send"; WSGI's start_response and write
         self.wsgi_writers = {}  # id(the object a WSGI server's write belongs to) -> (that object, its request)
+        self.c_streams = {}     # thread id -> the WSGI request whose streamed body a server in C (uWSGI) is sending
         self.main_file = os.path.realpath(main_file) if main_file else None
         self.service = service
         self.requests = requests
@@ -461,8 +463,92 @@ class Recorder:
             code = getattr(getattr(fn, "__func__", fn), "__code__", None)
             if code is not None and code not in self.asgi_codes:
                 self.asgi_codes[code] = "start_response"
+            elif code is None and callable(fn) and not getattr(fn, "_untangle_wrapped", False):
+                set_local(frame, "start_response", self.c_start_response(req, fn))  # a server in C (uWSGI): nothing to trace
         except Exception:
             pass
+
+    def c_start_response(self, req, start_response):
+        """In place of a start_response written in C (uWSGI's), which the tracer can't see: notes the status and
+        headers, and taps the write it gives back."""
+        rec = self
+
+        def wrapped(status, headers, exc_info=None):
+            write = start_response(status, headers, exc_info) if exc_info is not None else start_response(status, headers)
+            rec.wsgi_response(req, status, headers)
+
+            def tapped_write(data):
+                if req.bodies is not None and req.bodies[1] is not None and isinstance(data, (bytes, bytearray)):
+                    req.sent_part(bytes(data))
+                    req.bodies[1].add(bytes(data))
+                return write(data)
+            return tapped_write
+        wrapped._untangle_wrapped = True
+        return wrapped
+
+    def c_stream_frame(self, req, frame, inner):
+        """A frame a server in C called directly while sending req's streamed body: the iterable's __next__ (a
+        generator resuming, Werkzeug's ClosingIterator), what that calls through C (Django's map(make_bytes, ...)),
+        or close(). The bytes they return are the chunks it sends; a chunk passed on unchanged by a frame given the
+        last one is counted once. The stream ends when the iterable is used up (a generator returning, StopIteration),
+        and the client went away when it is closed (GeneratorExit, close()) before that: uWSGI stops when a write
+        fails, so the events in the last chunk, the one it couldn't send, never went out."""
+        state = req.c_stream
+        passing = any(v is state["last"] for v in frame.f_locals.values()) if state["last"] is not None else False
+
+        def local(f, event, arg):
+            nonlocal inner
+            if inner is not None:
+                inner = inner(f, event, arg)
+            if req.done:
+                return None
+            if event == "exception":
+                if issubclass(arg[0], StopIteration):
+                    state["used_up"] = True
+                elif issubclass(arg[0], GeneratorExit) and not state["used_up"]:
+                    self.c_stream_gone(req)
+                elif not issubclass(arg[0], AWAIT_MACHINERY):
+                    state["raised"] = True
+            elif event == "return":
+                if f.f_code.co_name == "close":
+                    if not state["used_up"]:
+                        self.c_stream_gone(req)
+                    self.end_c_stream(req)
+                elif isinstance(arg, (bytes, bytearray)) and arg:
+                    if not (passing and state["counted"] is not None and (arg is state["counted"] or bytes(arg) == state["counted"])):
+                        state["counted"] = bytes(arg)
+                        state["kept"] = (req.sse.get("eventCount", 0), len(req.sse.get("events") or [])) if req.sse is not None else None
+                        req.sent_part(bytes(arg))
+                        if req.bodies is not None and req.bodies[1] is not None:
+                            req.bodies[1].add(bytes(arg))
+                    state["last"] = arg
+                elif arg is not None:
+                    state["last"] = arg  # a str a later frame turns into bytes
+                elif f.f_code.co_flags & 0x20 and (state["raised"] or req.disconnected or getattr(f, "f_lasti", -1) >= 0):
+                    state["used_up"] = state["used_up"] or not (state["raised"] or req.disconnected)  # a generator that returned
+                    self.end_c_stream(req)
+                if state["used_up"]:
+                    self.end_c_stream(req)
+            return local
+        return local
+
+    @staticmethod
+    def c_stream_gone(req):
+        """The client went away while uWSGI was sending req's body: the events in the chunk it failed to send never went out."""
+        if req.disconnected:
+            return
+        req.disconnected = True
+        kept = req.c_stream.get("kept")
+        if kept is not None and req.sse is not None and req.sse.get("eventCount", 0) > kept[0]:
+            req.sse["eventCount"] = kept[0]
+            del req.sse["events"][kept[1]:]
+
+    def end_c_stream(self, req):
+        if self.c_streams.get(threading.get_ident()) is req:
+            del self.c_streams[threading.get_ident()]
+        if req.streaming:
+            req.streaming = False
+            self.finish(req)
 
     def wsgi_started(self, frame):
         req = CURRENT.get()
@@ -472,13 +558,7 @@ class Recorder:
             loc = frame.f_locals
             status = next((v for v in loc.values() if isinstance(v, str) and re.match(r"^\d{3}\b", v)), None)
             headers = next((v for v in loc.values() if isinstance(v, list) and all(isinstance(p, tuple) and len(p) == 2 for p in v)), [])
-            if status:
-                req.status = int(status[:3])
-            if req.headers is not None:
-                req.headers[1] = header_pairs(headers)
-            if req.bodies is not None:
-                h = {str(k).lower(): str(v) for k, v in headers}
-                req.bodies[1] = response_tap(req, h.get("content-type", ""), h.get("content-encoding"))
+            self.wsgi_response(req, status, headers)
         except Exception:
             pass
         if req.bodies is None:
@@ -490,6 +570,20 @@ class Recorder:
             return returned
         frame.f_trace_lines = False
         return returned
+
+    @staticmethod
+    def wsgi_response(req, status, headers):
+        """start_response's status ("201 Created") and headers: the response's, and its body's tap."""
+        try:
+            if isinstance(status, str) and re.match(r"^\d{3}\b", status):
+                req.status = int(status[:3])
+            if req.headers is not None:
+                req.headers[1] = header_pairs(headers)
+            if req.bodies is not None:
+                h = {str(k).lower(): str(v) for k, v in headers}
+                req.bodies[1] = response_tap(req, h.get("content-type", ""), h.get("content-encoding"))
+        except Exception:
+            pass
 
     def wsgi_writer(self, req, write):
         """Notes a WSGI server's write (wsgiref, gunicorn, waitress: a method; Werkzeug: a function using its handler,
@@ -540,10 +634,15 @@ class Recorder:
         (which sends it, wsgi_write) returns. A generator app calls start_response only once it is iterated, so its
         write may be noted later. False when a server in C (uWSGI) called the app: nothing in Python sends the body."""
         parent = frame.f_back if frame is not None else None
-        if parent is None:
-            if req.bodies is not None and req.bodies[1] is not None:
-                req.bodies[1].note = "<streamed>"
-            return False
+        if parent is None:  # a server in C (uWSGI) called the app, and will pull the chunks itself (c_stream_frame)
+            tid = threading.get_ident()
+            old = self.c_streams.get(tid)
+            if old is not None and old is not req:
+                self.end_c_stream(old)
+            req.streaming = True
+            req.c_stream = {"last": None, "counted": None, "used_up": False, "raised": False}
+            self.c_streams[tid] = req
+            return True
         req.streaming = True
         prev = parent.f_trace
         if prev is None:
@@ -615,7 +714,15 @@ class Recorder:
     # ---- the trace functions ----
     def tracer(self, frame, event, arg):
         """Global trace function: Python calls it for every new frame, and again each time a generator or
-        coroutine resumes (event "call")."""
+        coroutine resumes (event "call"). While a server in C (uWSGI) is sending a streamed WSGI body, the frames
+        it calls directly (no Python frame below them) are watched for the chunks they hand it (c_stream_frame)."""
+        if self.c_streams and frame.f_back is None and event == "call":
+            req = self.c_streams.get(threading.get_ident())
+            if req is not None:
+                return self.c_stream_frame(req, frame, self._tracer(frame, event, arg))
+        return self._tracer(frame, event, arg)
+
+    def _tracer(self, frame, event, arg):
         if event != "call" or self.stopped:
             return None
         known = self.frames.get(frame)
@@ -700,7 +807,7 @@ class Recorder:
         rec = {
             "id": next(req.ids),
             "parent": parent["id"] if isinstance(parent, dict) else None,
-            "module": frame.f_globals.get("__name__", "?"),
+            "module": module_name(frame),
             "cls": cls,
             "name": "<script>" if is_main else code.co_name,
             "qualname": qualname,
@@ -1609,7 +1716,8 @@ class TeeReader:
         return self._keep(self._inner.read(*args))
 
     def read1(self, *args):
-        return self._keep(self._inner.read1(*args))
+        read1 = getattr(self._inner, "read1", None)
+        return self._keep(read1(*args) if read1 is not None else self._inner.read(*args))
 
     def readline(self, *args):
         return self._keep(self._inner.readline(*args))
@@ -1621,7 +1729,13 @@ class TeeReader:
         return lines
 
     def readinto(self, b):
-        n = self._inner.readinto(b)
+        """Also for a stream without readinto of its own (uWSGI's input): what read gives, copied in."""
+        if hasattr(self._inner, "readinto"):
+            n = self._inner.readinto(b)
+        else:
+            data = self._inner.read(len(b))
+            n = len(data)
+            memoryview(b)[:n] = data
         if n:
             self._keep(memoryview(b)[:n])
         return n
@@ -1692,6 +1806,24 @@ def watch_handler(handler, req):
             handler.wfile = TeeWriter(handler.wfile, req)
     except Exception:
         pass
+
+
+def module_name(frame):
+    """A frame's module; for a file uWSGI loaded with --wsgi-file (named "uwsgi_file_<its path>"), the file's name."""
+    name = frame.f_globals.get("__name__", "?")
+    if isinstance(name, str) and name.startswith("uwsgi_file_"):
+        return os.path.splitext(os.path.basename(frame.f_code.co_filename))[0] or name
+    return name
+
+
+def set_local(frame, name, value):
+    """Changes a variable of a running frame: write-through on Python 3.13+ (PEP 667); before, the dict copy is
+    written back with PyFrame_LocalsToFast."""
+    locs = frame.f_locals
+    locs[name] = value
+    if sys.version_info < (3, 13):
+        import ctypes
+        ctypes.pythonapi.PyFrame_LocalsToFast(ctypes.py_object(frame), ctypes.c_int(0))
 
 
 def response_tap(req, content_type, encoding):
@@ -3781,6 +3913,8 @@ def start_attached(o):
         def save(req):
             doc = rec.to_doc(req, command)
             write_json(os.path.join(runs, "%s-%s-%s.json" % (doc["trace"], re.sub(r"[^\w.-]+", "-", service), req.span)), doc)
+            if o.get("log"):
+                sys.stderr.write("untangled: recorded %s %s (%d calls)\n" % (req.method or "?", req.path or "", len(req.calls)))
 
         rec = Recorder(root, o.get("max_calls") or 3000, None, service, True, save, bool(o.get("lines")), o.get("max_steps") or 20000)
         rec.host_root = o.get("host_root")
@@ -3793,11 +3927,52 @@ def start_attached(o):
         install_sql_hooks(rec)
         install_redis_hooks(rec)
         threading.settrace(rec.tracer)              # threads started from now on
-        threading.settrace_all_threads(rec.tracer)  # and every thread already running (calls they make from now on)
+        if hasattr(threading, "settrace_all_threads"):
+            threading.settrace_all_threads(rec.tracer)  # and every thread already running (calls they make from now on)
+        else:  # before 3.12 (started inside uWSGI, in its main thread)
+            sys.settrace(rec.tracer)
+        uw = sys.modules.get("uwsgi")
+        if uw is not None and getattr(uw, "cores", 1) > 1:
+            watch_c_threads(rec, uw.cores)
         ATTACHED = rec
         _ack(o.get("ack"), "attached %s %s" % (os.getpid(), root))
     except BaseException as e:
         _ack(o.get("ack"), "error %s: %s" % (type(e).__name__, e))
+
+
+def watch_c_threads(rec, threads):
+    """uWSGI's --threads: a worker's other threads are started in C after the recorder was (in each worker, after the
+    fork), so threading.settrace never reaches them. sys.monitoring (3.12+) sees the first Python call in each: the
+    recorder's tracer is put on that thread then, from that call (the app uWSGI calls) on, until every thread has it."""
+    mon = getattr(sys, "monitoring", None)
+    tool = next((t for t in (4, 3, 2) if mon is not None and mon.get_tool(t) is None), None)
+    if tool is None:
+        sys.stderr.write("untangled: with uWSGI's --threads, only the requests each worker serves in its main thread are recorded%s\n"
+                         % (" before Python 3.12" if mon is None else " (sys.monitoring has no free tool id)"))
+        return
+    lock, traced = threading.Lock(), [0]
+
+    def started(code, offset):
+        if sys.gettrace() is not None or rec.stopped:
+            return None
+        frame = sys._getframe(1)
+        if frame.f_back is not None:  # called from Python: not where a C server comes in
+            return mon.DISABLE
+        sys.settrace(rec.tracer)
+        local = rec.tracer(frame, "call", None)
+        if local is not None:
+            frame.f_trace = local
+        with lock:
+            traced[0] += 1
+            if traced[0] >= threads - 1:  # the worker's main thread has it already
+                mon.set_events(tool, 0)
+                mon.register_callback(tool, mon.events.PY_START, None)
+                mon.free_tool_id(tool)
+        return None
+
+    mon.use_tool_id(tool, "untangled")
+    mon.register_callback(tool, mon.events.PY_START, started)
+    mon.set_events(tool, mon.events.PY_START)
 
 
 def stop_attached(o):
@@ -3861,6 +4036,42 @@ def python_children(pid):
         return [c for c in found if os.path.exists("/proc/%d/exe" % c) and os.readlink("/proc/%d/exe" % c) == exe]
     except OSError:
         return []
+
+
+def is_uwsgi(target):
+    return bool(target) and re.sub(r"\.exe$", "", os.path.basename(target).lower()) == "uwsgi"
+
+
+def run_uwsgi(opts):
+    """uWSGI is a server written in C that embeds Python, so it can't run under the recorder, and Python 3.14's
+    sys.remote_exec can't attach to it either. It is started with the recorder loaded in it instead: a small module
+    that loads this file and calls start_attached, which uWSGI imports (--import) before it loads the app and forks
+    its workers, so every worker records. This process becomes uWSGI (exec), so Ctrl+C and signals reach it."""
+    import shutil
+    import sysconfig
+    import tempfile
+    exe = opts.target if os.path.dirname(opts.target) else next(
+        (p for p in (os.path.join(d, opts.target) for d in (os.path.dirname(sys.executable), sysconfig.get_path("scripts")))
+         if os.path.isfile(p) and os.access(p, os.X_OK)), None) or shutil.which(opts.target)
+    if not exe:
+        sys.stderr.write("untangled: couldn't find uwsgi next to %s or on the PATH. Install it in the Python your app uses "
+                         "(pip install uwsgi), or give its path.\n" % sys.executable)
+        return 1
+    root = os.path.abspath(opts.root)
+    o = {"runs": os.path.abspath(opts.runs), "service": opts.service, "root": root, "host_root": opts.host_root, "lines": opts.lines,
+         "max_steps": opts.max_steps, "max_calls": opts.max_calls, "log": True}
+    tmp = tempfile.mkdtemp(prefix="untangled-uwsgi-")
+    with open(os.path.join(tmp, "untangled_uwsgi.py"), "w") as f:
+        f.write("import importlib.util, sys\n"
+                "spec = importlib.util.spec_from_file_location('untangled_flowtrace', %r)\n"
+                "m = importlib.util.module_from_spec(spec)\n"
+                "sys.modules['untangled_flowtrace'] = m\n"
+                "spec.loader.exec_module(m)\n"
+                "m.start_attached(%r)\n" % (THIS, o))
+    sys.stderr.write("untangled: recording uWSGI's requests into %s\n" % o["runs"])
+    sys.stderr.flush()
+    sys.stdout.flush()
+    os.execv(exe, [exe] + opts.args + ["--pythonpath", tmp, "--import", "untangled_uwsgi"])
 
 
 def attach_one(what, pid, opts):
@@ -3970,10 +4181,14 @@ def main(argv):
         opts.target, opts.args = None, passthrough
     if not opts.module and not opts.target:
         p.error("give a script to run, or -m module")
+    if not opts.module and is_uwsgi(opts.target) and not opts.requests:
+        p.error("uWSGI is a server: record its requests with --requests --runs DIR")
     if opts.requests and not opts.runs:
         p.error("--requests needs --runs DIR")
     if not opts.requests and not opts.out:
         p.error("give --out FILE")
+    if not opts.module and is_uwsgi(opts.target):
+        return run_uwsgi(opts)
 
     if opts.module:
         args = opts.args

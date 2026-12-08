@@ -1,12 +1,16 @@
 """Test fixture: the same small API as a plain WSGI app, a Flask app or a Django app, served by wsgiref.
-    python3 serve.py plain|flask|django PORT"""
+    python3 serve.py plain|flask|django PORT
+Or by uWSGI, which imports it as the app (`application`), the kind from WSGI_KIND:
+    WSGI_KIND=flask uwsgi --http 127.0.0.1:PORT --wsgi-file serve.py"""
 import itertools
 import json
+import os
 import sys
 import time
 from wsgiref.simple_server import WSGIRequestHandler, make_server
 
-KIND, PORT = sys.argv[1], int(sys.argv[2])
+MAIN = __name__ == "__main__"
+KIND = sys.argv[1] if MAIN else os.environ.get("WSGI_KIND", "plain")
 
 
 def sign_in(user, password):
@@ -116,7 +120,8 @@ class Quiet(WSGIRequestHandler):
         pass
 
 
-app = {"plain": lambda: plain_app, "flask": flask_app, "django": django_app}[KIND]()
-server = make_server("127.0.0.1", PORT, app, handler_class=Quiet)
-print("listening", flush=True)
-server.serve_forever()
+application = {"plain": lambda: plain_app, "flask": flask_app, "django": django_app}[KIND]()
+if MAIN:
+    server = make_server("127.0.0.1", int(sys.argv[2]), application, handler_class=Quiet)
+    print("listening", flush=True)
+    server.serve_forever()

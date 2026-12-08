@@ -23,6 +23,10 @@ test("a service's run command becomes the recorder's arguments", () => {
   const dj = recorderArgs("python manage.py runserver 8000");
   assert.deepEqual(dj.args, ["manage.py", "runserver", "8000", "--noreload"]);
   assert.match(recorderArgs("gunicorn app:app --workers 4").notes[0], /several workers/);
+  const uw = recorderArgs("uwsgi --http :8000 --wsgi-file app.py --workers 4");
+  assert.deepEqual(uw, { args: ["uwsgi", "--http", ":8000", "--wsgi-file", "app.py", "--workers", "4"], env: {}, notes: [] },
+    "uWSGI (in C) is handed to the recorder as it is, which starts it with the recorder loaded in it; its workers are all recorded");
+  assert.deepEqual(recorderArgs("/srv/venv/bin/uwsgi --ini app.ini").args, ["/srv/venv/bin/uwsgi", "--ini", "app.ini"]);
   assert.deepEqual(recorderArgs("grpc-gateway --x").args.slice(0, 2), ["-m", "grpc_gateway"]);
   assert.throws(() => recorderArgs("node server.js"), /isn't a Python program/);
   assert.throws(() => recorderArgs(""), /empty/);
