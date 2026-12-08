@@ -163,13 +163,17 @@ const headersHtml = (title, list) => (Array.isArray(list) && list.length
   ? `<details class="hdrs"><summary>${esc(title)} (${list.length})</summary><table>${list.map((p) => `<tr><th>${esc(p[0])}</th><td>${esc(p[1])}</td></tr>`).join("")}</table></details>` : "");
 const bodiesHtml = (h, grpc = h.kind === "grpc") => { const hd = grpc ? "metadata" : "headers", bd = grpc ? "message" : "body";
   return headersHtml(`Request ${hd}`, h.requestHeaders) + (h.requestBody ? `<small>Request ${bd}</small><pre class="body">${esc(pretty(h.requestBody))}</pre>` : "")
-    + headersHtml(`Response ${hd}`, h.responseHeaders) + (h.responseBody ? `<small>Response ${bd}${streamText(h)}</small><pre class="body">${esc(pretty(h.responseBody))}</pre>` : "")
-    + (h.disconnected ? `<small class="err">The client went away before the response was finished.</small>` : "") + wsHtml(h); };
+    + headersHtml(`Response ${hd}`, h.responseHeaders) + (h.responseBody && !(h.events && h.events.length) ? `<small>Response ${bd}${streamText(h)}</small><pre class="body">${esc(pretty(h.responseBody))}</pre>` : "")
+    + (h.disconnected ? `<small class="err">The client went away before the response was finished.</small>` : "") + wsHtml(h) + eventsHtml(h); };
 /* A WebSocket connection's messages, in order: → received, ← sent, with when; and how it closed. */
 const wsHtml = (h) => (h.method !== "WS" ? "" : `<small>Messages (${h.messageCount ?? (h.messages || []).length}${(h.messages || []).length < (h.messageCount || 0) ? `, the first ${h.messages.length} kept` : ""})</small>`
   + (h.messages || []).map((m) => `<pre class="body">${m.d === "in" ? "→ received" : "← sent"} at ${esc(Math.round(m.t))} ms\n${esc(pretty(m.m))}</pre>`).join("")
   + (h.close ? `<small>Closed ${esc(h.close.code)}${h.close.by ? ` by the ${esc(h.close.by)}` : " (the connection was lost)"}${h.close.reason ? `: ${esc(h.close.reason)}` : ""}</small>` : "")
   + (h.open ? `<small>Still open when the recording ended.</small>` : ""));
+/* Server-sent events an outgoing call read, each with when, and how the stream ended. */
+const eventsHtml = (h) => (!Array.isArray(h.events) ? "" : `<small>Events (${h.eventCount ?? h.events.length}${h.events.length < (h.eventCount || 0) ? `, the first ${h.events.length} kept` : ""})</small>`
+  + h.events.map((e) => `<pre class="body">→ event at ${esc(Math.round(e.t))} ms\n${esc(pretty(e.m))}</pre>`).join("")
+  + (h.ended ? `<small>${h.ended === "server" ? "The server ended the stream" : "This program stopped reading"}${h.end != null && h.at != null ? ` after ${esc(took(h))}` : ""}.</small>` : h.open ? `<small>Still being read when the recording ended.</small>` : ""));
 /* A streamed response: " · streamed in 8 parts, the first after 12 ms". */
 const streamText = (h) => (h.responseParts > 1 ? ` · streamed in ${h.responseParts} parts${h.firstPartMs != null ? `, the first after ${h.firstPartMs < 1000 ? `${h.firstPartMs} ms` : `${(h.firstPartMs / 1000).toFixed(2)} s`}` : ""}` : "");
 const hasHttpDetail = (h) => !!(h.requestBody || h.responseBody || h.requestHeaders || h.responseHeaders || h.messages || h.payload || (h.headers && h.kind === "kafka") || (h.kind === "celery" && h.args));

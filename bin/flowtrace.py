@@ -101,8 +101,14 @@ SECRET = _Secret()
 
 
 class SafeRepr(reprlib.Repr):
-    """reprlib with dict values under secret-looking keys hidden, and WSGI environ dicts (which hold the
-    server's environment variables) never shown."""
+    """reprlib with dict values under secret-looking keys hidden, the same in text that holds JSON or a form
+    ('{"token": "..."}', "password=..."), and WSGI environ dicts (which hold the server's environment variables)
+    never shown."""
+
+    def repr_str(self, x, level):
+        if (":" in x and '"' in x) or "=" in x:
+            x = hide_in_text(x[:5000])
+        return super().repr_str(x, level)
 
     def repr_dict(self, obj, level):
         if "REQUEST_METHOD" in obj and "wsgi.version" in obj:
@@ -1230,7 +1236,11 @@ def ws_failed(pending, error):
 
 
 def finish_ws(hop):
-    """When the recording is saved: how a connection closed that nobody saw closing, or that it is still open."""
+    """When the recording is saved: how a connection closed that nobody saw closing, or that it is still open; and an
+    event stream still being read."""
+    sse = hop.pop("_sse", None)
+    if sse is not None and not sse.done:
+        hop["open"] = True
     tap = hop.pop("_ws", None)
     if tap is not None:
         tap.check(final=True)
@@ -1238,29 +1248,141 @@ def finish_ws(hop):
             hop["open"] = True
 
 
+def sse_event(block):
+    """One server-sent event (its lines, up to a blank line): its data (parsed when it is JSON, secrets hidden), or
+    {"event", "id", "data"} when it has more than data; None when it is only comments (a keep-alive)."""
+    ev, data = {}, []
+    for ln in block.splitlines():
+        if not ln or ln.startswith(":"):
+            continue
+        name, _, value = ln.partition(":")
+        value = value[1:] if value.startswith(" ") else value
+        if name == "data":
+            data.append(value)
+        elif name in ("event", "id", "retry"):
+            ev[name] = value
+    if not data and not ev:
+        return None
+    d = "\n".join(data)
+    try:
+        d = hide_secrets(json.loads(d)) if d[:1] in ("{", "[") else hide_in_text(d)
+    except ValueError:
+        d = hide_in_text(d)
+    return d if not ev else dict(ev, data=d)
+
+
+def is_event_stream(content_type):
+    return str(content_type or "").split(";")[0].strip().lower() == "text/event-stream"
+
+
+_EVENT_END = re.compile(rb"\r?\n\r?\n")
+
+
+class EventTap(BodyTap):
+    """The response tap of an outgoing call answered with server-sent events (text/event-stream). Besides the body,
+    each event as the program reads it goes to hop["events"] ({t: ms since the recording started, m: text}, at most
+    MAX_WS_MESSAGES, eventCount counting all), and the hop lasts until the stream ends: "ended" is "server" (it
+    finished the stream) or "client" (this program stopped reading or closed it), with "end" then; the time to the
+    response's headers is "headersMs". One still being read when the recording is saved is marked "open"."""
+    __slots__ = ("req", "hop", "rest", "inflate", "done", "last")
+
+    def __init__(self, pending, kind=None, encoding=None):
+        BodyTap.__init__(self, kind, encoding)
+        self.req, self.hop = pending
+        self.rest, self.done, self.last = b"", False, None
+        enc = str(encoding or "").lower().strip()
+        self.inflate = zlib.decompressobj(31 if "gzip" in enc else 15) if enc in ("gzip", "x-gzip", "deflate") else None
+        hop = self.hop
+        if "end" in hop:
+            hop["headersMs"] = round(hop.pop("end") - hop["at"], 3)
+        hop.update(events=[], eventCount=0)
+        hop["_sse"] = self
+
+    def add(self, data):
+        BodyTap.add(self, data)
+        if self.done or self.req.done or not data:
+            return
+        try:
+            data = data.encode("utf-8", "replace") if isinstance(data, str) else bytes(data)
+            if self.inflate is not None:
+                data = self.inflate.decompress(data)
+            self.rest += data
+            self.last = time.perf_counter()
+            while True:
+                m = _EVENT_END.search(self.rest)
+                if not m:
+                    break
+                block, self.rest = self.rest[:m.start()], self.rest[m.end():]
+                self._event(block)
+            if len(self.rest) > MAX_BODY_BYTES:  # an event that never ends: don't keep growing
+                self.rest = b""
+        except Exception:
+            pass
+
+    def _event(self, block):
+        ev = sse_event(block.decode("utf-8", "replace"))
+        if ev is None:
+            return
+        hop = self.hop
+        hop["eventCount"] += 1
+        if len(hop["events"]) < MAX_WS_MESSAGES:
+            shown = ev if isinstance(ev, str) else json.dumps(ev, ensure_ascii=False)
+            hop["events"].append({"t": self.req.since(self.last), "m": shown if len(shown) <= MAX_WS_TEXT else shown[:MAX_WS_TEXT] + " …"})
+
+    def ended(self, by):
+        if self.done or self.req.done:
+            return
+        if self.rest.strip() and b"data:" in self.rest:  # an event read up to its data (line by line), not its end
+            try:
+                self._event(self.rest)
+            except Exception:
+                pass
+        self.rest = b""
+        self.done = True
+        self.hop["ended"] = by
+        self.hop["end"] = self.req.since(time.perf_counter())
+
+
+class EndWatch:
+    """In place of an http.client response's socket file (resp.fp), for an event stream: notes when the server ends
+    it, at the last chunk ("0" as the chunk size, which http.client and urllib3 read with readline) or at EOF."""
+    __slots__ = ("_fp", "_tap", "_chunked")
+
+    def __init__(self, fp, tap, chunked):
+        self._fp, self._tap, self._chunked = fp, tap, chunked
+
+    def readline(self, *args):
+        line = self._fp.readline(*args)
+        if not line or (self._chunked and line.split(b";", 1)[0].strip() == b"0"):
+            self._tap.ended("server")
+        return line
+
+    def read(self, *args):
+        data = self._fp.read(*args)
+        if not data and (not args or args[0] is None or args[0] != 0):
+            self._tap.ended("server")
+        return data
+
+    def read1(self, *args):
+        data = self._fp.read1(*args)
+        if not data and (not args or args[0] != 0):
+            self._tap.ended("server")
+        return data
+
+    def readinto(self, b):
+        n = self._fp.readinto(b)
+        if not n and len(b):
+            self._tap.ended("server")
+        return n
+
+    def __getattr__(self, name):
+        return getattr(self._fp, name)
+
+
 def sse_text(text):
     """Server-sent events as a JSON list, one entry per event: its data (parsed when it is JSON, secrets hidden), or
     {"event", "id", "data"} when it has more than data; then " (N events)". None when nothing in it is an event."""
-    events = []
-    for block in re.split(r"\r?\n\r?\n", text):
-        ev, data = {}, []
-        for ln in block.splitlines():
-            if not ln or ln.startswith(":"):
-                continue  # a comment (keep-alive)
-            name, _, value = ln.partition(":")
-            value = value[1:] if value.startswith(" ") else value
-            if name == "data":
-                data.append(value)
-            elif name in ("event", "id", "retry"):
-                ev[name] = value
-        if not data and not ev:
-            continue
-        d = "\n".join(data)
-        try:
-            d = hide_secrets(json.loads(d)) if d[:1] in ("{", "[") else hide_in_text(d)
-        except ValueError:
-            d = hide_in_text(d)
-        events.append(d if not ev else dict(ev, data=d))
+    events = [e for e in (sse_event(block) for block in re.split(r"\r?\n\r?\n", text)) if e is not None]
     if not events:
         return None
     n = len(events)
@@ -1496,7 +1618,18 @@ def install_http_hooks(rec):
         taps = body_taps(pending[1]) if pending else None
         if taps is not None:
             try:
-                taps[1] = BodyTap(resp.getheader("Content-Type"), resp.getheader("Content-Encoding"))
+                ctype, enc = resp.getheader("Content-Type"), resp.getheader("Content-Encoding")
+                if is_event_stream(ctype):  # server-sent events: each as it's read, until the stream ends
+                    tap = taps[1] = EventTap(pending, ctype, enc)
+                    resp.fp = EndWatch(resp.fp, tap, bool(getattr(resp, "chunked", False)))
+                    orig_close = resp.close
+
+                    def close():
+                        tap.ended("client")  # unless the server had ended it
+                        return orig_close()
+                    resp.close = close
+                else:
+                    taps[1] = BodyTap(ctype, enc)
                 tee_reads(resp, taps[1], ("read", "read1", "readinto", "readline", "_safe_read"))
             except Exception:
                 pass
@@ -1564,8 +1697,12 @@ def install_http_hooks(rec):
             for chunk in self.inner:
                 self.tap.add(chunk)
                 yield chunk
+            if isinstance(self.tap, EventTap):
+                self.tap.ended("server")
 
         def close(self):
+            if isinstance(self.tap, EventTap):
+                self.tap.ended("client")  # unless the server had ended it
             self.inner.close()
 
     class AsyncTapStream(httpx.AsyncByteStream):
@@ -1576,8 +1713,12 @@ def install_http_hooks(rec):
             async for chunk in self.inner:
                 self.tap.add(chunk)
                 yield chunk
+            if isinstance(self.tap, EventTap):
+                self.tap.ended("server")
 
         async def aclose(self):
+            if isinstance(self.tap, EventTap):
+                self.tap.ended("client")
             await self.inner.aclose()
 
     def request_body(pending, request):
@@ -1590,10 +1731,11 @@ def install_http_hooks(rec):
                 taps[0].note = "<streamed>"  # a generator or file: not read here
         return taps
 
-    def response_body(taps, resp, wrapper):
+    def response_body(taps, resp, wrapper, pending=None):
         if taps is not None:
             try:
-                taps[1] = BodyTap(resp.headers.get("content-type"), resp.headers.get("content-encoding"))
+                ctype, enc = resp.headers.get("content-type"), resp.headers.get("content-encoding")
+                taps[1] = EventTap(pending, ctype, enc) if pending and is_event_stream(ctype) else BodyTap(ctype, enc)
                 resp.stream = wrapper(resp.stream, taps[1])
             except Exception:
                 pass
@@ -1621,7 +1763,7 @@ def install_http_hooks(rec):
             raise
         rec.end_hop(pending, status=resp.status_code)
         keep_headers(pending, resp=resp)
-        response_body(taps, resp, TapStream)
+        response_body(taps, resp, TapStream, pending)
         return resp
 
     async_orig = httpx.AsyncHTTPTransport.handle_async_request
@@ -1637,11 +1779,91 @@ def install_http_hooks(rec):
             raise
         rec.end_hop(pending, status=resp.status_code)
         keep_headers(pending, resp=resp)
-        response_body(taps, resp, AsyncTapStream)
+        response_body(taps, resp, AsyncTapStream, pending)
         return resp
 
     httpx.HTTPTransport.handle_request = handle_request
     httpx.AsyncHTTPTransport.handle_async_request = handle_async_request
+
+
+class ContentTap:
+    """In place of an aiohttp response's content (a StreamReader, whose methods can't be wrapped: it has __slots__),
+    for an event stream: what the program reads goes to an EventTap, and a read that finds the end means the server
+    ended the stream. Everything else goes to the real reader."""
+
+    def __init__(self, inner, tap):
+        self._inner, self._tap, self._busy = inner, tap, 0
+
+    def _wrap(name):
+        async def reader(self, *args, **kwargs):
+            self._busy += 1
+            try:
+                got = await getattr(self._inner, name)(*args, **kwargs)
+            finally:
+                self._busy -= 1
+            if self._busy == 0:
+                data = got[0] if isinstance(got, tuple) else got  # readchunk: (data, end of chunk)
+                if data:
+                    self._tap.add(data)
+                elif self._inner.at_eof():
+                    self._tap.ended("server")
+            return got
+        reader.__name__ = name
+        return reader
+    readline, readuntil, read = _wrap("readline"), _wrap("readuntil"), _wrap("read")
+    readany, readchunk, readexactly = _wrap("readany"), _wrap("readchunk"), _wrap("readexactly")
+    del _wrap
+
+    def __aiter__(self):  # async for line in resp.content
+        return self._lines()
+
+    async def _lines(self):
+        while True:
+            line = await self.readline()
+            if not line:
+                return
+            yield line
+
+    async def iter_chunked(self, n):
+        while True:
+            data = await self.read(n)
+            if not data:
+                return
+            yield data
+
+    async def iter_any(self):
+        while True:
+            data = await self.readany()
+            if not data:
+                return
+            yield data
+
+    async def iter_chunks(self):
+        while True:
+            got = await self.readchunk()
+            if got == (b"", False):
+                return
+            yield got
+
+    def __getattr__(self, name):
+        return getattr(self._inner, name)
+
+
+def watch_aiohttp_events(resp, taps, pending):
+    """An aiohttp response with server-sent events: resp.content becomes a ContentTap, and releasing or closing the
+    response before the end means this program stopped reading."""
+    tap = taps[1] = EventTap(pending, resp.headers.get("Content-Type"))  # aiohttp has already decompressed it
+    content = resp.content
+    resp.content = ContentTap(content, tap)
+    for name in ("release", "close"):
+        orig = getattr(resp, name, None)
+        if orig is not None:
+            def stop(*args, _orig=orig, **kwargs):
+                if content.at_eof():  # everything the server sent was read: it had ended the stream
+                    tap.ended("server")
+                tap.ended("client")  # unless the server had ended it
+                return _orig(*args, **kwargs)
+            setattr(resp, name, stop)
 
 
 WS_DIAL = contextvars.ContextVar("untangle_ws_dial", default=None)  # aiohttp: inside ws_connect, [its pending hop]
@@ -1720,7 +1942,12 @@ def install_aiohttp_hooks(rec):
                 pending[1]["responseHeaders"] = header_pairs(resp.headers.items())
             except Exception:
                 pass
-        if taps is not None:
+        if taps is not None and is_event_stream(resp.headers.get("Content-Type")):
+            try:
+                watch_aiohttp_events(resp, taps, pending)
+            except Exception:
+                pass
+        elif taps is not None:
             try:
                 tap = taps[1] = BodyTap(resp.headers.get("Content-Type"))  # aiohttp has already decompressed it
                 read = resp.read

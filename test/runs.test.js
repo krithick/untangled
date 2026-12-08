@@ -365,6 +365,47 @@ test("WebSocket clients: websockets (asyncio, sync, legacy), aiohttp and websock
   assert.doesNotMatch(r.source, /actor Client/, "nobody else connected");
 });
 
+const hasSseClients = hasFastapi && spawnSync(py, ["-c", "import aiohttp, requests, httpx_sse, sseclient"]).status === 0;
+test("Server-sent event clients: httpx, httpx-sse, requests, sseclient and aiohttp, each event as it was read, and who ended the stream", { skip: !hasSseClients && "aiohttp, requests, httpx-sse and sseclient-py aren't installed", timeout: 60000 }, async () => {
+  const runs = fs.mkdtempSync(path.join(os.tmpdir(), "untangle-sse-"));
+  const port = freePort(), cwd = path.join(root, "test/asgi");
+  const server = runPy(py, ["--requests", "--runs", runs, "--service", "feed", "sse.py", String(port)], { cwd, stdio: ["ignore", "pipe", "pipe"] });
+  let ran;
+  try {
+    await waitForLine(server, "listening");
+    await waitFor(`http://127.0.0.1:${port}/docs`);
+    ran = await runToEnd(runPy(py, ["--out", path.join(runs, "reader.json"), "--service", "reader", "sse_client.py", String(port)], { cwd, stdio: ["ignore", "pipe", "pipe"] }));
+    await waitForFiles(runs, (f) => f.endsWith(".json") && f !== "reader.json", 8); // seven streams and /docs
+  } finally { await stopAll([server]); }
+  assert.equal(ran.code, 0, "the client program works as before");
+  const reader = JSON.parse(fs.readFileSync(path.join(runs, "reader.json"), "utf8"));
+  const hops = reader.hops.filter((h) => Array.isArray(h.events));
+  assert.deepEqual(hops.map((h) => `${h.callLine} ${h.path} ${h.eventCount} ${h.ended}`), [
+    "21 /sse 3 server", "28 /sse/ticks 3 client", "36 /sse 3 server", "42 /sse 3 server", "49 /sse/ticks 2 client", "59 /sse 3 server", "63 /sse/ticks 1 client"],
+    "every client: how many events it read, and whether the server ended the stream or the program stopped reading");
+  for (const h of hops.filter((x) => x.path === "/sse")) {
+    assert.deepEqual(h.events.map((e) => e.m), ['{"n": 0, "token": "<hidden>"}', '{"n": 1, "token": "<hidden>"}', '{"event": "done", "data": "[DONE]"}'], `line ${h.callLine}`);
+    assert.ok(h.events[1].t - h.events[0].t >= 5, "each when it was read (the server waits 10 ms between them)");
+    assert.ok(h.headersMs < h.end - h.at && h.end >= h.events[2].t, "the call lasts until the stream ended");
+  }
+  assert.deepEqual(hops[1].events.map((e) => e.m), [0, 1, 2].map((n) => `{"id": "${n}", "event": "tick", "data": {"n": ${n}}}`));
+  // the server's recordings continue the client's trace; those it streamed to a client that stopped say so
+  const docs = fs.readdirSync(runs).filter((f) => f.endsWith(".json") && f !== "reader.json").map((f) => JSON.parse(fs.readFileSync(path.join(runs, f), "utf8")));
+  for (const h of hops) assert.ok(docs.some((d) => d.parentSpan === h.span && d.trace === reader.trace && d.request.path === h.path), `${h.path} at line ${h.callLine} joined the trace`);
+  assert.equal(docs.filter((d) => d.request.path === "/sse/ticks" && d.request.disconnected).length, 3);
+  assert.doesNotMatch(JSON.stringify([reader, docs]), /t-777/, "the token in every event, and in the arguments of the code that handled it, is hidden");
+  // alone: events from the host, among the code that read them, then how the stream ended
+  const alone = codeFlowToMermaid(reader).source;
+  assert.match(alone, new RegExp(String.raw`sse_client_py->>(_127_0_0_1_${port}): GET /sse\n\s+\1-->>sse_client_py: reply 200, event stream · .*\n\s+\1--\)sse_client_py: event \{"n": 0, "token": "‹hidden›"\}\n\s+sse_client_py->>sse_client_py: handle\(data='\{"n": 0, "token": "‹hidden›"\}'\)`));
+  assert.match(alone, /--\)sse_client_py: stream ended · 3 events · /);
+  assert.match(alone, /sse_client_py-\)_127_0_0_1_\d+: stopped reading · 2 events · /);
+  // joined: the service's code inside the call, the events coming from it
+  const [r] = stitchRecordings([reader, ...docs.filter((d) => d.request.path !== "/docs")]);
+  assert.match(r.source, /reader__sse_client_py->>feed: GET \/sse\n\s+feed->>feed__sse_py: sse\(\)[\s\S]*?feed-->>reader__sse_client_py: reply 200, event stream · .*\n\s+feed--\)reader__sse_client_py: event \{"n": 0/);
+  assert.match(r.source, /reader__sse_client_py-\)feed: stopped reading · 3 events/);
+  assert.match(r.source, /%% sql: \d+ \{"k":"sse","m":"\{\\"n\\": 0, \\"token\\": \\"<hidden>\\"\}"/);
+});
+
 test("Kafka with FastAPI: each order reaches both consumer groups (aiokafka and confluent-kafka)", { skip: !hasFastapi && "fastapi, uvicorn and httpx aren't installed", timeout: 60000 }, async () => {
   const runs = fs.mkdtempSync(path.join(os.tmpdir(), "untangle-kafka-fastapi-"));
   const env = { ...process.env, PYTHONPATH: standins, UNTANGLE_TEST_BROKER: path.join(runs, "broker.jsonl") };

@@ -264,7 +264,7 @@ export function codeFlowToMermaid(doc, opts = {}) {
   const drawn = (h) => h.kind === "sql" || h.kind === "redis" || h.kind === "ws" || isHttp(h);
   const whereTo = (h) => (isHttp(h) || h.kind === "ws" ? outsideOf(h) : storeOf(h));
   // WebSocket messages and closes, among the code running when they happened
-  const evBy = byRunningCall(calls, (doc.hops || []).filter((h) => h.kind === "ws").flatMap((h) => wsHopEvents(h, () => outsideOf(h)[0])));
+  const evBy = byRunningCall(calls, (doc.hops || []).flatMap((h) => streamEvents(h, () => outsideOf(h)[0])));
   const sqlBy = new Map();
   for (const h of doc.hops || []) if (drawn(h)) { const k = h.caller ?? null; if (!sqlBy.has(k)) sqlBy.set(k, []); sqlBy.get(k).push(h); }
   for (const h of doc.hops || []) if (drawn(h)) { const [k, v] = whereTo(h); if (!names.has(k)) names.set(k, { name: v }); }
@@ -371,7 +371,11 @@ function stitchTrace(group, opts) {
        recorded code that opened it), and those of connections it opened to outside hosts, with their close */
     const q = d.request, client = () => peer || name("client", "Client", true), events = [];
     for (const m of (q && q.method === "WS" && q.messages || []).slice(0, MAX_WS_DRAWN)) events.push({ t: m.t, make: (here) => wsMessageNode(m, client(), here) });
-    for (const h of d.hops || []) if (h.kind === "ws" && !wsTarget(h)) events.push(...wsHopEvents(h, () => name(...outsideOf(h))));
+    for (const h of d.hops || []) { // server-sent events come from the recorded service, if it was, or the host
+      if (h.kind === "ws" && wsTarget(h)) continue;
+      const target = h.kind !== "ws" && (reached.get(h.span) || [])[0];
+      events.push(...streamEvents(h, () => (target ? name(svcKey(target.service || "service"), target.service || "service") : name(...outsideOf(h)))));
+    }
     const evBy = byRunningCall(calls, events);
     const under = (id, from) => [
       ...(evBy.get(id) || []).map((e) => ({ t: e.t, n: e.make(from) })),
@@ -549,6 +553,32 @@ function wsHopEvents(h, peer) {
   if (h.close && h.end != null) out.push({ t: h.end, make: (here) => wsCloseNode(h, here, peer()) });
   return out;
 }
+/* Server-sent events an outgoing call read (h.events): each a dashed async arrow from the host, among the code that
+   read it, and how the stream ended: "stream ended · 3 events · 1.2 s" from the server, or "stopped reading · ..." when
+   this program let go first. */
+const countOf = (n, what) => `${n} ${what}${n === 1 ? "" : "s"}`;
+function sseEventNode(e, peer, here) {
+  const text = String(e.m || "").replace(/\s+/g, " ");
+  const n = { from: peer, to: here, arrow: "--)", label: `event ${text.length > 60 ? text.slice(0, 59) + "…" : text}`, quiet: true, error: false,
+    callAt: null, retAt: null, kids: [], sql: { k: "sse", m: e.m, t: ms(e.t || 0) } };
+  n.sig = `sse:${e.m}`;
+  return n;
+}
+function sseEndNode(h, here, peer) {
+  const byUs = h.ended === "client", took = h.end != null && h.at != null ? ` · ${ms(h.end - h.at)}` : "";
+  const n = { from: byUs ? here : peer, to: byUs ? peer : here, arrow: byUs ? "-)" : "--)", quiet: true, error: false, callAt: null, retAt: null, kids: [],
+    label: `${byUs ? "stopped reading" : "stream ended"} · ${countOf(h.eventCount || 0, "event")}${took}` };
+  n.sig = `sse-end:${h.span}`;
+  return n;
+}
+function sseHopEvents(h, peer) {
+  const out = (h.events || []).slice(0, MAX_WS_DRAWN).map((e) => ({ t: e.t, make: (here) => sseEventNode(e, peer(), here) }));
+  if (h.ended && h.end != null) out.push({ t: h.end, make: (here) => sseEndNode(h, here, peer()) });
+  return out;
+}
+/* The timed parts of an outgoing call or connection to a host nobody recorded: WebSocket messages, server-sent events. */
+const streamEvents = (h, peer) => (h.kind === "ws" ? wsHopEvents(h, peer) : Array.isArray(h.events) ? sseHopEvents(h, peer) : []);
+
 /* Timed events, each under the innermost call that was running at its time (ms since the recording started), so it
    sits among the code it led to: a Map of call id (null: outside every call) → events. */
 function byRunningCall(calls, events) {
@@ -651,19 +681,24 @@ function redisNode(h, from, to, callAt) {
 }
 /* An HTTP or gRPC call as a message: "POST /v1/charges" answered "reply 200 · 84 ms" (or "failed: ..."). Click it
    for the whole URL. */
+/* Answered with server-sent events (h.events): "reply 200, event stream · 3 ms", and its events are drawn after it,
+   among the code that read them (sseHopEvents). */
 function httpNode(h, from, to, callAt, kids = []) {
   const took = h.end != null && h.at != null ? ` · ${ms(h.end - h.at)}` : "";
   const grpc = h.kind === "grpc"; // status is a gRPC code name ("OK", "NOT_FOUND"), not an HTTP number
   const failed = !!h.error || (grpc ? !!h.status && h.status !== "OK" : h.status >= 500);
   const label = grpc ? `${rpcName(h.path)} (gRPC${h.streaming ? `, ${h.streaming}` : ""})` : `${h.method} ${shortPath(h.path)}`;
+  const sse = Array.isArray(h.events) && !h.error;
   const reply = h.error ? `failed: ${h.error}` : grpc && h.status ? `${h.status}${h.detail && h.status !== "OK" ? `: ${h.detail}` : ""}${took}`
+    : sse ? `reply ${h.status}, event stream${h.headersMs != null ? ` · ${ms(h.headersMs)}` : ""}${h.open ? ` · still being read when the recording ended (${countOf(h.eventCount || 0, "event")})` : ""}`
     : h.status ? `reply ${h.status}${took}` : `no reply${took}`;
   const n = { from, to, label, reply, error: failed, callAt, retAt: null, quiet: false, kids };
   const detail = grpc ? (h.detail ? { e: `${h.status}: ${h.detail}` } : {}) : {};
   if (!grpc || h.requestBody || h.responseBody || h.requestHeaders) n.sql = { k: grpc ? "grpc" : "http", q: grpc ? `${h.host || ""}${h.path || ""}` : `${h.method} ${h.scheme ? `${h.scheme}://` : ""}${h.host || ""}${h.path || "/"}`,
     ...(h.status != null ? { s: h.status } : {}), ...(h.end != null && h.at != null ? { ms: ms(h.end - h.at) } : {}), ...(h.error ? { e: h.error } : detail),
     ...(h.requestHeaders ? { rh: h.requestHeaders } : {}), ...(h.requestBody ? { rb: h.requestBody } : {}),
-    ...(h.responseHeaders ? { sh: h.responseHeaders } : {}), ...(h.responseBody ? { sb: h.responseBody } : {}) };
+    ...(h.responseHeaders ? { sh: h.responseHeaders } : {}), ...(h.responseBody ? { sb: h.responseBody } : {}),
+    ...(sse ? { ev: h.eventCount || 0, ...(h.ended ? { end: h.ended } : {}), ...(h.open ? { open: true } : {}) } : {}) };
   n.sig = `${from}>${to}:http:${h.method} ${h.path}:${callAt}`;
   return n;
 }
