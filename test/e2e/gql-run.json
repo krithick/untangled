@@ -1,0 +1,574 @@
+{
+ "format": "untangle-code-trace",
+ "version": 2,
+ "language": "python",
+ "python": "3.13.18",
+ "service": "app",
+ "root": "/srv/app",
+ "command": [
+  "gql_client.py",
+  "28933"
+ ],
+ "trace": "ef2abcca60447a5846181cf84eb5b284",
+ "span": "ae46e423b3c32ca1",
+ "parentSpan": null,
+ "request": null,
+ "startedAt": 1796713872753.515,
+ "duration": 744.939,
+ "truncated": false,
+ "messaging": null,
+ "hops": [
+  {
+   "kind": "ws",
+   "span": "b851d85e62c9f41c",
+   "method": "WS",
+   "host": "127.0.0.1:28933",
+   "path": "/graphql",
+   "scheme": "ws",
+   "caller": 3,
+   "at": 584.314,
+   "callFile": "gql_client.py",
+   "callLine": 21,
+   "callCode": "async with Client(transport=transport) as session:",
+   "status": 101,
+   "protocol": "graphql-transport-ws",
+   "connectMs": 31.868,
+   "requestHeaders": [
+    [
+     "Host",
+     "127.0.0.1:28933"
+    ],
+    [
+     "Upgrade",
+     "websocket"
+    ],
+    [
+     "Connection",
+     "Upgrade"
+    ],
+    [
+     "Sec-WebSocket-Key",
+     "HL+8ZPk43faZdFZLxEHSzw=="
+    ],
+    [
+     "Sec-WebSocket-Version",
+     "13"
+    ],
+    [
+     "Sec-WebSocket-Extensions",
+     "permessage-deflate; client_max_window_bits"
+    ],
+    [
+     "Sec-WebSocket-Protocol",
+     "graphql-transport-ws"
+    ],
+    [
+     "traceparent",
+     "00-ef2abcca60447a5846181cf84eb5b284-b851d85e62c9f41c-01"
+    ],
+    [
+     "User-Agent",
+     "Python/3.13 websockets/15.0.1"
+    ]
+   ],
+   "responseHeaders": [
+    [
+     "Upgrade",
+     "websocket"
+    ],
+    [
+     "Connection",
+     "Upgrade"
+    ],
+    [
+     "Sec-WebSocket-Accept",
+     "KLTADtTcve8fy/m9S3b0I+E/TDc="
+    ],
+    [
+     "Sec-WebSocket-Extensions",
+     "permessage-deflate"
+    ],
+    [
+     "Sec-WebSocket-Protocol",
+     "graphql-transport-ws"
+    ],
+    [
+     "date",
+     "Tue, 08 Dec 2026 07:11:12 GMT"
+    ],
+    [
+     "server",
+     "uvicorn"
+    ]
+   ],
+   "messages": [
+    {
+     "d": "out",
+     "t": 616.671,
+     "m": "{\"type\": \"connection_init\", \"payload\": {\"authorization\": \"<hidden>\"}}"
+    },
+    {
+     "d": "in",
+     "t": 618.797,
+     "m": "{\"type\": \"connection_ack\"}"
+    },
+    {
+     "d": "out",
+     "t": 619.506,
+     "m": "{\"id\": \"1\", \"type\": \"subscribe\", \"payload\": {\"query\": \"subscription OnTicks($count: Int!) {\\n  ticks(count: $count) {\\n    n\\n    token\\n  }\\n}\", \"variables\": {\"count\": 3}}}"
+    },
+    {
+     "d": "in",
+     "t": 640.673,
+     "m": "{\"id\": \"1\", \"type\": \"next\", \"payload\": {\"data\": {\"ticks\": {\"n\": 0, \"token\": \"<hidden>\"}}}}"
+    },
+    {
+     "d": "in",
+     "t": 652.177,
+     "m": "{\"id\": \"1\", \"type\": \"next\", \"payload\": {\"data\": {\"ticks\": {\"n\": 1, \"token\": \"<hidden>\"}}}}"
+    },
+    {
+     "d": "in",
+     "t": 664.248,
+     "m": "{\"id\": \"1\", \"type\": \"next\", \"payload\": {\"data\": {\"ticks\": {\"n\": 2, \"token\": \"<hidden>\"}}}}"
+    },
+    {
+     "d": "in",
+     "t": 664.793,
+     "m": "{\"id\": \"1\", \"type\": \"complete\"}"
+    },
+    {
+     "d": "out",
+     "t": 665.432,
+     "m": "{\"id\": \"2\", \"type\": \"subscribe\", \"payload\": {\"query\": \"subscription Broken {\\n  broken\\n}\"}}"
+    },
+    {
+     "d": "in",
+     "t": 670.099,
+     "m": "{\"id\": \"2\", \"type\": \"next\", \"payload\": {\"data\": {\"broken\": 1}}}"
+    },
+    {
+     "d": "in",
+     "t": 674.819,
+     "m": "{\"id\": \"2\", \"type\": \"next\", \"payload\": {\"data\": null, \"errors\": [{\"message\": \"the feed went away\"}]}}"
+    },
+    {
+     "d": "out",
+     "t": 675.104,
+     "m": "{\"id\": \"2\", \"type\": \"complete\"}"
+    },
+    {
+     "d": "in",
+     "t": 675.971,
+     "m": "{\"id\": \"2\", \"type\": \"complete\"}"
+    }
+   ],
+   "messageCount": 12,
+   "close": {
+    "code": 1000,
+    "by": "client"
+   },
+   "end": 676.814
+  },
+  {
+   "kind": "ws",
+   "span": "32fb3620a5e4a6c8",
+   "method": "WS",
+   "host": "127.0.0.1:28933",
+   "path": "/graphql",
+   "scheme": "ws",
+   "caller": 7,
+   "at": 678.399,
+   "callFile": "gql_client.py",
+   "callLine": 21,
+   "callCode": "async with Client(transport=transport) as session:",
+   "status": 101,
+   "protocol": "graphql-ws",
+   "connectMs": 13.555,
+   "requestHeaders": [
+    [
+     "Host",
+     "127.0.0.1:28933"
+    ],
+    [
+     "Upgrade",
+     "websocket"
+    ],
+    [
+     "Connection",
+     "Upgrade"
+    ],
+    [
+     "Sec-WebSocket-Key",
+     "OX82oLqf2UQYMqtu8pknMw=="
+    ],
+    [
+     "Sec-WebSocket-Version",
+     "13"
+    ],
+    [
+     "Sec-WebSocket-Extensions",
+     "permessage-deflate; client_max_window_bits"
+    ],
+    [
+     "Sec-WebSocket-Protocol",
+     "graphql-ws"
+    ],
+    [
+     "traceparent",
+     "00-ef2abcca60447a5846181cf84eb5b284-32fb3620a5e4a6c8-01"
+    ],
+    [
+     "User-Agent",
+     "Python/3.13 websockets/15.0.1"
+    ]
+   ],
+   "responseHeaders": [
+    [
+     "Upgrade",
+     "websocket"
+    ],
+    [
+     "Connection",
+     "Upgrade"
+    ],
+    [
+     "Sec-WebSocket-Accept",
+     "WS9YOMAF4FaHG+Gz420Pd2DIRnU="
+    ],
+    [
+     "Sec-WebSocket-Extensions",
+     "permessage-deflate"
+    ],
+    [
+     "Sec-WebSocket-Protocol",
+     "graphql-ws"
+    ],
+    [
+     "date",
+     "Tue, 08 Dec 2026 07:11:12 GMT"
+    ],
+    [
+     "server",
+     "uvicorn"
+    ]
+   ],
+   "messages": [
+    {
+     "d": "out",
+     "t": 692.197,
+     "m": "{\"type\": \"connection_init\", \"payload\": {\"authorization\": \"<hidden>\"}}"
+    },
+    {
+     "d": "in",
+     "t": 693.396,
+     "m": "{\"type\": \"connection_ack\"}"
+    },
+    {
+     "d": "out",
+     "t": 693.958,
+     "m": "{\"id\": \"1\", \"type\": \"start\", \"payload\": {\"query\": \"subscription OnTicks($count: Int!) {\\n  ticks(count: $count) {\\n    n\\n    token\\n  }\\n}\", \"variables\": {\"count\": 3}}}"
+    },
+    {
+     "d": "in",
+     "t": 711.929,
+     "m": "{\"type\": \"data\", \"id\": \"1\", \"payload\": {\"data\": {\"ticks\": {\"n\": 0, \"token\": \"<hidden>\"}}}}"
+    },
+    {
+     "d": "in",
+     "t": 723.424,
+     "m": "{\"type\": \"data\", \"id\": \"1\", \"payload\": {\"data\": {\"ticks\": {\"n\": 1, \"token\": \"<hidden>\"}}}}"
+    },
+    {
+     "d": "in",
+     "t": 734.903,
+     "m": "{\"type\": \"data\", \"id\": \"1\", \"payload\": {\"data\": {\"ticks\": {\"n\": 2, \"token\": \"<hidden>\"}}}}"
+    },
+    {
+     "d": "in",
+     "t": 735.428,
+     "m": "{\"type\": \"complete\", \"id\": \"1\"}"
+    },
+    {
+     "d": "out",
+     "t": 735.932,
+     "m": "{\"id\": \"2\", \"type\": \"start\", \"payload\": {\"query\": \"subscription Broken {\\n  broken\\n}\"}}"
+    },
+    {
+     "d": "in",
+     "t": 740.697,
+     "m": "{\"type\": \"data\", \"id\": \"2\", \"payload\": {\"data\": {\"broken\": 1}}}"
+    },
+    {
+     "d": "in",
+     "t": 742.698,
+     "m": "{\"type\": \"data\", \"id\": \"2\", \"payload\": {\"data\": null, \"errors\": [{\"message\": \"the feed went away\"}]}}"
+    },
+    {
+     "d": "out",
+     "t": 742.874,
+     "m": "{\"id\": \"2\", \"type\": \"stop\"}"
+    },
+    {
+     "d": "out",
+     "t": 743.178,
+     "m": "{\"type\": \"connection_terminate\"}"
+    },
+    {
+     "d": "in",
+     "t": 743.398,
+     "m": "{\"type\": \"complete\", \"id\": \"2\"}"
+    }
+   ],
+   "messageCount": 13,
+   "close": {
+    "code": 1000,
+    "by": "client"
+   },
+   "end": 744.305
+  }
+ ],
+ "calls": [
+  {
+   "id": 1,
+   "parent": null,
+   "module": "__main__",
+   "cls": null,
+   "name": "<script>",
+   "qualname": "<module>",
+   "file": "gql_client.py",
+   "line": 1,
+   "args": [],
+   "start": 455.409,
+   "defCode": "\"\"\"Test fixture: subscribes to gql_server.py with the gql client, over both WebSocket protocols.",
+   "end": 744.876,
+   "returnLine": 36,
+   "returnCode": "asyncio.run(main())"
+  },
+  {
+   "id": 2,
+   "parent": 1,
+   "module": "__main__",
+   "cls": null,
+   "name": "main",
+   "qualname": "main",
+   "file": "gql_client.py",
+   "line": 31,
+   "args": [],
+   "start": 580.461,
+   "async": true,
+   "callFile": "gql_client.py",
+   "callLine": 36,
+   "callCode": "asyncio.run(main())",
+   "defCode": "async def main():",
+   "end": 744.367,
+   "returnLine": 33,
+   "returnCode": "await subscribe(WebsocketsTransport.APOLLO_SUBPROTOCOL)     # graphql-ws (subscriptions-transport-ws)",
+   "returns": "None"
+  },
+  {
+   "id": 3,
+   "parent": 2,
+   "module": "__main__",
+   "cls": null,
+   "name": "subscribe",
+   "qualname": "subscribe",
+   "file": "gql_client.py",
+   "line": 19,
+   "args": [
+    [
+     "protocol",
+     "'graphql-transport-ws'"
+    ]
+   ],
+   "start": 580.859,
+   "async": true,
+   "callFile": "gql_client.py",
+   "callLine": 32,
+   "callCode": "await subscribe(WebsocketsTransport.GRAPHQLWS_SUBPROTOCOL)  # graphql-transport-ws",
+   "defCode": "async def subscribe(protocol):",
+   "end": 676.878,
+   "returnLine": 21,
+   "returnCode": "async with Client(transport=transport) as session:",
+   "returns": "None"
+  },
+  {
+   "id": 4,
+   "parent": 3,
+   "module": "__main__",
+   "cls": null,
+   "name": "handle",
+   "qualname": "handle",
+   "file": "gql_client.py",
+   "line": 15,
+   "args": [
+    [
+     "result",
+     "{'ticks': {'n': 0, 'token': '<hidden>'}}"
+    ]
+   ],
+   "start": 641.12,
+   "callFile": "gql_client.py",
+   "callLine": 23,
+   "callCode": "handle(result)",
+   "defCode": "def handle(result):",
+   "end": 641.149,
+   "returnLine": 16,
+   "returnCode": "return result[\"ticks\"][\"n\"]",
+   "returns": "0"
+  },
+  {
+   "id": 5,
+   "parent": 3,
+   "module": "__main__",
+   "cls": null,
+   "name": "handle",
+   "qualname": "handle",
+   "file": "gql_client.py",
+   "line": 15,
+   "args": [
+    [
+     "result",
+     "{'ticks': {'n': 1, 'token': '<hidden>'}}"
+    ]
+   ],
+   "start": 652.524,
+   "callFile": "gql_client.py",
+   "callLine": 23,
+   "callCode": "handle(result)",
+   "defCode": "def handle(result):",
+   "end": 652.552,
+   "returnLine": 16,
+   "returnCode": "return result[\"ticks\"][\"n\"]",
+   "returns": "1"
+  },
+  {
+   "id": 6,
+   "parent": 3,
+   "module": "__main__",
+   "cls": null,
+   "name": "handle",
+   "qualname": "handle",
+   "file": "gql_client.py",
+   "line": 15,
+   "args": [
+    [
+     "result",
+     "{'ticks': {'n': 2, 'token': '<hidden>'}}"
+    ]
+   ],
+   "start": 664.653,
+   "callFile": "gql_client.py",
+   "callLine": 23,
+   "callCode": "handle(result)",
+   "defCode": "def handle(result):",
+   "end": 664.687,
+   "returnLine": 16,
+   "returnCode": "return result[\"ticks\"][\"n\"]",
+   "returns": "2"
+  },
+  {
+   "id": 7,
+   "parent": 2,
+   "module": "__main__",
+   "cls": null,
+   "name": "subscribe",
+   "qualname": "subscribe",
+   "file": "gql_client.py",
+   "line": 19,
+   "args": [
+    [
+     "protocol",
+     "'graphql-ws'"
+    ]
+   ],
+   "start": 676.952,
+   "async": true,
+   "callFile": "gql_client.py",
+   "callLine": 33,
+   "callCode": "await subscribe(WebsocketsTransport.APOLLO_SUBPROTOCOL)     # graphql-ws (subscriptions-transport-ws)",
+   "defCode": "async def subscribe(protocol):",
+   "end": 744.35,
+   "returnLine": 21,
+   "returnCode": "async with Client(transport=transport) as session:",
+   "returns": "None"
+  },
+  {
+   "id": 8,
+   "parent": 7,
+   "module": "__main__",
+   "cls": null,
+   "name": "handle",
+   "qualname": "handle",
+   "file": "gql_client.py",
+   "line": 15,
+   "args": [
+    [
+     "result",
+     "{'ticks': {'n': 0, 'token': '<hidden>'}}"
+    ]
+   ],
+   "start": 712.194,
+   "callFile": "gql_client.py",
+   "callLine": 23,
+   "callCode": "handle(result)",
+   "defCode": "def handle(result):",
+   "end": 712.215,
+   "returnLine": 16,
+   "returnCode": "return result[\"ticks\"][\"n\"]",
+   "returns": "0"
+  },
+  {
+   "id": 9,
+   "parent": 7,
+   "module": "__main__",
+   "cls": null,
+   "name": "handle",
+   "qualname": "handle",
+   "file": "gql_client.py",
+   "line": 15,
+   "args": [
+    [
+     "result",
+     "{'ticks': {'n': 1, 'token': '<hidden>'}}"
+    ]
+   ],
+   "start": 723.757,
+   "callFile": "gql_client.py",
+   "callLine": 23,
+   "callCode": "handle(result)",
+   "defCode": "def handle(result):",
+   "end": 723.78,
+   "returnLine": 16,
+   "returnCode": "return result[\"ticks\"][\"n\"]",
+   "returns": "1"
+  },
+  {
+   "id": 10,
+   "parent": 7,
+   "module": "__main__",
+   "cls": null,
+   "name": "handle",
+   "qualname": "handle",
+   "file": "gql_client.py",
+   "line": 15,
+   "args": [
+    [
+     "result",
+     "{'ticks': {'n': 2, 'token': '<hidden>'}}"
+    ]
+   ],
+   "start": 735.144,
+   "callFile": "gql_client.py",
+   "callLine": 23,
+   "callCode": "handle(result)",
+   "defCode": "def handle(result):",
+   "end": 735.163,
+   "returnLine": 16,
+   "returnCode": "return result[\"ticks\"][\"n\"]",
+   "returns": "2"
+  }
+ ],
+ "exitCode": 0,
+ "failure": null
+}

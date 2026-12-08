@@ -4,7 +4,7 @@
    The model (steps, stepping, variables) is in debugmodel.js. Source files come from GET /api/source; when a
    file isn't in this folder, the lines the recording kept are shown instead. */
 import { api, esc } from "/js/api.js";
-import { hitTitle, hopSpans } from "/js/trace.js";
+import { gqlLabels, hitTitle, hopSpans } from "/js/trace.js";
 import * as D from "/js/debugmodel.js";
 
 const $ = (id) => document.getElementById(id);
@@ -166,8 +166,8 @@ const bodiesHtml = (h, grpc = h.kind === "grpc") => { const hd = grpc ? "metadat
     + headersHtml(`Response ${hd}`, h.responseHeaders) + (h.responseBody && !(h.events && h.events.length) ? `<small>Response ${bd}${streamText(h)}</small><pre class="body">${esc(pretty(h.responseBody))}</pre>` : "")
     + (h.disconnected ? `<small class="err">The client went away before the response was finished.</small>` : "") + wsHtml(h) + eventsHtml(h); };
 /* A WebSocket connection's messages, in order: → received, ← sent, with when; and how it closed. */
-const wsHtml = (h) => (h.method !== "WS" ? "" : `<small>Messages (${h.messageCount ?? (h.messages || []).length}${(h.messages || []).length < (h.messageCount || 0) ? `, the first ${h.messages.length} kept` : ""})</small>`
-  + (h.messages || []).map((m) => `<pre class="body">${m.d === "in" ? "→ received" : "← sent"} at ${esc(Math.round(m.t))} ms\n${esc(pretty(m.m))}</pre>`).join("")
+const wsHtml = (h, gq = h.method === "WS" && gqlLabels(h.messages, h.protocol)) => (h.method !== "WS" ? "" : `<small>${gq ? "GraphQL messages" : "Messages"} (${h.messageCount ?? (h.messages || []).length}${(h.messages || []).length < (h.messageCount || 0) ? `, the first ${h.messages.length} kept` : ""})${h.protocol ? ` · ${esc(h.protocol)}` : ""}</small>`
+  + (h.messages || []).map((m, i) => `<pre class="body${gq && gq[i] && gq[i].error ? " err" : ""}">${m.d === "in" ? "→ received" : "← sent"} at ${esc(Math.round(m.t))} ms${gq && gq[i] ? ` · ${esc(gq[i].label)}` : ""}\n${esc(pretty(m.m))}</pre>`).join("")
   + (h.close ? `<small>Closed ${esc(h.close.code)}${h.close.by ? ` by the ${esc(h.close.by)}` : " (the connection was lost)"}${h.close.reason ? `: ${esc(h.close.reason)}` : ""}</small>` : "")
   + (h.open ? `<small>Still open when the recording ended.</small>` : ""));
 /* Server-sent events an outgoing call read, each with when, and how the stream ended. */

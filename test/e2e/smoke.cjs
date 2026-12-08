@@ -188,6 +188,18 @@ const ISLANDS = "erDiagram\n" + ["A", "B", "C", "D", "E", "F"].map((p) => `  ${p
     assert.equal(await demo.locator("#world .node").count(), 7);
     await demo.close();
   });
+  step("the demo shows a recorded GraphQL subscription's messages: the operation, its data, its errors", async () => {
+    const demo = await ctx.newPage(); watch(demo);
+    await demo.goto(`${B}/demo`); await demo.waitForSelector(".node");
+    const [chooser] = await Promise.all([demo.waitForEvent("filechooser"), demo.click("#b-trace")]);
+    await chooser.setFiles(path.join(__dirname, "gql-run.json"));
+    await demo.waitForFunction(() => document.getElementById("kind-tag").textContent === "Sequence diagram");
+    const open = async (label) => { await demo.locator("svg text", { hasText: label }).first().click({ force: true }); await demo.waitForSelector("#pane-inspect .sqlbox"); return demo.textContent("#pane-inspect .sqlbox"); };
+    assert.match(await open("subscribe OnTicks(count: 3)"), /GraphQL message sent.*subscription OnTicks\(\$count: Int!\)[\s\S]*Variables[\s\S]*"count": 3/s);
+    assert.match(await open('next OnTicks {"ticks":{"n":0'), /Data[\s\S]*"token": "<hidden>"/);
+    assert.match(await open("connection_ack"), /GraphQL message received/, "every message of the connection opens its box");
+    await demo.close();
+  });
   step("exporting a PNG downloads a file", async () => {
     await page.click("#t-export"); await page.click('[data-x="image"]');
     await page.waitForFunction(() => !document.getElementById("x-save").disabled, null, { timeout: 15000 });

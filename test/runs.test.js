@@ -7,7 +7,7 @@ import os from "node:os";
 import http from "node:http";
 import path from "node:path";
 import { spawn, spawnSync } from "node:child_process";
-import { stitchRecordings, codeFlowToMermaid } from "../public/js/trace.js";
+import { stitchRecordings, codeFlowToMermaid, gqlLabels } from "../public/js/trace.js";
 import { writeStitched } from "../server/runs.js";
 
 const root = path.join(import.meta.dirname, "..");
@@ -404,6 +404,49 @@ test("Server-sent event clients: httpx, httpx-sse, requests, sseclient and aioht
   assert.match(r.source, /reader__sse_client_py->>feed: GET \/sse\n\s+feed->>feed__sse_py: sse\(\)[\s\S]*?feed-->>reader__sse_client_py: reply 200, event stream · .*\n\s+feed--\)reader__sse_client_py: event \{"n": 0/);
   assert.match(r.source, /reader__sse_client_py-\)feed: stopped reading · 3 events/);
   assert.match(r.source, /%% sql: \d+ \{"k":"sse","m":"\{\\"n\\": 0, \\"token\\": \\"<hidden>\\"\}"/);
+});
+
+const hasGql = hasFastapi && spawnSync(py, ["-c", "import strawberry, gql, websockets"]).status === 0;
+test("GraphQL subscriptions: Strawberry served, the gql client subscribing over both WebSocket protocols, each message read as GraphQL", { skip: !hasGql && "strawberry-graphql and gql aren't installed", timeout: 60000 }, async () => {
+  const runs = fs.mkdtempSync(path.join(os.tmpdir(), "untangle-gql-"));
+  const port = freePort(), cwd = path.join(root, "test/asgi");
+  const server = runPy(py, ["--requests", "--runs", runs, "--service", "api", "gql_server.py", String(port)], { cwd, stdio: ["ignore", "pipe", "pipe"] });
+  let ran;
+  try {
+    await waitForLine(server, "listening");
+    await waitFor(`http://127.0.0.1:${port}/docs`);
+    ran = await runToEnd(runPy(py, ["--out", path.join(runs, "app.json"), "--service", "app", "gql_client.py", String(port)], { cwd, stdio: ["ignore", "pipe", "pipe"] }));
+    await waitForFiles(runs, (f) => f.endsWith(".json") && f !== "app.json", 3); // two subscriptions and /docs
+  } finally { await stopAll([server]); }
+  assert.equal(ran.code, 0, "the client program works as before");
+  const app = JSON.parse(fs.readFileSync(path.join(runs, "app.json"), "utf8"));
+  const docs = fs.readdirSync(runs).filter((f) => f.endsWith(".json") && f !== "app.json").map((f) => JSON.parse(fs.readFileSync(path.join(runs, f), "utf8")))
+    .filter((d) => d.request.method === "WS");
+  assert.deepEqual(app.hops.filter((h) => h.method === "WS").map((h) => h.protocol), ["graphql-transport-ws", "graphql-ws"], "the subprotocol each connection agreed on, client side");
+  assert.deepEqual(docs.map((d) => d.request.protocol).sort(), ["graphql-transport-ws", "graphql-ws"], "and server side");
+  const start = docs.find((d) => d.request.protocol === "graphql-ws").request.messages[2].m;
+  assert.match(start, /"type": "start", "payload": \{"query": "subscription OnTicks\(\$count: Int!\)/);
+  assert.doesNotMatch(JSON.stringify([app, docs]), /tk-555|k-31337/, "the token in each result, in the code that made it (its repr too) and the key in connection_init are hidden");
+  // the labels, for each protocol
+  const labels = (d) => gqlLabels(d.request.messages, d.request.protocol).map((l) => l && l.label.replace(/ \{.*/, " {…}"));
+  assert.deepEqual(labels(docs.find((d) => d.request.protocol === "graphql-transport-ws")), ["connection_init", "connection_ack", "subscribe OnTicks(count: 3)",
+    "next OnTicks {…}", "next OnTicks {…}", "next OnTicks {…}", "complete OnTicks", "subscribe Broken", "next Broken {…}", "errors in Broken: the feed went away", "complete Broken", "complete Broken"]);
+  assert.deepEqual(labels(docs.find((d) => d.request.protocol === "graphql-ws")).slice(-5), ["data Broken {…}", "errors in Broken: the feed went away", "complete Broken", "stop Broken", "connection_terminate"]);
+  // joined: the resolver's code between the messages it caused, the failing subscription in red
+  const [r] = stitchRecordings([app, ...docs]);
+  assert.match(r.source, /app__gql_client_py->>api: GraphQL over WebSocket \/graphql \(graphql-transport-ws\)\n\s+app__gql_client_py-\)api: connection_init\n\s+api--\)app__gql_client_py: connection_ack\n\s+app__gql_client_py-\)api: subscribe OnTicks\(count: 3\)\n\s+api->>api__gql_server_py: ticks\(count=3\)/);
+  assert.match(r.source, /api__gql_server_py-->>api__gql_server_py: returns Tick\(n=0, token='‹hidden›'\)\n\s+api__gql_server_py--\)app__gql_client_py: next OnTicks \{"ticks":\{"n":0,"token":"‹hidden›"\}\}/);
+  assert.match(r.source, /api__gql_server_py--\)app__gql_client_py: data OnTicks/, "the older protocol's names");
+  assert.match(r.source, /rect rgba\(220,38,38,0\.08\)\n\s+api->>api__gql_server_py: broken\(\)[\s\S]*?raises ValueError: the feed went away\n\s+end\n\s+api--x?\)app__gql_client_py: errors in Broken: the feed went away/);
+  assert.match(r.source, /app__gql_client_py-\)api: stop Broken\n\s+app__gql_client_py-\)api: connection_terminate\n\s+api-->>app__gql_client_py: closed 1000 by the server · 13 messages/);
+  assert.match(r.source, /%% sql: \d+ \{"k":"ws",[^\n]*"g":"subscribe OnTicks\(count: 3\)"/, "the editor's box gets the label");
+  // literal arguments in a document are hidden like values, and a repr's name=value pairs too
+  const unit = spawnSync(py, ["-c", String.raw`import sys; sys.path.insert(0, "bin"); import flowtrace as f
+print(f.hide_secrets({"query": 'mutation { login(user: "ann", password: "pw1") { token } }'})["query"])
+class C:
+    def __repr__(self): return "C(n=1, token='x')"
+print(f.SafeRepr().repr(C()))`], { cwd: root, encoding: "utf8" });
+  assert.equal(unit.stdout, 'mutation { login(user: "ann", password: "<hidden>") { token } }\nC(n=1, token=\'<hidden>\')\n', unit.stderr);
 });
 
 test("Kafka with FastAPI: each order reaches both consumer groups (aiokafka and confluent-kafka)", { skip: !hasFastapi && "fastapi, uvicorn and httpx aren't installed", timeout: 60000 }, async () => {

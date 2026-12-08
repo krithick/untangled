@@ -370,7 +370,8 @@ function stitchTrace(group, opts) {
        or send): those of the connection this recording served, with whoever connected (peer: the client, or the
        recorded code that opened it), and those of connections it opened to outside hosts, with their close */
     const q = d.request, client = () => peer || name("client", "Client", true), events = [];
-    for (const m of (q && q.method === "WS" && q.messages || []).slice(0, MAX_WS_DRAWN)) events.push({ t: m.t, make: (here) => wsMessageNode(m, client(), here) });
+    const gq = (q && q.method === "WS" && gqlLabels(q.messages, q.protocol)) || [];
+    (q && q.method === "WS" && q.messages || []).slice(0, MAX_WS_DRAWN).forEach((m, i) => events.push({ t: m.t, make: (here) => wsMessageNode(m, client(), here, false, gq[i]) }));
     for (const h of d.hops || []) { // server-sent events come from the recorded service, if it was, or the host
       if (h.kind === "ws" && wsTarget(h)) continue;
       const target = h.kind !== "ws" && (reached.get(h.span) || [])[0];
@@ -505,20 +506,73 @@ const countText = (n) => `${n} message${n === 1 ? "" : "s"}`;
 function wsNode(r, client, entry) {
   const q = r.request, c = q.close || {}, count = q.messageCount ?? (q.messages || []).length, accepted = q.status === 101;
   const how = !accepted ? `refused${c.code ? ` ${c.code}` : ""}` : c.code ? closeText(c) : "closed";
-  const n = { from: client, to: entry, label: `WebSocket ${q.path || ""}`, error: !accepted || WS_FAILED.has(c.code), callAt: null, retAt: null, quiet: false, kids: [],
+  const n = { from: client, to: entry, label: wsLabel(q.path || "", q.protocol, q.messages), error: !accepted || WS_FAILED.has(c.code), callAt: null, retAt: null, quiet: false, kids: [],
     reply: `${how} · ${count} message${count === 1 ? "" : "s"} · ${ms(r.duration || 0)}` };
   n.sql = { k: "ws", d: "conn", q: String(q.path || ""), ...(q.status != null ? { s: q.status } : {}), n: count, ...(q.close ? { c: q.close } : {}),
     ...(q.requestHeaders ? { rh: q.requestHeaders } : {}), ...(q.responseHeaders ? { sh: q.responseHeaders } : {}), ms: ms(r.duration || 0) };
   n.sig = `ws:${r.span}`;
   return n;
 }
+/* GraphQL over a WebSocket (graphql-transport-ws, and the older graphql-ws of subscriptions-transport-ws): each
+   message read as what it is, by its type and the operation its id belongs to. gqlLabels(messages, protocol) gives,
+   per message, { label, error } ("subscribe OnTicks(count: 3)", "next OnTicks {...}", "errors in Broken: ...",
+   "complete OnTicks"), or null when the connection doesn't speak GraphQL. */
+const GQL_TYPES = new Set(["connection_init", "connection_ack", "connection_error", "connection_terminate", "connection_keep_alive",
+  "ka", "ping", "pong", "subscribe", "start", "next", "data", "complete", "stop", "error"]);
+const gqlJson = (t) => { try { const v = JSON.parse(t); return v && typeof v === "object" && !Array.isArray(v) ? v : null; } catch { return null; } };
+const squash = (t, n = 60) => { t = String(t).replace(/\s+/g, " ").trim(); return t.length > n ? t.slice(0, n - 1) + "…" : t; };
+/* "OnTicks", from the operation's name, else "subscription { ticks }" from its first field. */
+export function gqlOperation(payload) {
+  const doc = String((payload && payload.query) || "");
+  if (payload && payload.operationName) return String(payload.operationName);
+  const named = doc.match(/^\s*(query|mutation|subscription)\s+([_A-Za-z]\w*)/);
+  if (named) return named[2];
+  const field = doc.match(/\{\s*([_A-Za-z]\w*)/);
+  return `${(doc.match(/^\s*(query|mutation|subscription)/) || [, "query"])[1]} { ${field ? field[1] : "…"} }`;
+}
+export function gqlLabels(messages, protocol) {
+  const parsed = (messages || []).map((m) => gqlJson(m.m));
+  const speaks = /graphql/i.test(String(protocol || "")) || parsed.some((v) => v && v.type === "connection_init");
+  if (!speaks) return null;
+  const ops = new Map();
+  return parsed.map((v) => {
+    if (!v || !GQL_TYPES.has(v.type)) return null;
+    const p = v.payload, op = v.id != null ? ops.get(String(v.id)) || `#${v.id}` : "";
+    switch (v.type) {
+      case "subscribe": case "start": {
+        const name = gqlOperation(p);
+        ops.set(String(v.id), name);
+        const vars = p && p.variables && typeof p.variables === "object" ? Object.entries(p.variables).map(([k, x]) => `${k}: ${JSON.stringify(x)}`).join(", ") : "";
+        return { label: `subscribe ${name}${vars ? `(${squash(vars, 40)})` : ""}`, error: false, op: name };
+      }
+      case "next": case "data": {
+        const errs = p && Array.isArray(p.errors) && p.errors.length ? p.errors : null;
+        if (errs) return { label: `errors in ${op}: ${squash(errs.map((e) => (e && e.message) || "?").join("; "), 50)}`, error: true, op };
+        return { label: `${v.type} ${op} ${squash(JSON.stringify(p && p.data !== undefined ? p.data : p), 50)}`, error: false, op };
+      }
+      case "error": case "connection_error": {
+        const list = Array.isArray(p) ? p : p ? [p] : [];
+        return { label: `${v.type === "error" ? `error in ${op}` : "connection refused"}: ${squash(list.map((e) => (e && e.message) || JSON.stringify(e)).join("; ") || "?", 50)}`, error: true, op };
+      }
+      case "complete": case "stop": return { label: `${v.type} ${op}`, error: false, op };
+      case "ka": case "connection_keep_alive": return { label: "keep-alive", error: false };
+      default: return { label: v.type, error: false };
+    }
+  });
+}
+/* A connection's protocol, for its label: "GraphQL over WebSocket /graphql (graphql-transport-ws)". */
+const wsLabel = (path, protocol, messages) => (gqlLabels(messages, protocol) ? `GraphQL over WebSocket ${shortPath(path)}${protocol ? ` (${protocol})` : ""}`
+  : `WebSocket ${shortPath(path)}${protocol ? ` (${protocol})` : ""}`);
+
 /* One message of a connection, between the other end (peer) and the code that was running here when it came in
    ("in") or went out ("out"): an async arrow, no reply, solid towards the server and dashed towards the client
    (clientSide: this recording opened the connection). */
-function wsMessageNode(m, peer, here, clientSide = false) {
+function wsMessageNode(m, peer, here, clientSide = false, gq = null) {
   const text = String(m.m || "").replace(/\s+/g, " "), inbound = m.d === "in";
-  const n = { from: inbound ? peer : here, to: inbound ? here : peer, arrow: inbound !== clientSide ? "-)" : "--)", label: `message ${text.length > 60 ? text.slice(0, 59) + "…" : text}`,
-    quiet: true, error: false, callAt: null, retAt: null, kids: [], sql: { k: "ws", d: inbound ? "received" : "sent", m: m.m, t: ms(m.t || 0) } };
+  const n = { from: inbound ? peer : here, to: inbound ? here : peer, arrow: inbound !== clientSide ? "-)" : "--)",
+    label: gq ? gq.label : `message ${text.length > 60 ? text.slice(0, 59) + "…" : text}`,
+    quiet: true, error: !!(gq && gq.error), callAt: null, retAt: null, kids: [],
+    sql: { k: "ws", d: inbound ? "received" : "sent", m: m.m, t: ms(m.t || 0), ...(gq ? { g: gq.label } : {}) } };
   n.sig = `ws:${m.d}:${m.m}`;
   return n;
 }
@@ -527,7 +581,7 @@ function wsMessageNode(m, peer, here, clientSide = false) {
    the code that was running (wsHopEvents). */
 function wsConnectNode(h, from, to, callAt) {
   const ok = !h.error && h.status === 101;
-  const n = { from, to, label: `WebSocket ${shortPath(h.path)}`, error: !ok, callAt, retAt: null, quiet: false, kids: [],
+  const n = { from, to, label: wsLabel(h.path, h.protocol, h.messages), error: !ok, callAt, retAt: null, quiet: false, kids: [],
     reply: h.error ? `failed: ${h.error}` : !ok ? `refused${h.status != null ? ` ${h.status}` : ""}`
       : `connected${h.connectMs != null ? ` · ${ms(h.connectMs)}` : ""}${h.open ? ` · still open when the recording ended (${countText(h.messageCount || 0)})` : ""}` };
   n.sql = wsHopDetail(h);
@@ -549,7 +603,8 @@ function wsCloseNode(h, here, peer) {
 }
 /* The timed parts of an outgoing connection to an outside host: [{ t, make(here) }], its messages and its close. */
 function wsHopEvents(h, peer) {
-  const out = (h.messages || []).slice(0, MAX_WS_DRAWN).map((m) => ({ t: m.t, make: (here) => wsMessageNode(m, peer(), here, true) }));
+  const gq = gqlLabels(h.messages, h.protocol) || [];
+  const out = (h.messages || []).slice(0, MAX_WS_DRAWN).map((m, i) => ({ t: m.t, make: (here) => wsMessageNode(m, peer(), here, true, gq[i]) }));
   if (h.close && h.end != null) out.push({ t: h.end, make: (here) => wsCloseNode(h, here, peer()) });
   return out;
 }
@@ -598,7 +653,7 @@ export function hitTitle(d) {
   if (d.messaging && d.messaging.system === "celery") return `Task ${d.messaging.task}`;
   if (d.messaging) return `Message on ${d.messaging.topic}`;
   if (!d.request) return `Run of ${scriptName(d)}`;
-  if (d.request.method === "WS") return `WebSocket ${d.request.path}`;
+  if (d.request.method === "WS") return `${gqlLabels(d.request.messages, d.request.protocol) ? "GraphQL over WebSocket" : "WebSocket"} ${d.request.path}`;
   return d.request.method === "GRPC" ? `gRPC ${String(d.request.path || "").replace(/^\//, "")}` : `${d.request.method} ${d.request.path}`;
 }
 

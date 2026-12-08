@@ -110,6 +110,21 @@ class SafeRepr(reprlib.Repr):
             x = hide_in_text(x[:5000])
         return super().repr_str(x, level)
 
+    def repr_instance(self, x, level):
+        """Any other object: its repr, with name=value pairs under secret-looking names hidden (dataclasses,
+        pydantic and Strawberry types: "User(name='bob', password='<hidden>')"), before it is cut short."""
+        try:
+            s = repr(x)
+        except Exception:
+            return "<%s>" % type(x).__name__
+        if "=" in s:
+            s = _KW_PAIR.sub(lambda m: m.group(1) + m.group(2) + "'<hidden>'" if SECRET.search(m.group(1)) else m.group(0), s[:5000])
+        if len(s) > self.maxother:
+            i = max(0, (self.maxother - 3) // 2)
+            j = max(0, self.maxother - 3 - i)
+            s = s[:i] + "..." + s[len(s) - j:]
+        return s
+
     def repr_dict(self, obj, level):
         if "REQUEST_METHOD" in obj and "wsgi.version" in obj:
             return "<WSGI request>"
@@ -203,6 +218,7 @@ class Request:
         self.ws = None                    # a WebSocket connection: its messages [{d: "in" | "out", t: ms, m: text}]
         self.ws_count = 0                 # all its messages, kept or not
         self.close = None                 # how it closed: {code, by: "client" | "server", reason?}
+        self.protocol = None              # its subprotocol, as accepted ("graphql-transport-ws")
 
     def ws_message(self, direction, msg):
         """A WebSocket message received (websocket.receive) or sent (websocket.send)."""
@@ -537,6 +553,8 @@ class Recorder:
                     req.ws_message("out", msg)
                 elif kind == "websocket.accept" and req.ws is not None:
                     req.status = 101
+                    if msg.get("subprotocol"):
+                        req.protocol = str(msg["subprotocol"])
                     if req.headers is not None and msg.get("headers"):
                         req.headers[1] = header_pairs(msg.get("headers"))
                 elif kind == "websocket.close" and req.ws is not None:
@@ -945,6 +963,8 @@ class Recorder:
             doc["messageCount"] = req.ws_count
             if req.close:
                 doc["close"] = req.close
+            if req.protocol:
+                doc["protocol"] = req.protocol
         return doc
 
     def to_doc(self, req, command, end=None):
@@ -1006,6 +1026,8 @@ def http_where(scheme, host, port, target):
 BODIES = os.environ.get("UNTANGLE_BODIES", "1").strip().lower() not in ("0", "false", "no", "off")
 MAX_BODY_BYTES, MAX_BODY_TEXT = 64 * 1024, 4000
 _TEXT_TYPES = ("json", "xml", "x-www-form-urlencoded", "javascript", "graphql", "yaml", "csv", "x-ndjson")
+_KW_PAIR = re.compile(r"(?<![\w.])(\w+)(\s*=\s*)('(?:[^'\\]|\\.)*'|\"(?:[^\"\\]|\\.)*\"|[^,)\s]+)")  # name=value in a repr
+_GQL_ARG = re.compile(r'(?<![\w$])(\w+)(\s*:\s*)("(?:[^"\\]|\\.)*")')  # name: "literal" in a GraphQL document
 _JSON_PAIR = re.compile(r'"((?:[^"\\]|\\.)*)"(\s*:\s*)("(?:[^"\\]|\\.)*"?|[^,}\]\s]+)')
 _FORM_PAIR = re.compile(r"(?<![\w.-])([\w.-]+)=([^&\s]+)")
 
@@ -1076,10 +1098,17 @@ class BodyTap:
 def hide_secrets(value):
     """A parsed JSON body with the values under secret-looking keys replaced."""
     if isinstance(value, dict):
-        return {k: "<hidden>" if SECRET.search(k) else hide_secrets(v) for k, v in value.items()}
+        return {k: "<hidden>" if SECRET.search(k) else hide_gql(v) if k == "query" and isinstance(v, str) else hide_secrets(v)
+                for k, v in value.items()}
     if isinstance(value, list):
         return [hide_secrets(v) for v in value]
     return value
+
+
+def hide_gql(document):
+    """A GraphQL document (a request's "query") with string literals passed to secret-looking arguments hidden:
+    login(password: "...") (variables, the usual way, are hidden as JSON)."""
+    return _GQL_ARG.sub(lambda m: '%s%s"<hidden>"' % (m.group(1), m.group(2)) if SECRET.search(m.group(1)) else m.group(0), document)
 
 
 def hide_in_text(text):
@@ -1205,12 +1234,15 @@ class WsClient:
             self.closed(*how, final=final)
 
 
-def ws_opened(pending, conn, probe, status=101, request_headers=None, response_headers=None):
-    """The handshake of an outgoing WebSocket connection succeeded: the hop stays open until it closes."""
+def ws_opened(pending, conn, probe, status=101, request_headers=None, response_headers=None, protocol=None):
+    """The handshake of an outgoing WebSocket connection succeeded: the hop stays open until it closes. protocol: the
+    subprotocol the server chose ("graphql-transport-ws")."""
     if not pending:
         return None
     req, hop = pending
     hop["status"] = status
+    if protocol:
+        hop["protocol"] = str(protocol)
     hop["connectMs"] = round(req.since(time.perf_counter()) - hop["at"], 3)
     if HEADERS:
         try:
@@ -1985,7 +2017,8 @@ def install_aiohttp_hooks(rec):
         finally:
             WS_DIAL.reset(token)
         if dial and dial[0]:
-            ws_opened(dial[0], ws, lambda w: (w.close_code or 1006, None, None) if w.closed else None, dial[0][1].get("status", 101))
+            ws_opened(dial[0], ws, lambda w: (w.close_code or 1006, None, None) if w.closed else None, dial[0][1].get("status", 101),
+                      protocol=getattr(ws, "protocol", None))
         return ws
     functools.update_wrapper(_ws_connect, orig_ws)
     cls._ws_connect = _ws_connect
@@ -2182,7 +2215,8 @@ def install_websocket_hooks(rec):
             def start(self, args, kwargs):
                 added, pending = [], None
                 try:
-                    scheme, host, path = where(self.protocol.wsuri)
+                    p = self.protocol
+                    scheme, host, path = where(getattr(p, "uri", None) or p.wsuri)  # websockets 15 renamed it
                     pending = rec.start_hop("WS", host, path, lambda k, v: added.append((k, v)), kind="ws", scheme=scheme)
                     if pending is not None:
                         if args:
@@ -2196,7 +2230,7 @@ def install_websocket_hooks(rec):
             def opened(self, pending):
                 try:
                     ws_opened(pending, self, lambda c: _ws_close_state(c.protocol), self.response.status_code,
-                              self.request.headers.raw_items(), self.response.headers.raw_items())
+                              self.request.headers.raw_items(), self.response.headers.raw_items(), getattr(self, "subprotocol", None))
                 except Exception:
                     pass
             if is_async:
@@ -2254,7 +2288,8 @@ def install_websocket_hooks(rec):
                         ws_failed(pending, e)
                         raise
                     try:
-                        ws_opened(pending, self, _ws_close_state, 101, self.request_headers.raw_items(), self.response_headers.raw_items())
+                        ws_opened(pending, self, _ws_close_state, 101, self.request_headers.raw_items(), self.response_headers.raw_items(),
+                                  getattr(self, "subprotocol", None))
                     except Exception:
                         pass
                 functools.update_wrapper(legacy_handshake, orig_legacy)
@@ -2304,7 +2339,7 @@ def install_websocket_hooks(rec):
             header = options.get("header") or []
             sent = header.items() if isinstance(header, dict) else [h.split(":", 1) for h in header if ":" in h]
             ws_opened(pending, self, probe, self.getstatus() or 101, [(k.strip(), v.strip()) for k, v in sent],
-                      (self.getheaders() or {}).items())
+                      (self.getheaders() or {}).items(), self.getsubprotocol())
         except Exception:
             pass
         return result
