@@ -1997,8 +1997,11 @@ def watch_handler(handler, req):
 
 
 def module_name(frame):
-    """A frame's module; for a file uWSGI loaded with --wsgi-file (named "uwsgi_file_<its path>"), the file's name."""
+    """A frame's module; for a file uWSGI loaded with --wsgi-file (named "uwsgi_file_<its path>"), the file's name.
+    In a process multiprocessing spawned, the script runs as __mp_main__: it's the script all the same (__main__)."""
     name = frame.f_globals.get("__name__", "?")
+    if name == "__mp_main__":
+        return "__main__"
     if isinstance(name, str) and name.startswith("uwsgi_file_"):
         return os.path.splitext(os.path.basename(frame.f_code.co_filename))[0] or name
     return name
