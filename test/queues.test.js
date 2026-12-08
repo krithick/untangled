@@ -232,3 +232,34 @@ test("SQS (boto3): send_message, send_message_batch and receive_message, against
   assert.match(r.source, /api__send_py-\)orders_\w+__SQS_queue_: publish 2 messages\n/);
 });
 test("SQS (aiobotocore): the asyncio client, against moto's server", { skip: !canImport("aiobotocore, moto.server") && "aiobotocore and moto[server] aren't installed", timeout: 60000 }, () => sqsTest("aiobotocore", [1, 1]));
+
+/* Background work outside any request (test/queues/jobs.py): APScheduler jobs, and functions the program's own
+   loop calls, named with --entry. */
+test("background work: each APScheduler job run, and each call of an --entry function, is a recording of its own", { skip: !canImport("apscheduler") && "apscheduler isn't installed", timeout: 60000 }, async () => {
+  const s = setup();
+  const r = spawnSync(py, [flowtrace, "--requests", "--runs", s.runs, "--service", "jobs", "--entry", "process_batch", "--entry", "jobs:poll_feed", "jobs.py"],
+    { cwd: dir, env: s.env, encoding: "utf8" });
+  assert.equal(r.status, 0, r.stderr);
+  const docs = load(s.runs), byPath = (p) => docs.filter((d) => d.request.path === p);
+  assert.deepEqual(docs.map((d) => `${d.request.method} ${d.request.path}`).sort(), ["CALL jobs:poll_feed", "CALL jobs:poll_feed", "CALL jobs:process_batch", "CALL jobs:process_batch",
+    "JOB purge_sessions", "JOB send_digest", "JOB sync_inventory"], "process_batch, also called inside a job, is part of that job's recording there");
+  const [inventory] = byPath("sync_inventory"), [digest] = byPath("send_digest"), [purge] = byPath("purge_sessions");
+  assert.deepEqual(inventory.calls.map((c) => c.qualname), ["sync_inventory", "process_batch", "check", "Inventory.snapshot"]);
+  assert.deepEqual([inventory.request.status, inventory.request.job.id, inventory.request.job.result], ["SUCCESS", "inventory", "{'tea': 3}"]);
+  assert.match(inventory.request.job.trigger, /^date\[/);
+  assert.deepEqual([digest.request.job.result, digest.calls[0].args], ["'sent to ops@example.com'", [["to", "'ops@example.com'"]]], "a coroutine job, run on the event loop");
+  assert.deepEqual([purge.request.status, purge.request.error], ["FAILURE", "RuntimeError: session store unreachable"], "what APScheduler caught and logged");
+  const batches = byPath("jobs:process_batch").sort((a, b) => a.startedAt - b.startedAt);
+  assert.deepEqual(batches.map((d) => [d.calls[0].args[0][1], d.request.error ?? null]), [["[1, 2]", null], ["[3, -1]", "ValueError: negative item"]],
+    "the error of a call that raised, from inside a list comprehension");
+  const feeds = byPath("jobs:poll_feed").sort((a, b) => a.startedAt - b.startedAt);
+  assert.deepEqual(feeds.map((d) => d.calls[0].returns), ["10", "20"], "an async --entry function ends when it returns, not at its first await");
+  assert.ok(feeds.every((d) => d.duration >= 9), "its recording lasts through the await");
+
+  const all = stitchRecordings(docs), src = (t) => all.find((x) => x.source.includes(`title ${t}`)).source;
+  assert.match(src("Job sync_inventory"), /actor Scheduler[\s\S]*Scheduler->>jobs: run job sync_inventory \(date\)\n\s+jobs->>jobs__jobs_py: sync_inventory\(\)/);
+  assert.match(src("Job sync_inventory"), /jobs-->>Scheduler: done · returns \{'tea': 3\} · /);
+  assert.match(src("Job purge_sessions"), /jobs--xScheduler: failed: RuntimeError: session store unreachable · /);
+  assert.match(src("Job sync_inventory"), /%% sql: 0 \{"k":"job","q":"sync_inventory","id":"inventory","tr":"date\[/);
+  assert.match(src("Call of jobs.poll_feed"), /actor Background[\s\S]*Background->>jobs: call poll_feed\n\s+jobs->>jobs__jobs_py: poll_feed\(page=1\)/);
+});

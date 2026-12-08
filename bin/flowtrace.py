@@ -59,6 +59,7 @@ Only the standard library is used, so it works on any Python 3.8 or newer. The o
 docs/ARCHITECTURE.md ("Recorded Python runs"). """
 import argparse
 import contextvars
+import dis
 import functools
 import http.client
 import importlib
@@ -208,7 +209,8 @@ class Request:
     """One recording: an incoming HTTP request (--requests), or the whole run."""
 
     def __init__(self, kind, frame=None):
-        self.kind = kind                  # "run", "wsgi", "http.server", "asgi", "kafka", "grpc" or "celery"
+        self.kind = kind                  # "run", "wsgi", "http.server", "asgi", "kafka", "grpc", "celery", a task queue's or broker's
+                                          # name ("rq", "rabbitmq"...), "job" (APScheduler) or "call" (an --entry function)
         self.frame = frame                # the entry frame: a request ends when it returns (or, for asgi, when its task ends)
         self.root_rec = None              # set when that frame is the project's own function (an app in the project)
         self.calls, self.hops, self.frames = [], [], []
@@ -235,6 +237,7 @@ class Request:
         self.protocol = None              # its subprotocol, as accepted ("graphql-transport-ws")
         self.sse = None                   # asgi: answered with server-sent events: {events: [{t, m}], eventCount}
         self.c_stream = None              # wsgi under a server in C (uWSGI): what c_stream_frame has seen of the body
+        self.job = None                   # a scheduled job's run (APScheduler): {id, trigger, scheduled, result}
 
     def ws_message(self, direction, msg):
         """A WebSocket message received (websocket.receive) or sent (websocket.send)."""
@@ -284,6 +287,35 @@ OUTSIDE = object()      # a project coroutine or generator that started outside 
                         # lifespan handler): its later resumes aren't new calls of whatever request is current then
 GEN = 0x20 | 0x80 | 0x100 | 0x200  # CO_GENERATOR, CO_COROUTINE, CO_ITERABLE_COROUTINE, CO_ASYNC_GENERATOR
 AWAIT_MACHINERY = (StopIteration, StopAsyncIteration, GeneratorExit)  # raised by Python itself at every await
+RETURNS = {dis.opmap[n] for n in ("RETURN_VALUE", "RETURN_CONST") if n in dis.opmap}
+PAUSES = {dis.opmap[n] for n in ("YIELD_VALUE", "RESUME") if n in dis.opmap}  # 3.13 reports a pause at the RESUME after the yield
+
+
+def exits_by_exception(frame, raised, arg):
+    """At a "return" event (arg None either way): did the frame end by an exception it raised or let through,
+    rather than return None? It did if it stopped anywhere but a RETURN instruction (and isn't a generator or
+    coroutine pausing). Where it stopped isn't always where the exception was seen: one raised inside a
+    comprehension (inlined since 3.12) leaves through the comprehension's cleanup code, which re-raises it."""
+    if not raised or arg is not None:
+        return False
+    try:
+        op = frame.f_code.co_code[frame.f_lasti]
+    except Exception:
+        return raised[0] == frame.f_lasti
+    if op in RETURNS:
+        return False
+    return not (frame.f_code.co_flags & GEN and op in PAUSES)
+
+
+def frame_finished(frame, m):
+    """At a "return" event of a generator or coroutine: is it done (returned, or raised), rather than pausing at a
+    yield or an await? A pause stops at YIELD_VALUE (or, on 3.13, the RESUME after it); a return at RETURN_*."""
+    try:
+        if frame.f_code.co_code[frame.f_lasti] in RETURNS:
+            return True
+    except Exception:
+        return True
+    return bool(m.get("error"))
 
 
 class Recorder:
@@ -313,8 +345,32 @@ class Recorder:
         self.stopped = False        # set at exit: threads still running (grpc's, a server's) must stop calling in
         self.detached = False       # untangled attach, then detach: requests still open aren't saved
         self._inside = {}  # file name -> is it part of the project?
+        self.entries = None  # --entry: a function's qualified name -> the modules it's wanted in (None: any)
 
     # ---- helpers ----
+    def set_entries(self, names):
+        """--entry module:function (or module:Class.method), or the qualified name alone (any module)."""
+        for name in names or ():
+            module, sep, qual = str(name).strip().rpartition(":")
+            if qual:
+                self.entries = self.entries or {}
+                self.entries.setdefault(qual, set()).add(module if sep and module else None)
+
+    def entry_call(self, frame, code):
+        """A call of an --entry function outside any request: a recording of its own, ended when it returns."""
+        qual = getattr(code, "co_qualname", None) or code.co_name
+        modules = self.entries.get(qual)
+        if modules is None:
+            return None
+        module = module_name(frame)
+        if module == "__main__":  # the script itself: named after its file (jobs.py: jobs)
+            module = os.path.splitext(os.path.basename(code.co_filename))[0] or module
+        if None not in modules and module not in modules:
+            return None
+        req = Request("call", frame)
+        req.fill("CALL", "%s:%s" % (module, qual), None)
+        return req
+
     def current(self):
         if self.stopped:
             return None  # after exit, or detached: the hooks that stay installed do nothing
@@ -763,6 +819,8 @@ class Recorder:
                 current.streaming = True  # it ends when the handler does, after the body is sent: all of it comes through write
         elif self.requests and current is None:
             req = self.entry(frame, code)
+            if req is None and self.entries is not None and self.inside(code.co_filename):
+                req = self.entry_call(frame, code)
             if req is not None:
                 CURRENT.set(req)
                 if req.kind == "asgi":
@@ -930,7 +988,7 @@ class Recorder:
                 m["returnLine"] = frame.f_lineno
                 m["returnCode"] = self.code_line(frame.f_code.co_filename, frame.f_lineno)
                 raised = m.get("_raised")
-                if raised and raised[0] == frame.f_lasti and arg is None:
+                if exits_by_exception(frame, raised, arg):
                     m["error"] = raised[1]
                     m.pop("returns", None)
                 else:
@@ -947,8 +1005,16 @@ class Recorder:
                     self.frames.pop(frame, None)
                     req = self.current()
                     if self.requests and req is not None and m is req.root_rec:
+                        if req.kind == "call":
+                            req.error = m.get("error")
                         if not (req.kind == "wsgi" and wsgi_result(req, arg) and self.stream_wsgi(req, frame)):
                             self.finish(req)
+                elif self.requests:  # an --entry coroutine or generator: its recording ends when it's done, not at a pause
+                    req = self.current()
+                    if req is not None and req.kind == "call" and m is req.root_rec and frame_finished(frame, m):
+                        self.frames.pop(frame, None)
+                        req.error = m.get("error")
+                        self.finish(req)
             elif not gen:
                 self.frames.pop(frame, None)
         return self.local
@@ -1193,6 +1259,8 @@ class Recorder:
             doc["status"] = req.status
         if req.error:
             doc["error"] = req.error
+        if req.job:
+            doc["job"] = req.job
         for pairs, field in zip(req.headers or (), ("requestHeaders", "responseHeaders")):
             if pairs:
                 doc[field] = pairs
@@ -4597,6 +4665,84 @@ def install_queue_hooks(rec):
     when_imported("aiobotocore.client", aiobotocore_hooks)
 
 
+def install_job_hooks(rec):
+    """Scheduled jobs (APScheduler 3): each run of a job is a recording of its own (kind "job", method "JOB", the
+    job's name as path), with its id, trigger, the time it was due, and what it returned or raised. Executors
+    import run_job (and run_coroutine_job) from apscheduler.executors.base, so the name is replaced in each
+    executor's module too. APScheduler catches what a job raises, and reports it in the events run_job returns."""
+    def start(job, run_times):
+        if not rec.requests or rec.stopped:
+            return None
+        current = CURRENT.get()
+        if current is not None and not current.done:
+            return None
+        req = Request("job")
+        name = getattr(job, "name", None) or getattr(job, "id", None) or "job"
+        req.fill("JOB", str(name), None)
+        req.job = {"id": str(getattr(job, "id", "")), "trigger": str(getattr(job, "trigger", "")) or None,
+                   "scheduled": str(run_times[0]) if run_times else None}
+        if run_times and len(run_times) > 1:
+            req.job["runs"] = len(run_times)  # missed runs coalesced into one
+        return req, CURRENT.set(req)
+
+    def end(started, events):
+        if not started:
+            return
+        req, token = started
+        for event in events or ():
+            exc = getattr(event, "exception", None)
+            if exc is not None:
+                req.error = describe_error(type(exc), exc)
+            elif BODIES and getattr(event, "retval", None) is not None:
+                req.job["result"] = var_text(event.retval)
+        req.status = "FAILURE" if req.error else "SUCCESS"
+        rec.finish(req)
+        try:
+            CURRENT.reset(token)
+        except Exception:
+            CURRENT.set(None)
+
+    def wrap(fn):
+        if getattr(fn, "_untangle", False):
+            return fn
+        import inspect
+        if inspect.iscoroutinefunction(fn):
+            @functools.wraps(fn)
+            async def run_coroutine_job(job, jobstore_alias, run_times, logger_name):
+                started = start(job, run_times)
+                events = None
+                try:
+                    events = await fn(job, jobstore_alias, run_times, logger_name)
+                    return events
+                finally:
+                    end(started, events)
+            run_coroutine_job._untangle = True
+            return run_coroutine_job
+
+        @functools.wraps(fn)
+        def run_job(job, jobstore_alias, run_times, logger_name):
+            started = start(job, run_times)
+            events = None
+            try:
+                events = fn(job, jobstore_alias, run_times, logger_name)
+                return events
+            finally:
+                end(started, events)
+        run_job._untangle = True
+        return run_job
+
+    def hook(name):
+        def apply():
+            module = sys.modules[name]
+            for attr in ("run_job", "run_coroutine_job"):
+                fn = getattr(module, attr, None)
+                if callable(fn):
+                    setattr(module, attr, wrap(fn))
+        return apply
+    for name in ("base", "base_py3", "pool", "asyncio", "debug", "gevent", "tornado", "twisted"):
+        when_imported("apscheduler.executors." + name, hook("apscheduler.executors." + name))
+
+
 def install_grpc_hooks(rec):
     """gRPC (grpcio), if installed, through its own interceptor API, for sync and asyncio code alike:
        - channels (grpc.insecure_channel, grpc.secure_channel and the grpc.aio ones) get a client interceptor that
@@ -5072,6 +5218,7 @@ def start_attached(o):
 
         rec = Recorder(root, o.get("max_calls") or 3000, None, service, True, save, bool(o.get("lines")), o.get("max_steps") or 20000)
         rec.host_root = o.get("host_root")
+        rec.set_entries(o.get("entries"))
         install_http_hooks(rec)
         install_aiohttp_hooks(rec)
         install_websocket_hooks(rec)
@@ -5083,8 +5230,10 @@ def start_attached(o):
         install_granian_hooks(rec)
         install_server_hooks(rec)
         install_queue_hooks(rec)
+        install_job_hooks(rec)
         follow_spawned({"runs": os.path.abspath(runs), "service": service, "root": os.path.abspath(root), "host_root": o.get("host_root"),
-                        "lines": o.get("lines"), "max_steps": o.get("max_steps"), "max_calls": o.get("max_calls"), "log": o.get("log"), "command": command})
+                        "lines": o.get("lines"), "max_steps": o.get("max_steps"), "max_calls": o.get("max_calls"), "log": o.get("log"), "command": command,
+                        "entries": o.get("entries")})
         threading.settrace(rec.tracer)              # threads started from now on
         if hasattr(threading, "settrace_all_threads"):
             threading.settrace_all_threads(rec.tracer)  # and every thread already running (calls they make from now on)
@@ -5364,13 +5513,16 @@ def main(argv):
     p.add_argument("--max-calls", type=int, default=3000, help="stop recording after this many calls (per request with --requests)")
     p.add_argument("--lines", action="store_true", help="also record every line your functions run, with their local variables (for the debugger)")
     p.add_argument("--max-steps", type=int, default=20000, help="with --lines: stop recording lines after this many (per request with --requests)")
+    p.add_argument("--entry", action="append", default=[], metavar="MODULE:FUNCTION",
+                   help="with --requests: record each call of this function (outside a request) on its own, like a request: "
+                        "a job a loop runs, a handler of your own. module:function, module:Class.method, or the name alone. Repeatable")
     p.add_argument("-m", dest="module", help="run a module, like python -m")
     p.add_argument("target", nargs="?", help="the script to run")
     p.add_argument("args", nargs=argparse.REMAINDER, help="arguments for the script")
     # Everything after "-m module" belongs to that module (celery -A tasks worker...), as with python -m.
     own, passthrough = list(argv), None
     for i, a in enumerate(argv):
-        if i > 0 and argv[i - 1] in ("--out", "--runs", "--service", "--root", "--max-calls", "--host-root", "--max-steps"):
+        if i > 0 and argv[i - 1] in ("--out", "--runs", "--service", "--root", "--max-calls", "--host-root", "--max-steps", "--entry"):
             continue
         if a == "-m" and i + 1 < len(argv):
             own, passthrough = argv[:i + 2], argv[i + 2:]
@@ -5386,6 +5538,8 @@ def main(argv):
         p.error("uWSGI is a server: record its requests with --requests --runs DIR")
     if opts.requests and not opts.runs:
         p.error("--requests needs --runs DIR")
+    if opts.entry and not opts.requests:
+        p.error("--entry needs --requests (each call is recorded like a request)")
     if not opts.requests and not opts.out:
         p.error("give --out FILE")
     if not opts.module and is_uwsgi(opts.target):
@@ -5426,6 +5580,7 @@ def main(argv):
 
     rec = Recorder(opts.root, opts.max_calls, main_file, service, opts.requests, save_request, opts.lines, opts.max_steps)
     rec.host_root = opts.host_root
+    rec.set_entries(opts.entry)
     install_http_hooks(rec)
     install_aiohttp_hooks(rec)
     install_websocket_hooks(rec)
@@ -5437,9 +5592,11 @@ def main(argv):
     install_granian_hooks(rec)
     install_server_hooks(rec)
     install_queue_hooks(rec)
+    install_job_hooks(rec)
     if opts.requests:
         follow_spawned({"runs": os.path.abspath(opts.runs), "service": service, "root": os.path.abspath(opts.root), "host_root": opts.host_root,
-                        "lines": opts.lines, "max_steps": opts.max_steps, "max_calls": opts.max_calls, "log": True, "command": command})
+                        "lines": opts.lines, "max_steps": opts.max_steps, "max_calls": opts.max_calls, "log": True, "command": command,
+                        "entries": opts.entry})
     if os.getpid() == 1:
         # The first process of a container ignores SIGTERM unless it handles it, so `docker compose stop` would wait
         # and then kill it. Exit cleanly instead (servers like uvicorn and celery put their own handler here, and

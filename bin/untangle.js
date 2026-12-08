@@ -229,12 +229,13 @@ if (args[0] === "run") {
   while (rest.length) {
     if (rest[0] === "--requests") { opts.requests = true; rest.shift(); }
     else if (rest[0] === "--no-lines") { opts.noLines = true; rest.shift(); }
+    else if (rest[0] === "--entry") { rest.shift(); (opts.entries ||= []).push(rest.shift()); }
     else if (["-o", "--out", "--python", "--max-calls", "--keep-json", "--runs", "--service"].includes(rest[0])) opts[rest.shift()] = rest.shift();
     else break;
   }
   if (!rest.length || rest[0] === "--help" || rest[0] === "-h") {
     console.log(`untangled run [-o diagram.mmd] [--python python3] [--max-calls 3000] <script.py | -m module> [args...]
-untangled run --requests [--service name] [--runs untangled-runs] <server.py | -m module | uwsgi> [args...]
+untangled run --requests [--service name] [--runs untangled-runs] [--entry module:function] <server.py | -m module | uwsgi> [args...]
 
 Runs a Python program and records which of its functions call which: arguments, return values,
 exceptions and the line of code for each step, and every line your functions run with their local variables
@@ -246,6 +247,9 @@ servers, Kafka consumers): each incoming request, gRPC call or message is record
 Start each of your services this way with the same --runs folder; calls between them carry a traceparent
 header, so \`untangled runs\` can follow one API hit through all of them. uWSGI, a server written in C, is
 started with the recorder loaded in it, in every worker: untangled run --requests uwsgi --http :8000 --wsgi-file app.py
+Task queue workers (Celery, RQ, Dramatiq, arq) and message consumers (Kafka, RabbitMQ, SQS, NATS) record each task
+or message; APScheduler records each job run. --entry module:function (or the function's name alone, repeatable)
+records each call of one of your functions made outside a request on its own too: a batch your own loop processes.
 Stop a server with Ctrl+C. Secrets (password, token, api_key... arguments and dict keys) are never recorded.
 
 Examples:
@@ -262,6 +266,8 @@ Examples:
   const json = opts["--keep-json"] || path2.join(fs2.mkdtempSync(path2.join(os2.tmpdir(), "untangle-run-")), "run.json");
   const tracer = TRACER;
   const extra = [...(opts.noLines ? [] : ["--lines"]), ...(opts["--max-calls"] ? ["--max-calls", opts["--max-calls"]] : []), ...(opts["--service"] ? ["--service", opts["--service"]] : [])];
+  if (opts.entries && !opts.requests) { console.error("--entry goes with --requests: each call is recorded like a request."); process.exit(1); }
+  for (const e of opts.entries || []) extra.push("--entry", e);
   if (opts.requests) {
     const runs = opts["--runs"] || "untangled-runs";
     const run = cp.spawnSync(python, [tracer, "--requests", "--runs", runs, "--root", process.cwd(), ...extra, ...rest], { stdio: "inherit" });

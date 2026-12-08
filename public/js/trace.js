@@ -478,6 +478,17 @@ function stitchTrace(group, opts) {
       const n = wsNode(r, client, entry);
       n.kids = nodesOf(r, entry);
       top.push(n);
+    } else if (r.request && (r.request.method === "JOB" || r.request.method === "CALL")) { // a scheduled job's run, a call of an --entry function
+      const entry = name(svcKey(r.service || "service"), r.service || "service"), q = r.request, job = q.method === "JOB", j = q.job || {};
+      const from = job ? name("scheduler", "Scheduler", true) : name("background", "Background", true);
+      first.push(from);
+      const failed = !!q.error, result = j.result != null && j.result !== "None" ? ` · returns ${j.result.length > 50 ? j.result.slice(0, 49) + "…" : j.result}` : "";
+      const n = { from, to: entry, label: job ? `run job ${q.path}${j.trigger ? ` (${j.trigger.replace(/\[.*$/, "")})` : ""}` : `call ${String(q.path || "").split(":").pop()}`,
+        reply: `${failed ? `failed: ${q.error}` : job ? `done${result}` : "done"} · ${ms(r.duration || 0)}`, error: failed, callAt: null, retAt: null, quiet: false, kids: nodesOf(r, entry) };
+      if (job) n.sql = { k: "job", q: String(q.path || ""), ...(j.id ? { id: j.id } : {}), ...(j.trigger ? { tr: j.trigger } : {}), ...(j.scheduled ? { at: j.scheduled } : {}),
+        ...(j.runs ? { n: j.runs } : {}), ...(j.result != null ? { r: j.result } : {}), ...(q.error ? { e: q.error } : {}), ms: ms(r.duration || 0) };
+      n.sig = `root:${r.span}`;
+      top.push(n);
     } else if (r.request) {
       const entry = name(svcKey(r.service || "service"), r.service || "service");
       const client = name("client", "Client", true);
@@ -714,6 +725,8 @@ function byRunningCall(calls, events) {
 
 /* What a recording was: "POST /checkout", "gRPC shop.Inventory/Reserve", "Message on order-events", "Run of x.py". */
 export function hitTitle(d) {
+  if (d.request && d.request.method === "JOB") return `Job ${d.request.path}`;
+  if (d.request && d.request.method === "CALL") return `Call of ${String(d.request.path || "").replace(":", ".")}`;
   if (d.messaging && TASK_SYSTEMS[d.messaging.system]) return `Task ${d.messaging.task}`;
   if (d.messaging) return `Message on ${d.messaging.topic}`;
   if (!d.request) return `Run of ${scriptName(d)}`;
