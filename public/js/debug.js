@@ -157,13 +157,16 @@ function drawHops() {
 }
 
 /* The request and response bodies of an HTTP call (JSON indented). */
-const pretty = (t) => { t = String(t); if (!/^\s*[[{]/.test(t)) return t; const m = t.match(/^([\s\S]*?)( \(\d+ messages?(?:, the first \d+ shown)?\))$/); // a gRPC stream
+const pretty = (t) => { t = String(t); if (!/^\s*[[{]/.test(t)) return t; const m = t.match(/^([\s\S]*?)( \(\d+ (?:messages?|events?)(?:, the first \d+ shown)?\)(?: … \(.*\))?)$/); // a gRPC stream, server-sent events
   try { return m ? `${JSON.stringify(JSON.parse(m[1]), null, 2)}\n${m[2].trim()}` : JSON.stringify(JSON.parse(t), null, 2); } catch { return t; } };
 const headersHtml = (title, list) => (Array.isArray(list) && list.length
   ? `<details class="hdrs"><summary>${esc(title)} (${list.length})</summary><table>${list.map((p) => `<tr><th>${esc(p[0])}</th><td>${esc(p[1])}</td></tr>`).join("")}</table></details>` : "");
 const bodiesHtml = (h, grpc = h.kind === "grpc") => { const hd = grpc ? "metadata" : "headers", bd = grpc ? "message" : "body";
   return headersHtml(`Request ${hd}`, h.requestHeaders) + (h.requestBody ? `<small>Request ${bd}</small><pre class="body">${esc(pretty(h.requestBody))}</pre>` : "")
-    + headersHtml(`Response ${hd}`, h.responseHeaders) + (h.responseBody ? `<small>Response ${bd}</small><pre class="body">${esc(pretty(h.responseBody))}</pre>` : ""); };
+    + headersHtml(`Response ${hd}`, h.responseHeaders) + (h.responseBody ? `<small>Response ${bd}${streamText(h)}</small><pre class="body">${esc(pretty(h.responseBody))}</pre>` : "")
+    + (h.disconnected ? `<small class="err">The client went away before the response was finished.</small>` : ""); };
+/* A streamed response: " · streamed in 8 parts, the first after 12 ms". */
+const streamText = (h) => (h.responseParts > 1 ? ` · streamed in ${h.responseParts} parts${h.firstPartMs != null ? `, the first after ${h.firstPartMs < 1000 ? `${h.firstPartMs} ms` : `${(h.firstPartMs / 1000).toFixed(2)} s`}` : ""}` : "");
 const hasHttpDetail = (h) => !!(h.requestBody || h.responseBody || h.requestHeaders || h.responseHeaders || h.payload || (h.headers && h.kind === "kafka") || (h.kind === "celery" && h.args));
 /* A Celery task's arguments (and, where it ran, what it returned). */
 const taskHtml = (t) => (Array.isArray(t.args) && t.args.length ? `<small>Arguments</small><pre class="body">${esc(t.args.map((p) => `${p[0]} = ${p[1]}`).join("\n"))}</pre>` : "")

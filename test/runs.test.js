@@ -4,6 +4,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
+import http from "node:http";
 import path from "node:path";
 import { spawn, spawnSync } from "node:child_process";
 import { stitchRecordings } from "../public/js/trace.js";
@@ -116,6 +117,7 @@ test("two real services: one checkout is followed from orders into payments, and
 /* FastAPI: asyncio, httpx, asyncio.gather and a sync endpoint in the thread pool. Needs fastapi, uvicorn and httpx
    in the Python used (CI installs them; locally: pip install fastapi uvicorn httpx, or set UNTANGLE_TEST_PYTHON). */
 const py = process.env.UNTANGLE_TEST_PYTHON || "python3";
+const hdrOf = (list, name) => ((list || []).find((p) => p[0].toLowerCase() === name) || [])[1];
 const hasFastapi = spawnSync(py, ["-c", "import fastapi, uvicorn, httpx"]).status === 0;
 test("FastAPI: five concurrent checkouts stay separate, each linked to its own payment", { skip: !hasFastapi && "fastapi, uvicorn and httpx aren't installed", timeout: 60000 }, async () => {
   const runs = fs.mkdtempSync(path.join(os.tmpdir(), "untangle-fastapi-"));
@@ -226,6 +228,44 @@ for msg in KafkaConsumer("events", group_id="audit"):
   assert.match(r.source, /producer__send_py-\)events__Kafka_topic_: publish key=1\n\s+events__Kafka_topic_-\)audit: consume \(group audit\)( · [\d.]+ m?s later)?\n\s+audit->>audit__consume_py: handle\(msg=/,
     "the script publishes (it's the start of the trace), the topic delivers, and the consumer's code follows");
   assert.match(r.source, /%% code: \d+ producer\/send\.py:5 producer\.send\("events"/, "the publish points at the line that sent it");
+});
+
+/* Streaming responses from FastAPI: each kept as it was sent, with how many parts and how soon the first went
+   out; server-sent events as a list; gzip undone; a client that stops reading noted. */
+test("FastAPI streaming: generators, server-sent events, gzip, and a client that goes away", { skip: !hasFastapi && "fastapi, uvicorn and httpx aren't installed", timeout: 60000 }, async () => {
+  const runs = fs.mkdtempSync(path.join(os.tmpdir(), "untangle-asgi-stream-"));
+  const port = freePort();
+  const server = runPy(py, ["--requests", "--runs", runs, "--service", "streams", "stream.py", String(port)], { cwd: path.join(root, "test/asgi"), stdio: ["ignore", "pipe", "pipe"] });
+  const base = `http://127.0.0.1:${port}`;
+  try {
+    await waitForLine(server, "listening");
+    for (let i = 0; i < 50; i++) { try { await fetch(base + "/sync"); break; } catch { await new Promise((r) => setTimeout(r, 100)); } }
+    assert.equal(await (await fetch(base + "/async", { headers: { "Accept-Encoding": "identity" } })).text(), "line 0\nline 1\nline 2\n");
+    assert.equal(await (await fetch(base + "/sync", { headers: { "Accept-Encoding": "gzip" } })).text(), "line 0\nline 1\nline 2\n", "gzip, undone by fetch");
+    assert.match(await (await fetch(base + "/sse")).text(), /data: \[DONE\]/);
+    await new Promise((resolve, reject) => { // read two parts, then hang up (fetch's abort can leave the connection open)
+      let n = 0;
+      http.get(base + "/forever", (res) => res.on("data", () => { if (++n === 2) { res.destroy(); resolve(); } })).on("error", reject);
+    });
+    await waitForFiles(runs, (f) => f.endsWith(".json"), 5);
+  } finally { await stopAll([server]); }
+  const docs = fs.readdirSync(runs).filter((f) => f.endsWith(".json")).map((f) => JSON.parse(fs.readFileSync(path.join(runs, f), "utf8")));
+  const by = (p) => docs.filter((d) => d.request.path === p).map((d) => d.request);
+  const a = by("/async")[0]; // not gzipped: gzip may merge parts, and the parts counted are those sent
+  assert.equal(a.responseBody, "line 0\nline 1\nline 2\n");
+  assert.equal(a.responseParts, 3, "three parts");
+  assert.ok(a.firstPartMs > 0 && a.firstPartMs < 5000);
+  assert.equal(a.disconnected, undefined, "a stream that ended isn't a client going away");
+  assert.equal(docs.find((d) => d.request.path === "/async").calls.filter((c) => c.name === "line").length, 3, "the generator's calls are part of the request");
+  const gz = by("/sync").find((q) => hdrOf(q.responseHeaders, "content-encoding") === "gzip");
+  assert.equal(gz.responseBody, "line 0\nline 1\nline 2\n", "a gzipped stream is undone");
+  assert.equal(by("/sse")[0].responseBody, '[{"n": 0, "token": "<hidden>"}, {"n": 1, "token": "<hidden>"}, {"event": "done", "data": "[DONE]"}] (3 events)', "server-sent events as a list, secrets hidden");
+  const f = by("/forever")[0];
+  assert.equal(f.disconnected, true, "the client went away");
+  assert.ok(f.responseParts >= 2);
+  const [r] = stitchRecordings(docs.filter((d) => d.request.path === "/forever"));
+  assert.match(r.source, /streams-->>Client: reply 200, streamed in \d+ parts · [\d.]+ (ms|s) · client went away/);
+  assert.match(r.source, /%% sql: 0 .*"np":\d+.*"dc":true/);
 });
 
 test("Kafka with FastAPI: each order reaches both consumer groups (aiokafka and confluent-kafka)", { skip: !hasFastapi && "fastapi, uvicorn and httpx aren't installed", timeout: 60000 }, async () => {
@@ -503,6 +543,7 @@ for (const kind of ["plain", "flask", "django"]) {
     // the streamed response: kept as the server sent it, and the request lasts until it was sent, the code making it included
     assert.equal(s.request.status, 200);
     assert.equal(s.request.responseBody, "line 0\nline 1\nline 2\n", `${kind}: the streamed body`);
+    assert.equal(s.request.responseParts, 3, `${kind}: sent in three parts`);
     assert.equal(s.calls.filter((c) => c.name === "chunk").length, 3, `${kind}: the calls made while streaming are part of the request`);
     const q = d.request, hdr = (list, name) => ((list || []).find((p) => p[0].toLowerCase() === name) || [])[1];
     assert.equal(q.status, 201);

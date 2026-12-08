@@ -439,12 +439,13 @@ function stitchTrace(group, opts) {
       first.push(client);
       const q = r.request, grpc = q.method === "GRPC", failed = grpc && !!q.status && q.status !== "OK";
       const n = { from: client, to: entry, label: grpc ? `${rpcName(q.path)} (gRPC)` : `${q.method || "?"} ${q.path || ""}`,
-        reply: grpc ? `${q.status || "OK"}${failed && q.error ? `: ${q.error}` : ""} · ${ms(r.duration || 0)}` : `reply${typeof q.status === "number" ? ` ${q.status}` : ""} · ${ms(r.duration || 0)}`,
+        reply: grpc ? `${q.status || "OK"}${failed && q.error ? `: ${q.error}` : ""} · ${ms(r.duration || 0)}` : `reply${typeof q.status === "number" ? ` ${q.status}` : ""}${q.responseParts > 1 ? `, streamed in ${q.responseParts} parts` : ""} · ${ms(r.duration || 0)}${q.disconnected ? " · client went away" : ""}`,
         error: failed || (typeof q.status === "number" && q.status >= 500), callAt: null, retAt: null, quiet: false, kids: nodesOf(r, entry) };
       if (q.requestBody || q.responseBody || q.requestHeaders || q.responseHeaders) n.sql = { k: grpc ? "grpc" : "http", q: grpc ? String(q.path || "") : `${q.method || "?"} ${q.path || ""}`,
         ...(typeof q.status === "number" || grpc && q.status ? { s: q.status } : {}), ...(grpc && q.error ? { e: q.error } : {}),
         ms: ms(r.duration || 0), ...(q.requestHeaders ? { rh: q.requestHeaders } : {}), ...(q.requestBody ? { rb: q.requestBody } : {}),
-        ...(q.responseHeaders ? { sh: q.responseHeaders } : {}), ...(q.responseBody ? { sb: q.responseBody } : {}) };
+        ...(q.responseHeaders ? { sh: q.responseHeaders } : {}), ...(q.responseBody ? { sb: q.responseBody } : {}),
+        ...(q.responseParts > 1 ? { np: q.responseParts, fb: ms(q.firstPartMs || 0) } : {}), ...(q.disconnected ? { dc: true } : {}) };
       n.sig = `root:${r.span}`;
       top.push(n);
     } else {

@@ -187,6 +187,15 @@ class Request:
         self.bodies = None                # asgi: [request body tap, response body tap]
         self.headers = None               # asgi: [request headers, response headers], as [[name, value], ...]
         self.streaming = False            # wsgi: the app returned, the server is still sending the body it streams
+        self.parts, self.first_part = 0, None  # response body parts sent (asgi, streamed wsgi), and when the first went
+        self.disconnected = False         # asgi: the client went away before the response was finished
+        self.response_done = False        # asgi: the last part of the response was sent (more_body false)
+
+    def sent_part(self, data):
+        if data:
+            self.parts += 1
+            if self.first_part is None:
+                self.first_part = time.perf_counter() - self.t0
 
     def fill(self, method, path, traceparent):
         self.method, self.path = method, path
@@ -453,6 +462,7 @@ class Recorder:
                 code = frame.f_code
                 data = loc.get(code.co_varnames[code.co_argcount - 1])
                 if isinstance(data, (bytes, bytearray, memoryview)):
+                    req.sent_part(bytes(data))
                     req.bodies[1].add(bytes(data))
         except Exception:
             pass
@@ -498,17 +508,20 @@ class Recorder:
                     if req.bodies is not None:
                         h = {bytes(k).decode("latin-1").lower(): bytes(v).decode("latin-1") for k, v in msg.get("headers") or []}
                         req.bodies[1] = BodyTap(h.get("content-type", ""), h.get("content-encoding"))
-                elif kind == "http.response.body" and req.bodies is not None and req.bodies[1] is not None:
-                    req.bodies[1].add(msg.get("body"))
+                elif kind == "http.response.body":
+                    req.sent_part(msg.get("body"))
+                    req.response_done = not msg.get("more_body", False)
+                    if req.bodies is not None and req.bodies[1] is not None:
+                        req.bodies[1].add(msg.get("body"))
             except Exception:
                 pass
             return None
-        if req.bodies is None:
-            return None
-
         def returned(f, event, arg):  # receive() returns {"type": "http.request", "body": ..., "more_body": ...}
-            if event == "return" and isinstance(arg, dict) and arg.get("type") == "http.request":
-                req.bodies[0].add(arg.get("body"))
+            if event == "return" and isinstance(arg, dict):
+                if arg.get("type") == "http.request" and req.bodies is not None:
+                    req.bodies[0].add(arg.get("body"))
+                elif arg.get("type") == "http.disconnect" and req.status is not None and not req.response_done and not req.done:
+                    req.disconnected = True  # while the response was being sent (a stream the client stopped reading)
             return returned
         frame.f_trace_lines = False
         return returned
@@ -880,6 +893,11 @@ class Recorder:
             t = tap.text() if tap is not None else None
             if t:
                 doc[field] = t
+        if req.parts > 1:  # a streamed response: in how many parts, and how soon the first went out
+            doc["responseParts"] = req.parts
+            doc["firstPartMs"] = round(req.first_part * 1000, 1)
+        if req.disconnected:
+            doc["disconnected"] = True
         return doc
 
     def to_doc(self, req, command, end=None):
@@ -1058,7 +1076,9 @@ def body_text(data, content_type=None, encoding=None, more=False):
     except LookupError:
         text = data.decode("utf-8", "replace")
     shown = None
-    if not more and ("json" in kind or (not kind and text.lstrip()[:1] in ("{", "["))):
+    if kind == "text/event-stream":
+        shown = sse_text(text)
+    if shown is None and not more and ("json" in kind or (not kind and text.lstrip()[:1] in ("{", "["))):
         try:
             shown = json.dumps(hide_secrets(json.loads(text)), ensure_ascii=False)
         except ValueError:
@@ -1070,6 +1090,38 @@ def body_text(data, content_type=None, encoding=None, more=False):
     if len(shown) > MAX_BODY_TEXT:
         shown, more = shown[:MAX_BODY_TEXT], True
     return shown + (" … (%d+ bytes, the rest not kept)" % len(data) if more else "")
+
+
+MAX_EVENTS = 50
+
+
+def sse_text(text):
+    """Server-sent events as a JSON list, one entry per event: its data (parsed when it is JSON, secrets hidden), or
+    {"event", "id", "data"} when it has more than data; then " (N events)". None when nothing in it is an event."""
+    events = []
+    for block in re.split(r"\r?\n\r?\n", text):
+        ev, data = {}, []
+        for ln in block.splitlines():
+            if not ln or ln.startswith(":"):
+                continue  # a comment (keep-alive)
+            name, _, value = ln.partition(":")
+            value = value[1:] if value.startswith(" ") else value
+            if name == "data":
+                data.append(value)
+            elif name in ("event", "id", "retry"):
+                ev[name] = value
+        if not data and not ev:
+            continue
+        d = "\n".join(data)
+        try:
+            d = hide_secrets(json.loads(d)) if d[:1] in ("{", "[") else hide_in_text(d)
+        except ValueError:
+            d = hide_in_text(d)
+        events.append(d if not ev else dict(ev, data=d))
+    if not events:
+        return None
+    n = len(events)
+    return json.dumps(events[:MAX_EVENTS], ensure_ascii=False) + (" (%d event%s%s)" % (n, "" if n == 1 else "s", ", the first %d shown" % MAX_EVENTS if n > MAX_EVENTS else ""))
 
 
 def body_taps(hop):
