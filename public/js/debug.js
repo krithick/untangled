@@ -4,7 +4,7 @@
    The model (steps, stepping, variables) is in debugmodel.js. Source files come from GET /api/source; when a
    file isn't in this folder, the lines the recording kept are shown instead. */
 import { api, esc } from "/js/api.js";
-import { TASK_SYSTEMS, gqlLabels, gqlSse, hitTitle, hopSpans, hopSystem } from "/js/trace.js";
+import { TASK_SYSTEMS, gqlLabels, gqlSse, hitTitle, hopSpans, hopSystem, mongoPretty } from "/js/trace.js";
 import * as D from "/js/debugmodel.js";
 
 const $ = (id) => document.getElementById(id);
@@ -191,9 +191,9 @@ function sqlHtml(h) {
     const facts = [h.db, h.command === "PIPELINE" ? `${h.count} commands` : "", took(h)].filter(Boolean).join(" · ");
     return `<div class="hop sql"><small>${esc(facts)}</small><pre>${esc(h.command === "PIPELINE" ? String(h.args || "").split("; ").join("\n") : `${h.command} ${h.args || ""}`)}</pre>${h.result != null ? `<small>Result: ${esc(h.result === "None" ? "(nil)" : h.result)}</small>` : ""}${h.error ? `<div class="bad">${esc(h.error)}</div>` : ""}</div>`;
   }
-  const facts = [h.db, h.rows != null ? `${h.rows} row${h.rows === 1 ? "" : "s"}` : "", took(h)].filter(Boolean).join(" · ");
+  const facts = [h.db, h.rows != null ? `${h.rows} ${h.mongo ? "document" : "row"}${h.rows === 1 ? "" : "s"}` : "", took(h)].filter(Boolean).join(" · ");
   const events = ((h.outbox && h.outbox.events) || []).map((e) => `<div class="event-row"><b>event ${esc(e.type || "?")}</b>${e.topic ? ` → ${esc(e.topic)}` : ""}${e.key ? ` · key ${esc(e.key)}` : ""}${e.payload ? `<pre>${esc(e.payload)}</pre>` : ""}</div>`).join("");
-  return `<div class="hop sql">${events ? `<small>Written to the outbox table ${esc(h.outbox.table)}:</small>${events}` : ""}<small>${esc(facts)}</small><pre>${esc(String(h.statement || "").replace(SQL_BREAK, "\n  "))}</pre>${h.params ? `<small>Parameters: ${esc(h.params)}</small>` : ""}${h.error ? `<div class="bad">${esc(h.error)}</div>` : ""}</div>`;
+  return `<div class="hop sql">${events ? `<small>Written to the outbox table ${esc(h.outbox.table)}:</small>${events}` : ""}<small>${esc(facts)}</small><pre>${esc(h.mongo ? mongoPretty(h.statement) : String(h.statement || "").replace(SQL_BREAK, "\n  "))}</pre>${h.params ? `<small>Parameters: ${esc(h.params)}</small>` : ""}${h.error ? `<div class="bad">${esc(h.error)}</div>` : ""}</div>`;
 }
 /* Every query, Redis command and HTTP call of this recording, in order: click one to go to the line that made it. */
 const listed = (h) => h.kind === "sql" || h.kind === "redis" || !h.kind || h.kind === "grpc" || h.kind === "ws";

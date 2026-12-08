@@ -152,7 +152,7 @@ const TASK_NAMES = { rq: "RQ", dramatiq: "Dramatiq", arq: "arq" };
 export function hopText(h) {
   if (h.kind === "redis") return `Redis ${h.command}${h.args ? ` ${String(h.args).length > 80 ? String(h.args).slice(0, 79) + "…" : h.args}` : ""}${h.error ? ` → ${h.error}` : ""}`;
   if (h.kind === "sql" && h.outbox) return `event ${h.outbox.events.map((e) => e.type || "?").join(", ")} (outbox)${h.error ? ` → ${h.error}` : ""}`;
-  if (h.kind === "sql") { const t = String(h.statement || "").replace(/\s+/g, " ").trim(); return `SQL ${t.length > 90 ? t.slice(0, 89) + "…" : t}${h.error ? ` → ${h.error}` : ""}`; }
+  if (h.kind === "sql") { const t = String(h.statement || "").replace(/\s+/g, " ").trim(); return `${h.mongo ? "MongoDB" : "SQL"} ${t.length > 90 ? t.slice(0, 89) + "…" : t}${h.error ? ` → ${h.error}` : ""}`; }
   if (h.kind === "celery" || h.kind === "task") return `send task ${String(h.task || "").split(".").pop()} to ${h.queue || "the queue"}${h.kind === "task" ? ` (${TASK_NAMES[h.system] || h.system})` : ""}`;
   if (h.kind === "kafka") return `send to Kafka topic ${h.topic}`;
   if (h.kind === "message") return `send to ${h.system === "rabbitmq" ? `RabbitMQ ${h.where || "queue"}` : h.system === "sqs" ? "SQS queue" : h.system === "nats" ? "NATS subject" : `${h.system} topic`} ${h.topic}${h.key != null ? ` (${h.system === "rabbitmq" ? "routing key" : h.system === "sqs" ? "group" : "key"} ${h.key})` : ""}`;

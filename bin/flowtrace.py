@@ -63,6 +63,7 @@ import dis
 import functools
 import http.client
 import importlib
+import inspect
 import io
 import itertools
 import json
@@ -3466,6 +3467,489 @@ def install_sql_hooks(rec):
     when_imported("django.db.backends.utils", django_hooks)
 
 
+ORM_FILES = re.compile(r"[\\/](sqlalchemy|django[\\/]db)[\\/]")  # they record their queries themselves (install_sql_hooks)
+SQLITE_CALLERS = re.compile(r"[\\/](sqlalchemy|django[\\/]db|aiosqlite)[\\/]")  # aiosqlite's queries are recorded where they're awaited
+ASYNCPG_CALLERS = re.compile(r"[\\/](sqlalchemy|django[\\/]db)[\\/]|[\\/]asyncpg[\\/]connection\.py$")  # a pooled connection's reset
+PLACEHOLDER = re.compile(r"\?\d*|%s|\$\d+")
+COMPARED = re.compile(r"([\w\"`\[\]]+)\s*(?:=|!=|<>|<=|>=|<|>|\bLIKE|\bILIKE)\s*$", re.I)
+INSERT_COLUMNS = re.compile(r"^\s*(?:INSERT|REPLACE)\s+(?:OR\s+\w+\s+)?INTO\s+[\w.\"`\[\]]+\s*\(([^)]*)\)\s*VALUES\s*\(", re.I)
+
+
+def under_orm(rec, callers=ORM_FILES):
+    """Is a database driver being called by SQLAlchemy or Django, whose own hooks record the query? Looks up the
+    stack as far as the nearest frame of your project."""
+    f, n, here = sys._getframe(1), 0, under_orm.__code__.co_filename
+    while f is not None and n < 40:
+        name = f.f_code.co_filename
+        if name != here:
+            if callers.search(name):
+                return True
+            if rec.inside(name):
+                return False
+        f, n = f.f_back, n + 1
+    return False
+
+
+def positional_names(statement, count):
+    """Names for a query's positional parameters (?, %s, $1), from the statement, so values under secret-looking
+    names can be hidden: INSERT INTO users (email, password) VALUES (?, ?) gives email and password, and
+    password = ? gives password. None when the placeholders can't be counted."""
+    spots = list(PLACEHOLDER.finditer(statement))
+    if not spots:
+        return None
+    numbered = spots[0].group().startswith("$")
+    if not numbered and len(spots) != count:
+        return None
+    index = lambda k, s: int(s.group()[1:]) - 1 if numbered else k
+    names = [None] * count
+    m = INSERT_COLUMNS.match(statement)
+    if m:
+        columns = [c.strip().strip("\"`[]") for c in m.group(1).split(",")]
+        depth, start, items = 0, m.end(), []  # the VALUES list's items, as (start, end)
+        for pos in range(m.end(), len(statement)):
+            ch = statement[pos]
+            if ch == "(":
+                depth += 1
+            elif ch == ")" and depth:
+                depth -= 1
+            elif ch in ",)" and not depth:
+                items.append((start, pos))
+                start = pos + 1
+                if ch == ")":
+                    break
+        for column, (a, b) in zip(columns, items):
+            inside = [(k, s) for k, s in enumerate(spots) if a <= s.start() < b]
+            if len(inside) == 1 and statement[a:b].strip() == inside[0][1].group():
+                i = index(*inside[0])
+                if 0 <= i < count:
+                    names[i] = column
+    for k, s in enumerate(spots):
+        i = index(k, s)
+        if 0 <= i < count and names[i] is None:
+            c = COMPARED.search(statement[:s.start()])
+            if c:
+                names[i] = c.group(1).strip("\"`[]").split(".")[-1]
+    return names
+
+
+def named_params(statement, params):
+    """Positional parameters paired with their names (positional_names), as SQLAlchemy's are; others as they are."""
+    if isinstance(params, (list, tuple)) and params and not isinstance(params[0], (list, tuple, dict)):
+        try:
+            names = positional_names(str(statement), len(params))
+        except Exception:
+            names = None
+        if names and any(names):
+            out = {}
+            for i, (n, v) in enumerate(zip(names, params)):
+                out[n if n and n not in out else "$%d" % (i + 1)] = v
+            return out
+    return params
+
+
+def query_text(query, context=None):
+    """A query as text: psycopg's sql.Composed and sql.SQL are rendered for the connection."""
+    if isinstance(query, (bytes, bytearray, memoryview)):
+        return bytes(query).decode("utf-8", "replace")
+    if hasattr(query, "as_string"):
+        try:
+            return query.as_string(context)
+        except Exception:
+            pass
+    return str(query)
+
+
+def driver_sql(rec, db, statement, params, many=False, callers=ORM_FILES):
+    """A query a database driver is about to run for your code (not for SQLAlchemy or Django): a "sql" hop."""
+    req = rec.current()
+    if req is None or getattr(req, "done", False) or under_orm(rec, callers):
+        return None
+    if many and isinstance(params, (list, tuple)):
+        params = [named_params(statement, p) for p in params]
+    elif not many:
+        params = named_params(statement, params)
+    return start_sql(rec, db, statement, params, many)
+
+
+def timed_sql(pending, call, rows=None):
+    try:
+        result = call()
+    except BaseException as e:
+        end_sql(pending, error=e)
+        raise
+    if pending:
+        try:
+            end_sql(pending, rows=rows(result) if rows else None)
+        except Exception:
+            end_sql(pending)
+    return result
+
+
+def first_arg(name):
+    """Where a method's parameters are: its first argument after the query, or the keyword."""
+    return lambda args, kwargs: args[0] if args else kwargs.get(name)
+
+
+def wrap_async_sql(rec, cls, name, db_of, params_of, many=False, rows=None, callers=ORM_FILES):
+    """A driver's `async def` query method (asyncpg, psycopg's AsyncCursor, aiosqlite) recorded around the await.
+    aiosqlite's are wrapped in its contextmanager (await it or use it in `async with`): the coroutine inside is
+    wrapped, and wrapped again the same way."""
+    original = cls.__dict__.get(name)
+    if original is None or getattr(original, "_untangle", False):
+        return
+    inner, rewrap = original, None
+    if not inspect.iscoroutinefunction(original) and inspect.iscoroutinefunction(getattr(original, "__wrapped__", None)):
+        inner = original.__wrapped__
+        rewrap = getattr(sys.modules.get("aiosqlite.context"), "contextmanager", None)
+        if rewrap is None:
+            return
+    elif not inspect.iscoroutinefunction(original):
+        return
+
+    @functools.wraps(inner)
+    async def recorded(self, query, *args, **kwargs):
+        pending = None
+        try:
+            pending = driver_sql(rec, db_of(self), query_text(query, getattr(self, "connection", None)), params_of(args, kwargs), many, callers)
+        except Exception:
+            pass
+        try:
+            result = await inner(self, query, *args, **kwargs)
+        except BaseException as e:
+            end_sql(pending, error=e)
+            raise
+        if pending:
+            try:
+                end_sql(pending, rows=rows(self, result) if rows else None)
+            except Exception:
+                end_sql(pending)
+        return result
+    wrapper = rewrap(recorded) if rewrap else recorded
+    wrapper._untangle = True
+    setattr(cls, name, wrapper)
+
+
+def sqlite_name(database):
+    try:
+        name = os.fsdecode(database)
+    except Exception:
+        name = str(database)
+    if name.startswith("file:"):
+        name = name[5:].split("?", 1)[0]
+    name = os.path.basename(name) if name not in ("", ":memory:") else "memory"
+    return "%s (sqlite)" % (name or "memory")
+
+
+def status_rows(status):
+    """asyncpg's command status ("INSERT 0 1", "UPDATE 3", "SELECT 2"): the number of rows."""
+    m = re.search(r"(\d+)\s*$", status) if isinstance(status, str) else None
+    return int(m.group(1)) if m else None
+
+
+MONGO_SKIP = {"hello", "ismaster", "isMaster", "saslStart", "saslContinue", "authenticate", "getnonce", "endSessions", "ping",
+              "buildInfo", "buildinfo", "killCursors"}
+MONGO_NOISE = {"lsid", "$db", "$clusterTime", "$readPreference", "txnNumber", "autocommit", "startTransaction", "apiVersion",
+               "apiStrict", "apiDeprecationErrors", "signature", "$client"}
+
+
+def bson_plain(value, depth=0):
+    """A MongoDB command's values as JSON: ObjectId('…'), dates as ISO text, binary as its size."""
+    if depth > 12:
+        return "…"
+    if isinstance(value, dict):
+        return {str(k): bson_plain(v, depth + 1) for k, v in list(value.items())[:100]}
+    if isinstance(value, (list, tuple)):
+        items = [bson_plain(v, depth + 1) for v in value[:50]]
+        return items + ["… %d more" % (len(value) - 50)] if len(value) > 50 else items
+    if value is None or isinstance(value, (bool, int, float, str)):
+        return value
+    kind = type(value).__name__
+    if kind == "ObjectId":
+        return "ObjectId('%s')" % value
+    if hasattr(value, "isoformat"):
+        return value.isoformat()
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        return "<%d bytes>" % len(bytes(value))
+    return str(value)
+
+
+def mongo_statement(name, command):
+    """`find users {"filter": {...}, "limit": 1}`: the command, its collection and the rest, secrets hidden."""
+    collection = command.get("collection") if name == "getMore" else command.get(name)
+    rest = {k: v for k, v in command.items() if k != name and k not in MONGO_NOISE and not (name == "getMore" and k == "collection")
+            and not (k == "ordered" and v is True)}  # (the default)
+    body = json.dumps(hide_secrets(bson_plain(rest)), default=str, ensure_ascii=False) if rest else ""
+    return " ".join(t for t in (name, collection if isinstance(collection, str) else "", body) if t)
+
+
+def mongo_write_error(reply):
+    """An insert, update or delete the server answered with writeErrors (a duplicate key...): what pymongo raises
+    for it, as an exception to note. None when it went through."""
+    errors = reply.get("writeErrors") or ([reply["writeConcernError"]] if reply.get("writeConcernError") else [])
+    if not errors:
+        return None
+    first = errors[0] if isinstance(errors[0], dict) else {}
+    kind = "DuplicateKeyError" if first.get("code") in (11000, 11001, 12582) else "WriteConcernError" if not reply.get("writeErrors") else "WriteError"
+    return type(kind, (Exception,), {})(first.get("errmsg") or "write failed")
+
+
+def mongo_rows(name, reply):
+    try:
+        if name in ("find", "aggregate", "getMore"):
+            cursor = reply.get("cursor") or {}
+            batch = cursor.get("firstBatch", cursor.get("nextBatch"))
+            return len(batch) if batch is not None else None
+        if name in ("insert", "update", "delete", "count"):
+            return int(reply.get("n"))
+        if name == "findAndModify":
+            return 1 if reply.get("value") is not None else 0
+        if name == "distinct":
+            return len(reply.get("values") or [])
+    except Exception:
+        pass
+    return None
+
+
+def install_db_driver_hooks(rec):
+    """Queries made straight through a database driver, without SQLAlchemy or Django: sqlite3 and aiosqlite,
+    psycopg2, psycopg 3 (sync and async), asyncpg, and MongoDB through pymongo (MongoClient, AsyncMongoClient, and
+    Motor, which runs pymongo in a thread pool). Each is a "sql" hop like SQLAlchemy's; a driver called by
+    SQLAlchemy or Django (under_orm) is left to their hooks."""
+    def sqlite_hooks():
+        sqlite3 = sys.modules["sqlite3"]
+        original = sqlite3.connect
+        if getattr(original, "_untangle", False):
+            return
+        cursors, connections = {}, {}
+
+        def db_of(conn):
+            return getattr(conn, "_untangle_db", None) or "sqlite"
+
+        def cursor_class(base):
+            cls = cursors.get(base)
+            if cls is None:
+                class cls(base):
+                    def execute(self, sql, *args, **kwargs):
+                        pending = driver_sql(rec, db_of(self.connection), sql, args[0] if args else kwargs.get("parameters"), False, SQLITE_CALLERS)
+                        return timed_sql(pending, lambda: super(cls, self).execute(sql, *args, **kwargs), lambda r: self.rowcount)
+
+                    def executemany(self, sql, *args, **kwargs):
+                        seq = args[0] if args else None
+                        if seq is not None and not isinstance(seq, (list, tuple)):
+                            seq = list(seq)  # a generator: runs what was noted
+                            args = (seq,) + tuple(args[1:])
+                        pending = driver_sql(rec, db_of(self.connection), sql, seq, True, SQLITE_CALLERS)
+                        return timed_sql(pending, lambda: super(cls, self).executemany(sql, *args, **kwargs), lambda r: self.rowcount)
+
+                    def executescript(self, script, *args, **kwargs):
+                        pending = driver_sql(rec, db_of(self.connection), script, None, False, SQLITE_CALLERS)
+                        return timed_sql(pending, lambda: super(cls, self).executescript(script, *args, **kwargs))
+                cls.__name__, cls.__qualname__, cls.__module__ = base.__name__, base.__qualname__, base.__module__
+                cursors[base] = cls
+            return cls
+
+        def connection_class(base):
+            cls = connections.get(base)
+            if cls is None:
+                own = {n: getattr(base, n) is getattr(sqlite3.Connection, n) for n in ("execute", "executemany", "executescript")}  # not overridden
+
+                class cls(base):
+                    def cursor(self, factory=None, *args, **kwargs):
+                        return super(cls, self).cursor(cursor_class(factory or sqlite3.Cursor), *args, **kwargs)
+
+                    # sqlite3's Connection.execute makes a plain Cursor (not through cursor()), so these go through ours
+                    def execute(self, sql, *args, **kwargs):
+                        return self.cursor().execute(sql, *args, **kwargs) if own["execute"] else super(cls, self).execute(sql, *args, **kwargs)
+
+                    def executemany(self, sql, *args, **kwargs):
+                        return self.cursor().executemany(sql, *args, **kwargs) if own["executemany"] else super(cls, self).executemany(sql, *args, **kwargs)
+
+                    def executescript(self, script, *args, **kwargs):
+                        return self.cursor().executescript(script, *args, **kwargs) if own["executescript"] else super(cls, self).executescript(script, *args, **kwargs)
+                cls.__name__, cls.__qualname__, cls.__module__ = base.__name__, base.__qualname__, base.__module__
+                connections[base] = cls
+            return cls
+
+        @functools.wraps(original)
+        def connect(database, *args, **kwargs):
+            try:
+                if len(args) >= 5:
+                    args = args[:4] + (connection_class(args[4] or sqlite3.Connection),) + args[5:]
+                else:
+                    kwargs["factory"] = connection_class(kwargs.get("factory") or sqlite3.Connection)
+            except Exception:
+                pass
+            conn = original(database, *args, **kwargs)
+            try:
+                conn._untangle_db = sqlite_name(database)
+            except Exception:
+                pass
+            return conn
+        connect._untangle = True
+        sqlite3.connect = connect
+        dbapi2 = sys.modules.get("sqlite3.dbapi2")
+        if dbapi2 is not None and dbapi2.connect is original:
+            dbapi2.connect = connect
+    when_imported("sqlite3", sqlite_hooks)
+
+    def aiosqlite_hooks():
+        core, cursor = sys.modules["aiosqlite.core"], sys.modules["aiosqlite.cursor"]
+        conn_db = lambda conn: getattr(getattr(conn, "_conn", None), "_untangle_db", None) or "sqlite"
+        for name in ("execute", "execute_insert", "execute_fetchall", "executemany", "executescript"):
+            wrap_async_sql(rec, core.Connection, name, conn_db, (lambda a, k: None) if name == "executescript" else first_arg("parameters"),
+                           many=name == "executemany", rows=None if name == "executescript" or name == "execute_fetchall" else
+                           (lambda self, r: getattr(getattr(r, "_cursor", None), "rowcount", None)))
+        for name in ("execute", "executemany", "executescript"):
+            wrap_async_sql(rec, cursor.Cursor, name, lambda cur: conn_db(getattr(cur, "_conn", None)),
+                           (lambda a, k: None) if name == "executescript" else first_arg("parameters"), many=name == "executemany",
+                           rows=lambda self, r: getattr(getattr(self, "_cursor", None), "rowcount", None))
+    when_imported("aiosqlite", aiosqlite_hooks)
+
+    def pg_name(conn):
+        try:
+            return "%s (postgresql)" % conn.info.dbname
+        except Exception:
+            return "postgresql"
+
+    def psycopg2_hooks():
+        psycopg2 = sys.modules["psycopg2"]
+        ext = sys.modules.get("psycopg2.extensions") or __import__("psycopg2.extensions").extensions
+        original = psycopg2.connect
+        if getattr(original, "_untangle", False):
+            return
+        cursors, connections = {}, {}
+
+        def cursor_class(base):
+            cls = cursors.get(base)
+            if cls is None:
+                class cls(base):
+                    def execute(self, query, *args, **kwargs):
+                        pending = driver_sql(rec, pg_name(self.connection), query_text(query, self), first_arg("vars")(args, kwargs))
+                        return timed_sql(pending, lambda: super(cls, self).execute(query, *args, **kwargs), lambda r: self.rowcount)
+
+                    def executemany(self, query, *args, **kwargs):
+                        seq = first_arg("vars_list")(args, kwargs)
+                        if seq is not None and not isinstance(seq, (list, tuple)):
+                            seq = list(seq)
+                            args, kwargs = ((seq,) + tuple(args[1:]), kwargs) if args else ((), dict(kwargs, vars_list=seq))
+                        pending = driver_sql(rec, pg_name(self.connection), query_text(query, self), seq, True)
+                        return timed_sql(pending, lambda: super(cls, self).executemany(query, *args, **kwargs), lambda r: self.rowcount)
+                cls.__name__, cls.__qualname__, cls.__module__ = base.__name__, base.__qualname__, base.__module__
+                cursors[base] = cls
+            return cls
+
+        def connection_class(base):
+            cls = connections.get(base)
+            if cls is None:
+                class cls(base):
+                    def cursor(self, *args, **kwargs):
+                        try:
+                            if len(args) >= 2:
+                                args = (args[0], cursor_class(args[1] or self.cursor_factory or ext.cursor)) + tuple(args[2:])
+                            else:
+                                kwargs["cursor_factory"] = cursor_class(kwargs.get("cursor_factory") or self.cursor_factory or ext.cursor)
+                        except Exception:
+                            pass
+                        return super(cls, self).cursor(*args, **kwargs)
+                cls.__name__, cls.__qualname__, cls.__module__ = base.__name__, base.__qualname__, base.__module__
+                connections[base] = cls
+            return cls
+
+        @functools.wraps(original)
+        def connect(*args, **kwargs):
+            try:
+                if len(args) >= 2:
+                    args = (args[0], connection_class(args[1] or ext.connection)) + tuple(args[2:])
+                else:
+                    kwargs["connection_factory"] = connection_class(kwargs.get("connection_factory") or ext.connection)
+            except Exception:
+                pass
+            return original(*args, **kwargs)
+        connect._untangle = True
+        psycopg2.connect = connect
+    when_imported("psycopg2", psycopg2_hooks)
+
+    def psycopg_hooks():
+        psycopg = sys.modules["psycopg"]
+        cur_db = lambda cur: pg_name(cur.connection)
+        cur_rows = lambda self, r: self.rowcount
+        for cls_name in ("Cursor", "ServerCursor"):
+            cls = getattr(psycopg, cls_name, None)
+            for name, many in (("execute", False), ("executemany", True)):
+                original = cls.__dict__.get(name) if cls is not None else None
+                if original is None or getattr(original, "_untangle", False):
+                    continue
+
+                def make(original, many):
+                    @functools.wraps(original)
+                    def recorded(self, query, *args, **kwargs):
+                        try:
+                            pending = driver_sql(rec, cur_db(self), query_text(query, self.connection), first_arg("params_seq" if many else "params")(args, kwargs), many)
+                        except Exception:
+                            pending = None
+                        return timed_sql(pending, lambda: original(self, query, *args, **kwargs), lambda r: self.rowcount)
+                    recorded._untangle = True
+                    return recorded
+                setattr(cls, name, make(original, many))
+        for cls_name in ("AsyncCursor", "AsyncServerCursor"):
+            cls = getattr(psycopg, cls_name, None)
+            if cls is not None:
+                wrap_async_sql(rec, cls, "execute", cur_db, first_arg("params"), rows=cur_rows)
+                wrap_async_sql(rec, cls, "executemany", cur_db, first_arg("params_seq"), many=True, rows=cur_rows)
+    when_imported("psycopg", psycopg_hooks)
+
+    def asyncpg_hooks():
+        conn_cls = sys.modules["asyncpg.connection"].Connection
+
+        def db_of(conn):
+            name = getattr(getattr(conn, "_params", None), "database", None)
+            return "%s (postgresql)" % name if name else "postgresql"
+        positional = lambda args, kwargs: tuple(args) or None
+        wrap_async_sql(rec, conn_cls, "execute", db_of, positional, rows=lambda self, r: status_rows(r), callers=ASYNCPG_CALLERS)
+        wrap_async_sql(rec, conn_cls, "executemany", db_of, first_arg("args"), many=True, callers=ASYNCPG_CALLERS)
+        wrap_async_sql(rec, conn_cls, "fetch", db_of, positional, rows=lambda self, r: len(r), callers=ASYNCPG_CALLERS)
+        wrap_async_sql(rec, conn_cls, "fetchmany", db_of, first_arg("args"), many=True, rows=lambda self, r: len(r), callers=ASYNCPG_CALLERS)
+        wrap_async_sql(rec, conn_cls, "fetchrow", db_of, positional, rows=lambda self, r: 0 if r is None else 1, callers=ASYNCPG_CALLERS)
+        wrap_async_sql(rec, conn_cls, "fetchval", db_of, positional, callers=ASYNCPG_CALLERS)
+    when_imported("asyncpg", asyncpg_hooks)
+
+    def pymongo_hooks():
+        monitoring = sys.modules.get("pymongo.monitoring") or __import__("pymongo.monitoring").monitoring
+        running = {}  # (request id, connection) -> pending hop
+
+        class Listener(monitoring.CommandListener):
+            def started(self, event):
+                try:
+                    name = event.command_name
+                    if name in MONGO_SKIP or rec.stopped:
+                        return
+                    req = rec.current()
+                    if req is None or getattr(req, "done", False):
+                        return
+                    pending = start_sql(rec, "%s (mongodb)" % event.database_name, mongo_statement(name, event.command), None)
+                    if pending:
+                        pending[1]["mongo"] = True
+                        running[(event.request_id, event.connection_id)] = pending
+                except Exception:
+                    pass
+
+            def succeeded(self, event):
+                pending = running.pop((event.request_id, event.connection_id), None)
+                if pending:
+                    reply = event.reply or {}
+                    error = mongo_write_error(reply) if event.command_name in ("insert", "update", "delete") else None
+                    end_sql(pending, rows=mongo_rows(event.command_name, reply), error=error)
+
+            def failed(self, event):
+                pending = running.pop((event.request_id, event.connection_id), None)
+                if pending:
+                    failure = event.failure or {}
+                    kind = str(failure.get("errtype") or failure.get("codeName") or "OperationFailure")
+                    end_sql(pending, error=type(kind if kind.isidentifier() else "OperationFailure", (Exception,), {})(failure.get("errmsg") or failure))
+        monitoring.register(Listener())
+    when_imported("pymongo", pymongo_hooks)
+
+
 REDIS_HIDE_ALL = {"AUTH", "HELLO", "MIGRATE", "CONFIG", "ACL"}  # their arguments are passwords or settings
 
 
@@ -5270,6 +5754,7 @@ def start_attached(o):
         install_queue_hooks(rec)
         install_job_hooks(rec)
         install_thread_pool_hooks(rec)
+        install_db_driver_hooks(rec)
         follow_spawned({"runs": os.path.abspath(runs), "service": service, "root": os.path.abspath(root), "host_root": o.get("host_root"),
                         "lines": o.get("lines"), "max_steps": o.get("max_steps"), "max_calls": o.get("max_calls"), "log": o.get("log"), "command": command,
                         "entries": o.get("entries")})
@@ -5681,6 +6166,7 @@ def main(argv):
     install_queue_hooks(rec)
     install_job_hooks(rec)
     install_thread_pool_hooks(rec)
+    install_db_driver_hooks(rec)
     fix_uvicorn_reload_on_windows()
     if opts.requests:
         follow_spawned({"runs": os.path.abspath(opts.runs), "service": service, "root": os.path.abspath(opts.root), "host_root": opts.host_root,

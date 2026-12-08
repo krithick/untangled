@@ -786,14 +786,25 @@ export function sqlSummary(statement) {
   if (verb === "SELECT" && !table) { const f = t.match(/^SELECT\s+([\w.]+)\s*\(/i); return f ? `SELECT ${f[1]}()` : "SELECT"; }
   return table ? `${verb} ${table.split(".").pop()}` : verb;
 }
+/* A MongoDB command (recorded as `find users {"filter": ...}`) in a few words: "find users", "insert orders". */
+export function mongoSummary(statement) {
+  const [name, coll] = String(statement || "").split(" ", 2);
+  return coll && !coll.startsWith("{") ? `${name} ${coll}` : name || "command";
+}
+/* MongoDB's `find users {...}` as the command and collection, then the rest indented. */
+export const mongoPretty = (statement) => {
+  const t = String(statement || ""), i = t.indexOf(" {");
+  if (i < 0) return t;
+  try { return `${t.slice(0, i)}\n${JSON.stringify(JSON.parse(t.slice(i + 1)), null, 2)}`; } catch { return t; }
+};
 /* A query as a message to its database: "SELECT tasks", answered "3 rows · 2.1 ms". Identical queries from
-   the same line in a row fold into a loop. */
+   the same line in a row fold into a loop. MongoDB commands are drawn the same way ("find users"). */
 function sqlNode(h, from, to, callAt) {
   const took = h.end != null && h.at != null ? ` · ${ms(h.end - h.at)}` : "";
-  const label = sqlSummary(h.statement);
+  const label = h.mongo ? mongoSummary(h.statement) : sqlSummary(h.statement);
   const n = { from, to, label, error: !!h.error, callAt, retAt: null, quiet: false, kids: [],
     reply: h.error ? `failed: ${h.error}` : h.rows != null ? `${h.rows} row${h.rows === 1 ? "" : "s"}${took}` : `done${took}` };
-  n.sql = { q: h.statement || "", ...(h.params ? { p: h.params } : {}), ...(h.db ? { db: h.db } : {}), ...(h.rows != null ? { rows: h.rows } : {}),
+  n.sql = { q: h.statement || "", ...(h.mongo ? { mg: 1 } : {}), ...(h.params ? { p: h.params } : {}), ...(h.db ? { db: h.db } : {}), ...(h.rows != null ? { rows: h.rows } : {}),
     ...(h.end != null && h.at != null ? { ms: ms(h.end - h.at) } : {}), ...(h.error ? { e: h.error } : {}) };
   n.sig = `${from}>${to}:sql:${h.statement}:${callAt}`;
   return n;
