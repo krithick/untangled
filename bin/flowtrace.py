@@ -321,7 +321,8 @@ class Recorder:
         if hit is None:
             real = os.path.realpath(filename) if filename and not filename.startswith("<") else ""
             hit = bool(real) and real != THIS and os.path.normcase(real).startswith(self._root_case) and \
-                "site-packages" not in real and "dist-packages" not in real
+                "site-packages" not in real and "dist-packages" not in real and os.path.isfile(real)
+            # (a file that isn't there: code compiled under a made-up name, such as Sanic's TouchUp naming it after the method)
             if not hit and real and ("site-packages" in real or "dist-packages" in real):
                 hit = self.installed_copy(real)
             self._inside[filename] = hit
@@ -3334,6 +3335,296 @@ def end_redis(pending, result=None, error=None):
                 pass
 
 
+def install_server_hooks(rec):
+    """Servers that aren't ASGI or WSGI, whose requests the tracer can't recognise by an app's arguments: aiohttp's
+    (aiohttp.web), Tornado's and Sanic's. Each runs a request in one method (aiohttp's RequestHandler._handle_request,
+    Tornado's RequestHandler._execute, Sanic.handle_request), wrapped here: the recording starts and ends with it,
+    as the request current in its context (CURRENT), and continues the trace of a traceparent header. The response's
+    status, headers and body are noted where the framework sends them (aiohttp's StreamResponse.prepare, write and
+    write_eof; Tornado's RequestHandler.flush; Sanic's response send), before any compression; server-sent events
+    are kept with when each went out, and a client that went away (its write failed, or Sanic cancelled the
+    handler) is noted. The request's body is the one the framework read by the end (aiohttp's read(), Tornado's
+    and Sanic's request.body). Tornado's own HTTP client (AsyncHTTPClient) adds traceparent and records hops too."""
+    kinds = ("aiohttp", "tornado", "sanic")
+
+    def first(pairs, name):
+        return next((str(v) for k, v in pairs if str(k).lower() == name), None)
+
+    def opened(kind, method, path, pairs, encoding=None):
+        req = Request(kind)
+        req.fill(method, path, first(pairs, "traceparent"))
+        if HEADERS:
+            req.headers = [header_pairs(pairs), None]
+        if BODIES:
+            req.bodies = [BodyTap(first(pairs, "content-type") or "", encoding), None]
+        return req, CURRENT.set(req)
+
+    def closed(req, token, body, error):
+        if body and req.bodies is not None and isinstance(body, (bytes, bytearray)):
+            req.bodies[0].add(bytes(body))
+        if error is not None and req.status is None and not isinstance(error, AWAIT_MACHINERY):
+            req.error = describe_error(type(error), error)
+        rec.finish(req)
+        try:
+            CURRENT.reset(token)
+        except Exception:
+            CURRENT.set(None)
+
+    def ours():
+        req = CURRENT.get()
+        return req if req is not None and req.kind in kinds and not req.done else None
+
+    def responded(req, status, pairs):
+        req.status = status
+        if req.headers is not None:
+            req.headers[1] = header_pairs(pairs)
+        if req.bodies is not None:
+            req.bodies[1] = response_tap(req, first(pairs, "content-type") or "", None)  # noted before compression
+
+    def sent(req, data):
+        if isinstance(data, str):
+            data = data.encode()
+        if not isinstance(data, (bytes, bytearray, memoryview)) or not data or req.done:
+            return
+        data = bytes(data)
+        req.sent_part(data)
+        if req.bodies is not None and req.bodies[1] is not None:
+            req.bodies[1].add(data)
+
+    def gone(req, error):
+        if req is not None and (isinstance(error, (ConnectionError, OSError)) or type(error).__name__ in ("StreamClosedError", "ClientConnectionResetError")
+                                or "connection lost" in str(error).lower()):
+            req.disconnected = True
+
+    def wrap_entry(owner, name, start):
+        """owner.name runs one request; start(self, *args) gives (kind, method, path, header pairs, body getter, encoding)."""
+        original = getattr(owner, name)
+        if getattr(original, "_untangle", False):
+            return
+
+        @functools.wraps(original)
+        async def entry(self, *args, **kwargs):
+            if not rec.requests or rec.stopped:
+                return await original(self, *args, **kwargs)
+            try:
+                kind, method, path, pairs, body, encoding = start(self, *args)
+            except Exception:
+                return await original(self, *args, **kwargs)
+            req, token = opened(kind, method, path, pairs, encoding)
+            error = None
+            try:
+                return await original(self, *args, **kwargs)
+            except BaseException as e:
+                error = e
+                if type(e).__name__ == "CancelledError" and req.status is not None:
+                    req.disconnected = True  # Sanic cancels the handler when the client goes away
+                raise
+            finally:
+                try:
+                    data = body()
+                except Exception:
+                    data = None
+                closed(req, token, data, error)
+        entry._untangle = True
+        setattr(owner, name, entry)
+
+    def aiohttp_protocol():
+        wp = sys.modules["aiohttp.web_protocol"]
+
+        def start(handler, request, *rest):
+            path = request.path_qs
+            return "aiohttp", request.method, path, list(request.headers.items()), lambda: getattr(request, "_read_bytes", None), None
+        wrap_entry(wp.RequestHandler, "_handle_request", start)
+
+    def aiohttp_response():
+        sr = sys.modules["aiohttp.web_response"].StreamResponse
+        prepare, write, write_eof = sr.prepare, sr.write, sr.write_eof
+        if getattr(prepare, "_untangle", False):
+            return
+
+        @functools.wraps(prepare)
+        async def prepare_(self, request):
+            result = await prepare(self, request)
+            req = ours()
+            if req is not None and req.status is None:
+                responded(req, self.status, list(self.headers.items()))
+            return result
+
+        @functools.wraps(write)
+        async def write_(self, data):
+            req = ours()
+            try:
+                result = await write(self, data)
+            except BaseException as e:
+                gone(req, e)
+                raise
+            if req is not None:
+                sent(req, data)
+            return result
+
+        @functools.wraps(write_eof)
+        async def write_eof_(self, data=b""):
+            req = ours()
+            if data and getattr(self, "_compressed_body", None) is not None and data is self._compressed_body:
+                data = getattr(self, "_body", None)  # the body as the app gave it, not compressed
+            try:
+                result = await write_eof(self, data) if data else await write_eof(self)
+            except BaseException as e:
+                gone(req, e)
+                raise
+            if req is not None and data:
+                sent(req, data)
+            return result
+        prepare_._untangle = True
+        sr.prepare, sr.write, sr.write_eof = prepare_, write_, write_eof_
+
+    def tornado_web():
+        tw = sys.modules["tornado.web"]
+        rh = tw.RequestHandler
+
+        def start(handler, *rest):
+            r = handler.request
+            return ("tornado", r.method, r.uri, list(r.headers.get_all()), lambda: r.body,
+                    r.headers.get("Content-Encoding"))
+        wrap_entry(rh, "_execute", start)
+        flush = rh.flush
+        if getattr(flush, "_untangle", False):
+            return
+
+        @functools.wraps(flush)
+        def flush_(self, *args, **kwargs):
+            req, chunk, written = ours(), None, True
+            if req is not None:
+                try:
+                    written, chunk = self._headers_written, b"".join(self._write_buffer)
+                except Exception:
+                    pass
+            fut = flush(self, *args, **kwargs)
+            if req is not None:
+                try:
+                    if not written:  # read once sent: flush adds the cookies set (Set-Cookie) as it writes them
+                        responded(req, self._status_code, list(self._headers.get_all()))
+                    if fut.done():  # the connection was closed already: the write failed at once
+                        failed = None if fut.cancelled() else fut.exception()
+                        if failed is not None:
+                            gone(req, failed)
+                            return fut
+                    else:
+                        fut.add_done_callback(lambda f: f.cancelled() or f.exception() is None or gone(req, f.exception()))
+                except Exception:
+                    pass
+                sent(req, chunk)
+            return fut
+        flush_._untangle = True
+        rh.flush = flush_
+
+    def sanic_start(sanic, request, *rest):
+        query = request.query_string
+        return ("sanic", request.method, request.path + ("?" + query if query else ""), list(request.headers.items()),
+                lambda: request.body, None)
+
+    def sanic_app():
+        wrap_entry(sys.modules["sanic.app"].Sanic, "handle_request", sanic_start)
+
+    def sanic_touchup():
+        """Sanic's TouchUp compiles handle_request again from its source when the app starts (dropping what it
+        doesn't use), which replaces the wrapper: it is put back around the new one."""
+        touchup = sys.modules["sanic.touchup.service"].TouchUp
+        run = touchup.run.__func__
+        if getattr(run, "_untangle", False):
+            return
+
+        @functools.wraps(run)
+        def run_(cls, app):
+            result = run(cls, app)
+            app_mod = sys.modules.get("sanic.app")
+            if app_mod is not None:
+                wrap_entry(app_mod.Sanic, "handle_request", sanic_start)
+            return result
+        run_._untangle = True
+        touchup.run = classmethod(run_)
+
+    def sanic_response():
+        base = sys.modules["sanic.response.types"].BaseHTTPResponse
+        send = base.send
+        if getattr(send, "_untangle", False):
+            return
+
+        @functools.wraps(send)
+        async def send_(self, data=None, end_stream=None):
+            req = ours()
+            try:
+                result = await send(self, data, end_stream)
+            except BaseException as e:
+                gone(req, e)
+                raise
+            if req is not None:
+                if req.status is None:  # the headers went out with this first send, and the body if it was given beforehand
+                    responded(req, self.status, list(self.headers.items()))
+                    if not data:
+                        data = getattr(self, "body", None)
+                sent(req, data)
+            return result
+        send_._untangle = True
+        base.send = send_
+
+    def tornado_client():
+        """Tornado's own HTTP client (AsyncHTTPClient.fetch): a traceparent header and a hop, ended when its future is."""
+        hc = sys.modules["tornado.httpclient"]
+        cls = hc.AsyncHTTPClient
+        fetch = cls.fetch
+        if getattr(fetch, "_untangle", False):
+            return
+
+        @functools.wraps(fetch)
+        def fetch_(self, request, raise_error=True, **kwargs):
+            pending = None
+            try:
+                if not isinstance(request, hc.HTTPRequest):
+                    request, kwargs = hc.HTTPRequest(url=request, **kwargs), {}
+                u = urllib.parse.urlsplit(request.url)
+                scheme, host, path = http_where(u.scheme, u.hostname, u.port, (u.path or "/") + ("?" + u.query if u.query else ""))
+                pending = rec.start_hop(str(request.method).upper(), host, path, request.headers.__setitem__, scheme=scheme)
+                taps = body_taps(pending[1]) if pending else None
+                if taps is not None and request.body:
+                    taps[0].kind = request.headers.get("Content-Type", "")
+                    taps[0].add(request.body)
+            except Exception:
+                taps = None
+            fut = fetch(self, request, raise_error=raise_error, **kwargs)
+            if not pending:
+                return fut
+
+            def done(f):
+                try:
+                    error = None if f.cancelled() else f.exception()
+                    resp = f.result() if not f.cancelled() and error is None else getattr(error, "response", None)
+                    if resp is None:
+                        rec.end_hop(pending, error=error if error is not None else Exception("cancelled"))
+                        return
+                    rec.end_hop(pending, status=resp.code)
+                    if HEADERS:
+                        pending[1]["requestHeaders"] = header_pairs(resp.request.headers.get_all())
+                        pending[1]["responseHeaders"] = header_pairs(resp.headers.get_all())
+                    if taps is not None and resp.body:
+                        taps[1] = BodyTap(resp.headers.get("Content-Type"))  # Tornado has already decompressed it
+                        taps[1].add(resp.body)
+                except Exception:
+                    pass
+            fut.add_done_callback(done)
+            return fut
+        fetch_._untangle = True
+        cls.fetch = fetch_
+
+    when_imported("tornado.httpclient", tornado_client)
+    when_imported("aiohttp.web_protocol", aiohttp_protocol)
+    when_imported("aiohttp.web_response", aiohttp_response)
+    when_imported("tornado.web", tornado_web)
+    when_imported("sanic.app", sanic_app)
+    when_imported("sanic.touchup.service", sanic_touchup)
+    when_imported("sanic.response.types", sanic_response)
+
+
 def install_granian_hooks(rec):
     """granian's WSGI glue (granian/wsgi.py) hands a streamed body to Rust as a ResponseIterWrap, whose __next__ and
     close Rust calls, on a thread of its own, once the glue has returned. In its place: one that keeps the request
@@ -4066,6 +4357,7 @@ def start_attached(o):
         install_sql_hooks(rec)
         install_redis_hooks(rec)
         install_granian_hooks(rec)
+        install_server_hooks(rec)
         follow_spawned({"runs": os.path.abspath(runs), "service": service, "root": os.path.abspath(root), "host_root": o.get("host_root"),
                         "lines": o.get("lines"), "max_steps": o.get("max_steps"), "max_calls": o.get("max_calls"), "log": o.get("log"), "command": command})
         threading.settrace(rec.tracer)              # threads started from now on
@@ -4418,6 +4710,7 @@ def main(argv):
     install_sql_hooks(rec)
     install_redis_hooks(rec)
     install_granian_hooks(rec)
+    install_server_hooks(rec)
     if opts.requests:
         follow_spawned({"runs": os.path.abspath(opts.runs), "service": service, "root": os.path.abspath(opts.root), "host_root": opts.host_root,
                         "lines": opts.lines, "max_steps": opts.max_steps, "max_calls": opts.max_calls, "log": True, "command": command})

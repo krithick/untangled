@@ -58,7 +58,7 @@ test("recordings of one trace are joined: each service's code sits under the HTT
 });
 
 const python = spawnSync("python3", ["--version"]).status === 0;
-const freePort = () => 20000 + Math.floor(Math.random() * 20000);
+const freePort = () => 20000 + Math.floor(Math.random() * 12000); // below the ports Linux hands out for outgoing connections (32768 up)
 /* Ctrl+C, after the servers have finished the last request (wsgiref's request handler swallows a Ctrl+C that
    lands while it is still closing a request), with a hard stop if one still doesn't exit, so a test can't hang. */
 const stopAll = async (procs) => {
@@ -863,21 +863,24 @@ const wsgiServers = { // how each is started (after flowtrace.py's own arguments
   cheroot: { title: ", under cheroot (CherryPy's server)", skip: !canImport(py, "cheroot") && "cheroot isn't installed", ready: null, together: 4,
     args: (kind, port) => ["-m", "cheroot", "--bind", `127.0.0.1:${port}`, "serve:application"] },
 };
-for (const [under, srv] of Object.entries(wsgiServers)) for (const kind of ["plain", "flask", "django"]) {
-  const python = srv.python || py;
-  const skip = srv.skip || (!(python === py ? hasWsgi[kind] : kind === "plain" || canImport(python, kind)) && `${kind} isn't installed`) || false;
-  test(`WSGI (${kind}${srv.title || ""}): the request's headers and body, the response's status, headers and body, server-sent events as they went out, and its calls out`, { skip, timeout: 30000 }, async () => {
-    const runs = fs.mkdtempSync(path.join(os.tmpdir(), `untangle-wsgi-${under}-${kind}-`));
-    const port = freePort(), cwd = path.join(root, "test/wsgi");
+/* The same checks for any server: o.kind names the service (and the X-Kind its /login answers with), o.args how
+   it's started after flowtrace.py's own arguments, o.ready the line it prints once it listens (or null), o.together
+   requests sent at once, o.green whether a worker serves them all in one thread, o.app the participant the
+   endpoints' module is drawn as. */
+const serverChecks = async (o) => {
+  const { kind, python, together } = o;
+  {
+    const runs = fs.mkdtempSync(path.join(os.tmpdir(), `untangle-server-${kind}-`));
+    const port = freePort(), cwd = o.cwd;
     // another service, which answers /quote?n=N after 40 ms
     const upstream = http.createServer((q, r) => setTimeout(() => r.writeHead(200, { "Content-Type": "application/json" })
       .end(JSON.stringify({ n: new URL(q.url, "http://x").searchParams.get("n"), price: 5 })), 40));
     await new Promise((r) => upstream.listen(0, "127.0.0.1", r));
-    const server = runPy(python, ["--requests", "--runs", runs, "--service", kind, ...srv.args(kind, port)],
-      { cwd, env: { ...process.env, WSGI_KIND: kind, UPSTREAM: `http://127.0.0.1:${upstream.address().port}` }, stdio: ["ignore", "pipe", "pipe"] });
-    const together = srv.together, relays = [0, 1, 2, 3, 4, 5]; // requests at once, served in each worker's threads or greenlets
+    const server = runPy(python, ["--requests", "--runs", runs, "--service", kind, ...o.args(port)],
+      { cwd, env: { ...process.env, ...o.env, UPSTREAM: `http://127.0.0.1:${upstream.address().port}` }, stdio: ["ignore", "pipe", "pipe"] });
+    const relays = [0, 1, 2, 3, 4, 5]; // requests at once, served in each worker's threads, greenlets or tasks
     try {
-      if (srv.ready) await waitForLine(server, srv.ready);
+      if (o.ready) await waitForLine(server, o.ready);
       else await waitForPort(port); // prints nothing once it listens
       const quotes = await Promise.all(relays.map((n) => fetch(`http://127.0.0.1:${port}/relay?n=${n}`).then((r) => r.json())));
       assert.deepEqual(quotes.map((q) => q.n), relays.map(String), "each relay gets its own quote");
@@ -906,7 +909,7 @@ for (const [under, srv] of Object.entries(wsgiServers)) for (const kind of ["pla
       assert.equal(JSON.parse(r.hops[0].responseBody).n, n);
       assert.equal(r.calls.find((c) => c.id === r.hops[0].caller).name, "quote", "made by quote()");
     }
-    if (srv.green) { // more relays waited at once than the two workers could have served one by one
+    if (o.green) { // more relays waited at once than the two workers could have served one by one
       const edges = relayed.flatMap((r) => [[r.startedAt, 1], [r.startedAt + r.duration, -1]]).sort((a, b) => a[0] - b[0] || a[1] - b[1]);
       let now = 0, most = 0;
       for (const [, step] of edges) most = Math.max(most, (now += step));
@@ -926,7 +929,7 @@ for (const [under, srv] of Object.entries(wsgiServers)) for (const kind of ["pla
     assert.ok(gone.eventCount >= 2 && gone.eventCount === gone.events.length, `${kind}: the events sent before it did (not the one whose write failed)`);
     assert.doesNotMatch(JSON.stringify(docs), /tk-909/);
     const hit = stitchRecordings(docs.filter((x) => x.request.path === "/events"))[0].source;
-    const app = under === "wsgiref" ? `${kind}__serve_py` : `${kind}__serve`; // run as a script (serve.py), or imported as the module serve (uWSGI's uwsgi_file_serve shown as serve)
+    const app = o.app;
     assert.match(hit, new RegExp(String.raw`returns \{'n': 0, 'token': '‹hidden›'\}\n\s+${app}--\)Client: event \{"n": 0, "token": "‹hidden›"\}`), `${kind}: drawn right after the code that made it`);
     assert.doesNotMatch(hit, /uwsgi_file/);
     assert.match(hit, new RegExp(`${kind}-->>Client: reply 200, event stream · 3 events · `));
@@ -941,7 +944,28 @@ for (const [under, srv] of Object.entries(wsgiServers)) for (const kind of ["pla
     assert.equal(hdr(s.request.responseHeaders, "x-kind"), "stream");
     assert.equal(hdr(q.responseHeaders, "set-cookie"), "<hidden>");
     assert.doesNotMatch(JSON.stringify(q), /s3cr3t|"pw"|tok_ana|sid=abc/);
-  });
+  }
+};
+for (const [under, srv] of Object.entries(wsgiServers)) for (const kind of ["plain", "flask", "django"]) {
+  const python = srv.python || py;
+  const skip = srv.skip || (!(python === py ? hasWsgi[kind] : kind === "plain" || canImport(python, kind)) && `${kind} isn't installed`) || false;
+  test(`WSGI (${kind}${srv.title || ""}): the request's headers and body, the response's status, headers and body, server-sent events as they went out, and its calls out`, { skip, timeout: 30000 },
+    () => serverChecks({ kind, python, cwd: path.join(root, "test/wsgi"), env: { WSGI_KIND: kind }, args: (port) => srv.args(kind, port), ready: srv.ready, together: srv.together, green: srv.green,
+      app: under === "wsgiref" ? `${kind}__serve_py` : `${kind}__serve` })); // run as a script (serve.py), or imported as the module serve (uWSGI's uwsgi_file_serve shown as serve)
+}
+
+/* Servers that are neither ASGI nor WSGI (aiohttp.web, Tornado, Sanic): each request is the method that runs it,
+   and the response is noted where the framework sends it. Their /relay calls the other service with httpx. */
+const ownServers = [ // the service, how it's started, the line it prints once it listens, the module the endpoints are drawn as, and what it needs
+  ["aiohttp", (port) => ["app.py", "aiohttp", String(port)], "listening", "aiohttp__app_py", "aiohttp, httpx"],
+  ["tornado", (port) => ["app.py", "tornado", String(port)], "listening", "tornado__Events", "tornado"], // its endpoints are methods of handler classes; its /relay uses Tornado's own client
+  ["sanic", (port) => ["-m", "sanic", "app:sanic_app", "--factory", "--host", "127.0.0.1", "--port", String(port), "--single-process"], "Worker ready", "sanic__app", "sanic, httpx"],
+  ["sanic", (port) => ["-m", "sanic", "app:sanic_app", "--factory", "--host", "127.0.0.1", "--port", String(port), "--workers", "2"], "Worker ready", "sanic__app", "sanic, httpx", " with 2 worker processes"],
+];
+for (const [kind, args, ready, app, needs, title = ""] of ownServers) {
+  test(`${kind}${title}: the request's headers and body, the response's status, headers and body, server-sent events as they went out, and its calls out`,
+    { skip: !canImport(py, needs) && `${needs} isn't installed`, timeout: 30000 },
+    () => serverChecks({ kind, python: py, cwd: path.join(root, "test/servers"), env: {}, args, ready, together: 4, green: true, app }));
 }
 
 /* ASGI worker processes: hypercorn runs the app in worker processes even by default (one), and uvicorn with --workers
