@@ -392,25 +392,30 @@ function stitchTrace(group, opts) {
     const node = (c, from) => { const to = keyOf(c); return callNode(fix(c), from, to, under(c.id, to)); };
     return { under, node, keyOf, calls };
   }
-  /* Kafka: the producer publishes to the topic and goes on; each consumer that processed the message takes it
-     from the topic later. Async arrows (-)) and no replies, because nothing answers a message. */
-  const topicKey = (t) => name(`topic|${t}`, `${t} (Kafka topic)`);
-  const queueKey = (q) => name(`queue|${q}`, `${q} (Celery queue)`);
-  /* Celery works the same way: the sender queues the task and goes on; a worker runs it later. A task that
-     didn't succeed answers the queue with its state (FAILURE, RETRY), as Celery records it. */
-  function consumeNode(c, from, publishedAt) {
-    const m = c.messaging || {}, entry = name(svcKey(c.service || "service"), c.service || "service");
+  /* Message brokers (Kafka, RabbitMQ, SQS, NATS): the producer publishes to the topic (exchange, queue, subject)
+     and goes on; each consumer that processed the message takes it from there later. Async arrows (-)) and no
+     replies, because nothing answers a message. */
+  const topicKey = (sys, t, where) => (sys === "kafka" ? name(`topic|${t}`, `${t} (Kafka topic)`)
+    : name(`topic|${sys}|${placeWhere(sys, where)}|${t}`, `${t} (${placeName(sys, where)})`));
+  /* Task queues (Celery, RQ, Dramatiq, arq) work the same way: the sender queues the task and goes on; a worker
+     runs it later. A task that didn't succeed answers the queue with its state (FAILURE, RETRY). */
+  const queueKey = (sys, q) => (sys === "celery" ? name(`queue|${q || "celery"}`, `${q || "celery"} (Celery queue)`)
+    : name(`queue|${sys}|${q || "default"}`, `${q || "default"} (${TASK_SYSTEMS[sys] || sys} queue)`));
+  const placeOf = (sys, m) => (TASK_SYSTEMS[sys] ? queueKey(sys, m.queue) : topicKey(sys, m.topic, m.where));
+  function consumeNode(c, from, publishedAt, sentTo) {
+    const m = c.messaging || {}, entry = name(svcKey(c.service || "service"), c.service || "service"), task = !!TASK_SYSTEMS[m.system];
     const lag = publishedAt != null && c.startedAt != null ? c.startedAt - publishedAt : null;
     const later = lag != null && lag >= 0 ? ` · ${ms(lag)} later` : "";
-    const q = c.request || {}, failed = m.system === "celery" && !!q.status && q.status !== "SUCCESS";
-    const ran = m.system === "celery" && q.status === "SUCCESS" && m.result != null; // what the task returned
+    const q = c.request || {}, failed = task && !!q.status && q.status !== "SUCCESS";
+    const ran = task && q.status === "SUCCESS" && m.result != null; // what the task returned
+    const via = (c.viaOutbox || (sentTo != null && m.topic !== sentTo)) && m.topic; // a RabbitMQ queue an exchange routed it to
     const n = { from, to: entry, arrow: "-)", quiet: !failed && !ran, error: failed, callAt: null, retAt: null,
-      label: m.system === "celery" ? `run ${String(m.task || "task").split(".").pop()}${m.retries ? ` (retry ${m.retries})` : ""}${later}`
-        : `consume${c.viaOutbox && m.topic ? ` from ${m.topic}` : ""}${m.count > 1 ? ` ${m.count} messages` : ""}${m.group ? ` (group ${m.group})` : ""}${later}`,
+      label: task ? `run ${taskName(m.task)}${m.retries ? ` (retry ${m.retries})` : ""}${later}`
+        : `consume${via ? ` from ${m.topic}` : ""}${m.count > 1 ? ` ${m.count} messages` : ""}${m.group ? ` (group ${m.group})` : ""}${later}`,
       reply: failed ? `${q.status}${q.error ? `: ${q.error}` : ""}` : ran ? `SUCCESS${m.result !== "None" ? ` · returns ${m.result.length > 50 ? m.result.slice(0, 49) + "…" : m.result}` : ""}` : "",
       kids: nodesOf(c, entry) };
-    if (m.system === "celery" && (m.args || m.result != null || failed)) n.sql = celeryDetail({ ...m, state: q.status, error: q.error }, "ran");
-    if (m.system === "kafka" && (m.payload || m.headers)) n.sql = kafkaDetail({ topic: m.topic, key: m.key, payload: m.payload, headers: m.headers, partition: m.partition, offset: m.offset, count: m.count }, "received");
+    if (task && (m.args || m.result != null || failed)) n.sql = taskDetail({ ...m, state: q.status, error: q.error }, "ran", m.system);
+    if (!task && (m.payload || m.headers)) n.sql = messageDetail(m, "received", m.system);
     n.sig = `consume:${c.span}`;
     return n;
   }
@@ -423,14 +428,16 @@ function stitchTrace(group, opts) {
   }
   function hopNode(d, h, from) {
     if (h.kind === "sql" || h.kind === "redis") { const [k, v] = storeOf(h); return (h.kind === "redis" ? redisNode : sqlNode)(h, from, name(k, v), whereAt(rel(d, h.callFile), h.callLine, h.callCode)); }
-    if (h.kind === "kafka" || h.kind === "celery") {
-      const to = h.kind === "celery" ? queueKey(h.queue || "celery") : topicKey(h.topic);
+    const sys = hopSystem(h);
+    if (sys) {
+      const task = !!TASK_SYSTEMS[sys], to = placeOf(sys, h);
       const publishedAt = d.startedAt != null && h.at != null ? d.startedAt + h.at : null;
       const n = { from, to, arrow: "-)", quiet: true, error: false, retAt: null,
-        label: h.kind === "celery" ? `send task ${String(h.task || "task").split(".").pop()}` : `publish${h.key != null ? ` key=${h.key}` : ""}`, callAt: whereAt(rel(d, h.callFile), h.callLine, h.callCode),
-        kids: (reached.get(h.span) || []).map((c) => consumeNode(c, to, publishedAt)) };
-      if (h.kind === "kafka" && (h.payload || h.headers)) n.sql = kafkaDetail(h, "sent");
-      if (h.kind === "celery" && h.args) n.sql = celeryDetail(h, "sent");
+        label: task ? `send task ${taskName(h.task)}` : `publish${h.key != null ? ` ${KEY_WORD[sys] || "key="}${h.key}` : ""}${h.count > 1 ? ` ${h.count} messages` : ""}`,
+        callAt: whereAt(rel(d, h.callFile), h.callLine, h.callCode),
+        kids: (reached.get(h.span) || []).map((c) => consumeNode(c, to, publishedAt, h.topic)) };
+      if (!task && (h.payload || h.headers)) n.sql = messageDetail(h, "sent", sys);
+      if (task && h.args) n.sql = taskDetail(h, "sent", sys);
       n.sig = `hop:${h.span}`;
       return n;
     }
@@ -460,8 +467,8 @@ function stitchTrace(group, opts) {
     first.push(from);
     top.push(w.node(focusCall, from));
   } else for (const r of roots) {
-    if (r.messaging && (r.messaging.system === "kafka" || r.messaging.system === "celery")) { // its sender wasn't recorded
-      const from = r.messaging.system === "celery" ? queueKey(r.messaging.queue || "celery") : topicKey(r.messaging.topic);
+    if (r.messaging && (TASK_SYSTEMS[r.messaging.system] || MESSAGE_SYSTEMS[r.messaging.system])) { // its sender wasn't recorded
+      const from = placeOf(r.messaging.system, r.messaging);
       first.push(from);
       top.push(consumeNode(r, from, null));
     } else if (r.request && r.request.method === "WS") {
@@ -707,7 +714,7 @@ function byRunningCall(calls, events) {
 
 /* What a recording was: "POST /checkout", "gRPC shop.Inventory/Reserve", "Message on order-events", "Run of x.py". */
 export function hitTitle(d) {
-  if (d.messaging && d.messaging.system === "celery") return `Task ${d.messaging.task}`;
+  if (d.messaging && TASK_SYSTEMS[d.messaging.system]) return `Task ${d.messaging.task}`;
   if (d.messaging) return `Message on ${d.messaging.topic}`;
   if (!d.request) return `Run of ${scriptName(d)}`;
   if (d.request.method === "WS") return `${gqlLabels(d.request.messages, d.request.protocol) ? "GraphQL over WebSocket" : "WebSocket"} ${d.request.path}`;
@@ -816,16 +823,33 @@ function httpNode(h, from, to, callAt, kids = []) {
   n.sig = `${from}>${to}:http:${h.method} ${h.path}:${callAt}`;
   return n;
 }
-/* A Celery task's details for the editor: the task, its id, queue and arguments; where it ran, its result or error. */
-function celeryDetail(t, dir) {
-  return { k: "celery", q: String(t.task || ""), d: dir, ...(t.id ? { id: t.id } : {}), ...(t.queue ? { queue: t.queue } : {}),
+/* Task queues and message brokers, as diagrams name them. A hop is {kind: "celery"} or {kind: "kafka"}, or
+   {kind: "task" | "message", system}. */
+export const TASK_SYSTEMS = { celery: "Celery", rq: "RQ", dramatiq: "Dramatiq", arq: "arq" };
+export const MESSAGE_SYSTEMS = { kafka: "Kafka", rabbitmq: "RabbitMQ", sqs: "SQS", nats: "NATS" };
+export const hopSystem = (h) => (h.kind === "celery" || h.kind === "kafka" ? h.kind : h.kind === "task" || h.kind === "message" ? h.system || null : null);
+const KEY_WORD = { rabbitmq: "routing key ", sqs: "group " };
+const placeWhere = (sys, where) => (sys === "rabbitmq" ? where || "queue" : "");
+/* Where a message goes: "RabbitMQ exchange", "RabbitMQ queue", "SQS queue", "NATS subject", "Kafka topic". */
+export const placeName = (sys, where) => (sys === "rabbitmq" ? `RabbitMQ ${placeWhere(sys, where)}` : sys === "nats" ? "NATS subject"
+  : sys === "sqs" ? "SQS queue" : `${MESSAGE_SYSTEMS[sys] || sys} topic`);
+const taskName = (t) => String(t || "task").split(".").pop();
+/* A task's details for the editor: the task, its id, queue and arguments; where it ran, its result or error.
+   Celery's are {k: "celery"}; other task queues' {k: "task", sys}. */
+function taskDetail(t, dir, sys) {
+  const other = sys && sys !== "celery";
+  return { k: other ? "task" : "celery", ...(other ? { sys } : {}), q: String(t.task || ""), d: dir, ...(t.id ? { id: t.id } : {}), ...(t.queue ? { queue: t.queue } : {}),
     ...(t.args ? { a: t.args } : {}), ...(t.eta ? { eta: t.eta } : {}), ...(t.retries ? { retries: t.retries } : {}),
     ...(t.state ? { st: t.state } : {}), ...(t.result != null ? { r: t.result } : {}), ...(t.error ? { e: t.error } : {}) };
 }
-/* A Kafka message's details for the editor: topic, key, headers and payload ("%% sql: N {k: "kafka", ...}"). */
-function kafkaDetail(m, dir) {
-  return { k: "kafka", q: String(m.topic || ""), d: dir, ...(m.key != null ? { key: m.key } : {}), ...(m.partition != null ? { part: m.partition } : {}),
-    ...(m.offset != null ? { off: m.offset } : {}), ...(m.count > 1 ? { n: m.count } : {}), ...(m.headers ? { h: m.headers } : {}), ...(m.payload ? { pl: m.payload } : {}) };
+/* A message's details for the editor: topic, key, headers and payload ("%% sql: N {k: "kafka", ...}"). Kafka's
+   are {k: "kafka"}; other brokers' {k: "msg", sys, w: where it went (RabbitMQ: "exchange" or "queue")}. */
+function messageDetail(m, dir, sys) {
+  const other = sys && sys !== "kafka";
+  return { k: other ? "msg" : "kafka", ...(other ? { sys } : {}), q: String(m.topic || ""), d: dir, ...(other && m.where ? { w: m.where } : {}),
+    ...(m.key != null ? { key: m.key } : {}), ...(m.partition != null ? { part: m.partition } : {}),
+    ...(m.offset != null ? { off: m.offset } : {}), ...(m.exchange ? { ex: m.exchange } : {}), ...(m.redelivered ? { re: true } : {}),
+    ...(m.messageId ? { id: m.messageId } : {}), ...(m.count > 1 ? { n: m.count } : {}), ...(m.headers ? { h: m.headers } : {}), ...(m.payload ? { pl: m.payload } : {}) };
 }
 /* The path without its query string, which the message's details show in full. */
 const shortPath = (p) => { const t = String(p || "/").split("?")[0]; return t.length > 60 ? t.slice(0, 59) + "…" : t; };

@@ -56,7 +56,7 @@ export function splitCommand(cmd) {
 /** A service's "run" command → the recorder's arguments (script.py args, or -m module args), with notes about
     what was changed: --reload is dropped (it restarts in a new process the recorder doesn't follow). */
 // Console scripts whose module has another name.
-const MODULES = { "django-admin": "django" };
+const MODULES = { "django-admin": "django", rq: "rq.cli" }; // commands whose module has another name
 export function recorderArgs(run) {
   const { tokens, env } = splitCommand(run);
   const notes = [];

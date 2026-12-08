@@ -267,6 +267,10 @@ class Request:
         return round((t - self.t0) * 1000, 3)
 
 
+NO_RESULT = object()  # a task that ended without a result to show (task_ended)
+# Set while a call already recorded as a hop of its own runs (an SQS API call, whose HTTP request isn't drawn too).
+UNDER_HOP = contextvars.ContextVar("untangle_under_hop", default=False)
+
 # The request being recorded. A context variable, not a thread-local: under asyncio many requests share one
 # thread, each in its own task with its own context, and Starlette copies the context into the thread pool
 # that runs FastAPI's sync endpoints. New threads start with an empty context.
@@ -1013,7 +1017,7 @@ class Recorder:
         """An outgoing HTTP (or gRPC) call: adds traceparent, notes who made it and from which line. Returns a
         handle for end_hop, or None."""
         req = self.current()
-        if req is None or req.done:
+        if req is None or req.done or UNDER_HOP.get():
             return None
         span = new_id(8)
         set_header("traceparent", "00-%s-%s-01" % (req.trace_id(), span))
@@ -1083,6 +1087,102 @@ class Recorder:
             return
         self.open_messages.add(req)
         CURRENT.set(req)
+
+    # ---- task queues and message brokers other than Celery and Kafka (see install_queue_hooks) ----
+    def task_sent(self, system, task, task_id, queue, args=None, eta=None):
+        """A task queued (RQ, Dramatiq, arq): a "task" hop {system, task, id, queue, args}. Returns the traceparent
+        to send with it, or None outside a recording."""
+        req = self.current()
+        if req is None or req.done:
+            return None
+        span = new_id(8)
+        hop = self.new_hop(req, {"span": span, "kind": "task", "system": system, "task": str(task), "queue": str(queue or "default")})
+        hop["end"] = hop["at"]
+        if task_id:
+            hop["id"] = str(task_id)
+        if BODIES and args:
+            hop["args"] = args
+        if eta:
+            hop["eta"] = str(eta)
+        return "00-%s-%s-01" % (req.trace_id(), span)
+
+    def task_started(self, system, task, task_id, queue, traceparent, args=None, retries=0):
+        """A worker starts a task: its own recording, continuing the sender's trace. Returns (request, token) for
+        task_ended, or None (not --requests, or run inside a request, which it is then part of)."""
+        if not self.requests or self.stopped:
+            return None
+        current = CURRENT.get()
+        if current is not None and not current.done and current.kind != system:
+            return None
+        req = Request(system)
+        req.fill("TASK", str(task), traceparent)
+        req.messaging = {"system": system, "task": str(task), "id": str(task_id) if task_id else None, "queue": queue, "retries": retries or 0}
+        if BODIES and args:
+            req.messaging["args"] = args
+        return req, CURRENT.set(req)
+
+    def task_ended(self, started, error=None, result=NO_RESULT):
+        if not started:
+            return
+        req, token = started
+        if error is not None:
+            req.status = "FAILURE"
+            req.error = describe_error(type(error), error)
+        else:
+            req.status = "SUCCESS"
+            if BODIES and result is not NO_RESULT:
+                req.messaging["result"] = var_text(result)
+        self.finish(req)
+        try:
+            CURRENT.reset(token)
+        except Exception:
+            CURRENT.set(None)
+
+    def message_sent(self, system, topic, key=None, value=None, headers=None, where=None, count=1):
+        """A message published (RabbitMQ, SQS, NATS): a "message" hop {system, topic, key, payload, headers}.
+        Returns the traceparent to send with it, or None outside a recording."""
+        req = self.current()
+        if req is None or req.done:
+            return None
+        span = new_id(8)
+        hop = self.new_hop(req, {"span": span, "kind": "message", "system": system, "topic": str(topic)})
+        hop["end"] = hop["at"]
+        if where:
+            hop["where"] = where
+        if count > 1:
+            hop["count"] = count
+        if key not in (None, ""):
+            hop["key"] = key_text(key)
+        traceparent = "00-%s-%s-01" % (req.trace_id(), span)
+        message_details(hop, value, list(with_traceparent(headers, traceparent)) if HEADERS else None)
+        return traceparent
+
+    def message_received(self, system, topic, traceparent, key=None, value=None, headers=None, count=1, extra=None):
+        """A message (or a batch) received outside any request: its processing is a recording of its own,
+        continuing the publisher's trace. Returns the request, for message_finished, or None."""
+        if not self.requests or self.stopped:
+            return None
+        current = CURRENT.get()
+        if current is not None and not current.done and current.kind != system:
+            return None  # received inside a request: part of it
+        req = Request(system)
+        req.fill("CONSUME", str(topic), traceparent)
+        req.messaging = {"system": system, "topic": str(topic), "count": count}
+        if key not in (None, ""):
+            req.messaging["key"] = key_text(key)
+        if extra:
+            req.messaging.update({k: v for k, v in extra.items() if v is not None})
+        message_details(req.messaging, value, headers)
+        self.open_messages.add(req)
+        return req
+
+    def message_finished(self, req, error=None):
+        if req is None or req.done:
+            return
+        if error is not None and not isinstance(error, AWAIT_MACHINERY):
+            req.error = describe_error(type(error), error)
+        self.open_messages.discard(req)
+        self.finish(req)
 
     @staticmethod
     def request_doc(req):
@@ -3294,12 +3394,16 @@ def redis_where(client):
         return "redis"
 
 
+QUEUE_LIBRARY = re.compile(r"/(kombu|celery|rq|arq|dramatiq)/")
+
+
 def from_queue_library():
-    """Is redis being used by Celery's or kombu's own machinery (sending a task, polling)? Those show as celery hops."""
+    """Is redis being used by a task queue's own machinery (Celery's or kombu's, RQ's, arq's, Dramatiq's: sending a
+    task, polling)? Those show as celery or task hops."""
     f, n = sys._getframe(3), 0
     while f is not None and n < 40:
         name = f.f_code.co_filename.replace("\\", "/")
-        if "/kombu/" in name or "/celery/" in name:
+        if QUEUE_LIBRARY.search(name):
             return True
         f, n = f.f_back, n + 1
     return False
@@ -3783,14 +3887,7 @@ def install_celery_hooks(rec):
         running = {}  # task id -> (request, context token)
 
         def task_args(task, args, kwargs):
-            """[[name, value], ...]: named after the task function's parameters, secret-looking ones hidden."""
-            args, kwargs = list(args or ()), dict(kwargs or {})
-            try:
-                import inspect
-                items = list(inspect.signature(task.run).bind_partial(*args, **kwargs).arguments.items())
-            except Exception:
-                items = [("arg%d" % i, a) for i, a in enumerate(args)] + list(kwargs.items())
-            return [[n, "<hidden>" if SECRET.search(n) else var_text(v)] for n, v in items]
+            return named_args(getattr(task, "run", None), args, kwargs)
 
         def published(sender=None, headers=None, body=None, routing_key=None, **kw):
             try:
@@ -3871,6 +3968,633 @@ def install_celery_hooks(rec):
         signals.task_failure.connect(failed, weak=False)
         signals.task_postrun.connect(finished, weak=False)
     when_imported("celery", celery_hooks)
+
+
+def named_args(fn, args, kwargs, skip=0):
+    """[[name, value], ...]: a task's arguments, named after fn's parameters (the first `skip` of them not shown,
+    such as arq's ctx), secret-looking ones hidden. Without fn (or if they don't fit it): arg0, arg1..."""
+    args, kwargs = list(args or ()), dict(kwargs or {})
+    try:
+        import inspect
+        items = list(inspect.signature(fn).bind_partial(*([None] * skip + args), **kwargs).arguments.items())[skip:]
+    except Exception:
+        items = [("arg%d" % i, a) for i, a in enumerate(args)] + list(kwargs.items())
+    return [[n, "<hidden>" if SECRET.search(str(n)) else var_text(v)] for n, v in items]
+
+
+ARQ_SEND = contextvars.ContextVar("untangle_arq_send", default=None)  # traceparent of the arq job being queued
+ARQ_TP = contextvars.ContextVar("untangle_arq_tp", default=None)      # traceparent of the arq job about to run
+
+
+def install_queue_hooks(rec):
+    """Task queues and message brokers besides Celery and Kafka, each if installed. Sending adds a traceparent to
+    what is sent and records a hop: {kind: "task", system, task, id, queue, args} for a task queue (RQ, Dramatiq,
+    arq), {kind: "message", system, topic, key, payload, headers} for a broker (RabbitMQ through pika or aio-pika,
+    SQS through boto3, NATS). In the worker or consumer each task, or message, is a recording of its own that
+    continues the sender's trace:
+       - RQ: Job.create puts the traceparent in job.meta, saved with the job; Job.perform runs it (in the work horse).
+       - Dramatiq: a middleware added to every broker, through message options.
+       - arq: a key added to the job's serialized data; the worker's functions are wrapped.
+       - pika: basic_publish puts it in the message's headers; basic_consume callbacks, BlockingChannel.consume().
+       - aio-pika: Exchange.publish; Queue.consume callbacks, and `async for message in queue.iterator()`.
+       - SQS: a message attribute, through botocore's (and aiobotocore's) _make_api_call.
+       - NATS: a message header; subscribe callbacks, `async for msg in sub.messages` and next_msg().
+    A message fetched by a loop (an iterator, ReceiveMessage, next_msg) is processed until the loop fetches again;
+    one handed to a callback, until the callback returns. A task run inside a request (RQ's is_async=False) is
+    part of that request."""
+    import inspect
+
+    def handled(req, fn, *args):
+        """Runs a consumer's callback as the processing of the message recorded as req."""
+        token = CURRENT.set(req) if req is not None else None
+        try:
+            result = fn(*args)
+        except BaseException as e:
+            rec.message_finished(req, e)
+            raise
+        else:
+            rec.message_finished(req)
+            return result
+        finally:
+            if token is not None:
+                try:
+                    CURRENT.reset(token)
+                except Exception:
+                    CURRENT.set(None)
+
+    async def handled_async(req, fn, *args):
+        token = CURRENT.set(req) if req is not None else None
+        try:
+            result = fn(*args)
+            if inspect.isawaitable(result):
+                result = await result
+        except BaseException as e:
+            rec.message_finished(req, e)
+            raise
+        else:
+            rec.message_finished(req)
+            return result
+        finally:
+            if token is not None:
+                try:
+                    CURRENT.reset(token)
+                except Exception:
+                    CURRENT.set(None)
+
+    polled = {}  # (consumer object, task or thread) -> the message it fetched last, processed until it fetches again
+
+    def poller(owner):
+        task = None
+        try:
+            import asyncio
+            task = asyncio.current_task()
+        except Exception:
+            pass
+        return (id(owner), id(task) if task is not None else threading.get_ident())
+
+    def poll_done(owner):
+        rec.message_finished(polled.pop(poller(owner), None))
+
+    def poll_start(owner, req):
+        if req is not None:
+            polled[poller(owner)] = req
+            CURRENT.set(req)
+
+    def ended(started, run):
+        """Runs a task (run()) as the recording task_started began."""
+        try:
+            result = run()
+        except BaseException as e:
+            rec.task_ended(started, e)
+            raise
+        rec.task_ended(started, result=result)
+        return result
+
+    # ---- RQ ----
+    def rq_hooks():
+        from rq.job import Job
+
+        def job_args(job):
+            if not BODIES:
+                return None
+            try:
+                fn = job.func
+            except Exception:
+                fn = None
+            return named_args(fn, job.args, job.kwargs)
+
+        create = Job.__dict__["create"].__func__
+
+        @functools.wraps(create)
+        def create_job(cls, *args, **kwargs):
+            job = create(cls, *args, **kwargs)
+            try:
+                req = rec.current()
+                if req is not None and not req.done:
+                    tp = rec.task_sent("rq", job.func_name, job.id, job.origin, job_args(job))
+                    if tp:
+                        job.meta["traceparent"] = tp
+            except Exception:
+                pass
+            return job
+        Job.create = classmethod(create_job)
+
+        perform = Job.perform
+
+        @functools.wraps(perform)
+        def perform_job(self):
+            started = None
+            try:
+                started = rec.task_started("rq", self.func_name, self.id, self.origin, (self.meta or {}).get("traceparent"),
+                                           job_args(self), self.number_of_retries or 0)
+            except Exception:
+                pass
+            return ended(started, lambda: perform(self))
+        Job.perform = perform_job
+    when_imported("rq.job", rq_hooks)
+
+    # ---- Dramatiq ----
+    def dramatiq_hooks():
+        from dramatiq.broker import Broker
+        from dramatiq.common import q_name
+        from dramatiq.middleware import Middleware
+        running = {}  # message id -> (request, token)
+
+        def actor_args(broker, message):
+            if not BODIES:
+                return None
+            try:
+                fn = broker.get_actor(message.actor_name).fn
+            except Exception:
+                fn = None
+            return named_args(fn, message.args, message.kwargs)
+
+        class UntangleMiddleware(Middleware):
+            def before_enqueue(self, broker, message, delay):
+                try:
+                    tp = rec.task_sent("dramatiq", message.actor_name, message.message_id, q_name(message.queue_name),
+                                       actor_args(broker, message), "in %gs" % (delay / 1000.0) if delay else None)
+                    if tp:
+                        message.options["traceparent"] = tp
+                except Exception:
+                    pass
+
+            def before_process_message(self, broker, message):
+                try:
+                    started = rec.task_started("dramatiq", message.actor_name, message.message_id, q_name(message.queue_name),
+                                               message.options.get("traceparent"), actor_args(broker, message), message.options.get("retries", 0))
+                    if started:
+                        running[message.message_id] = started
+                except Exception:
+                    pass
+
+            def after_process_message(self, broker, message, *, result=None, exception=None):
+                started = running.pop(message.message_id, None)
+                if started:
+                    rec.task_ended(started, exception, result)
+
+            def after_skip_message(self, broker, message):
+                started = running.pop(message.message_id, None)
+                if started:
+                    started[0].messaging["skipped"] = True
+                    rec.task_ended(started)
+
+        init = Broker.__init__
+
+        @functools.wraps(init)
+        def broker_init(self, *args, **kwargs):
+            init(self, *args, **kwargs)
+            try:
+                if not any(isinstance(m, UntangleMiddleware) for m in self.middleware):
+                    self.add_middleware(UntangleMiddleware())
+            except Exception:
+                pass
+        Broker.__init__ = broker_init
+    when_imported("dramatiq", dramatiq_hooks)  # the whole package: dramatiq.broker is imported before Middleware is
+
+    # ---- arq ----
+    def arq_connections_hooks():
+        import pickle
+        import uuid
+        connections = sys.modules["arq.connections"]  # (arq, the package, may still be importing it)
+        ArqRedis = connections.ArqRedis
+        enqueue = ArqRedis.enqueue_job
+
+        @functools.wraps(enqueue)
+        async def enqueue_job(self, function, *args, **kwargs):
+            tp = None
+            try:
+                req = rec.current()
+                if req is not None and not req.done:
+                    kwargs["_job_id"] = kwargs.get("_job_id") or uuid.uuid4().hex  # what arq would make
+                    shown = {k: v for k, v in kwargs.items() if not k.startswith("_")}
+                    when = kwargs.get("_defer_until") or kwargs.get("_defer_by")
+                    tp = rec.task_sent("arq", function, kwargs["_job_id"], kwargs.get("_queue_name") or self.default_queue_name,
+                                       named_args(None, args, shown) if BODIES else None, when)
+            except Exception:
+                pass
+            token = ARQ_SEND.set(tp)
+            try:
+                return await enqueue(self, function, *args, **kwargs)
+            finally:
+                ARQ_SEND.reset(token)
+        ArqRedis.enqueue_job = enqueue_job
+
+        serialize = connections.serialize_job
+
+        @functools.wraps(serialize)
+        def serialize_job(function_name, args, kwargs, job_try, enqueue_time_ms, *, serializer=None):
+            tp = ARQ_SEND.get()
+            if tp:
+                inner = serializer or pickle.dumps
+                serializer = lambda data: inner(dict(data, untangle_tp=tp))
+            return serialize(function_name, args, kwargs, job_try, enqueue_time_ms, serializer=serializer)
+        connections.serialize_job = serialize_job
+    when_imported("arq.connections", arq_connections_hooks)
+
+    def arq_worker_hooks():
+        import pickle
+        worker_module = sys.modules["arq.worker"]
+        deserialize = worker_module.deserialize_job_raw
+
+        @functools.wraps(deserialize)
+        def deserialize_job_raw(r, *, deserializer=None):
+            inner = deserializer or pickle.loads
+
+            def capture(raw):
+                data = inner(raw)
+                ARQ_TP.set(data.get("untangle_tp") if isinstance(data, dict) else None)  # in run_job's own task
+                return data
+            return deserialize(r, deserializer=capture)
+        worker_module.deserialize_job_raw = deserialize_job_raw
+
+        def task(name, coroutine, worker):
+            async def run(ctx, *args, **kwargs):
+                started = None
+                try:
+                    started = rec.task_started("arq", name, ctx.get("job_id"), worker.queue_name, ARQ_TP.get(),
+                                               named_args(coroutine, args, kwargs, skip=1) if BODIES else None, max(0, (ctx.get("job_try") or 1) - 1))
+                except Exception:
+                    pass
+                try:
+                    result = await coroutine(ctx, *args, **kwargs)
+                except BaseException as e:
+                    rec.task_ended(started, e)
+                    raise
+                rec.task_ended(started, result=result)
+                return result
+            run._untangle = True
+            run.__name__ = getattr(coroutine, "__name__", "run")
+            return run
+
+        init = worker_module.Worker.__init__
+
+        @functools.wraps(init)
+        def worker_init(self, *args, **kwargs):
+            init(self, *args, **kwargs)
+            try:
+                for name, fn in self.functions.items():
+                    if not getattr(fn.coroutine, "_untangle", False):
+                        fn.coroutine = task(name, fn.coroutine, self)
+            except Exception:
+                pass
+        worker_module.Worker.__init__ = worker_init
+    when_imported("arq.worker", arq_worker_hooks)
+
+    # ---- RabbitMQ: pika ----
+    def rabbit_received(queue, exchange, routing_key, redelivered, body, headers):
+        headers = headers if isinstance(headers, dict) else {}
+        return rec.message_received("rabbitmq", queue or routing_key, header_value(headers), routing_key if exchange else None, body,
+                                    headers, extra={"exchange": exchange or None, "redelivered": True if redelivered else None})
+
+    def pika_hooks():
+        import pika.channel
+        import pika.spec
+        from pika.adapters.blocking_connection import BlockingChannel
+        try:  # pika 1.5's thread-safe Connection: its Channel publishes and consumes without pika.channel.Channel's methods
+            from pika.adapters.thread_safe_connection import Channel as ThreadSafeChannel
+        except Exception:
+            ThreadSafeChannel = None
+
+        def wrap_publish(cls):
+            publish = cls.basic_publish
+
+            @functools.wraps(publish)
+            def basic_publish(self, exchange, routing_key, body, properties=None, *args, **kwargs):
+                try:
+                    headers = getattr(properties, "headers", None)
+                    tp = rec.message_sent("rabbitmq", exchange or routing_key, routing_key if exchange else None, body, headers,
+                                          "exchange" if exchange else "queue")
+                    if tp:
+                        if properties is None:
+                            properties = pika.spec.BasicProperties()
+                        properties.headers = dict(headers or {}, traceparent=tp)
+                except Exception:
+                    pass
+                return publish(self, exchange, routing_key, body, properties, *args, **kwargs)
+            cls.basic_publish = basic_publish
+
+        def delivered(queue, callback):
+            def on_message(channel, method, properties, body):
+                req = None
+                try:
+                    req = rabbit_received(queue, method.exchange, method.routing_key, method.redelivered, body, getattr(properties, "headers", None))
+                except Exception:
+                    pass
+                return handled(req, callback, channel, method, properties, body)
+            on_message._untangle = True
+            return on_message
+
+        def wrap_consume(cls):
+            consume = cls.basic_consume
+
+            @functools.wraps(consume)
+            def basic_consume(self, queue, on_message_callback, *args, **kwargs):
+                cb = on_message_callback
+                # BlockingChannel and the thread-safe Channel hand pika.channel.Channel dispatchers of their own: the
+                # user's callback is wrapped where it was given
+                if callable(cb) and not getattr(cb, "_untangle", False) and not str(getattr(cb, "__module__", "") or "").startswith("pika."):
+                    cb = delivered(queue, cb)
+                return consume(self, queue, cb, *args, **kwargs)
+            cls.basic_consume = basic_consume
+
+        def wrap_get(cls):
+            get = cls.basic_get
+
+            @functools.wraps(get)
+            def basic_get(self, queue, *args, **kwargs):
+                poll_done(self)
+                item = get(self, queue, *args, **kwargs)
+                try:
+                    method, properties, body = item
+                    if method is not None:
+                        poll_start(self, rabbit_received(queue, method.exchange, method.routing_key, method.redelivered, body, getattr(properties, "headers", None)))
+                except Exception:
+                    pass
+                return item
+            cls.basic_get = basic_get
+
+        wrap_publish(pika.channel.Channel)
+        for cls in (pika.channel.Channel, BlockingChannel, ThreadSafeChannel):
+            if cls is not None:
+                wrap_consume(cls)
+        for cls in (BlockingChannel, ThreadSafeChannel):
+            if cls is not None:
+                wrap_get(cls)
+        if ThreadSafeChannel is not None:
+            wrap_publish(ThreadSafeChannel)
+
+        consume = BlockingChannel.consume
+
+        @functools.wraps(consume)
+        def consume_messages(self, queue, *args, **kwargs):
+            req = None
+            try:
+                for item in consume(self, queue, *args, **kwargs):
+                    rec.message_finished(req)
+                    req = None
+                    method, properties, body = item if item else (None, None, None)
+                    if method is not None:
+                        try:
+                            req = rabbit_received(queue, method.exchange, method.routing_key, method.redelivered, body, getattr(properties, "headers", None))
+                        except Exception:
+                            req = None
+                        if req is not None:
+                            CURRENT.set(req)
+                    yield item
+            finally:
+                rec.message_finished(req)
+        BlockingChannel.consume = consume_messages
+    when_imported("pika", pika_hooks)
+
+    # ---- RabbitMQ: aio-pika ----
+    def aio_pika_hooks():
+        from aio_pika.exchange import Exchange
+        from aio_pika.queue import Queue, QueueIterator
+
+        def received(queue, message):
+            try:
+                return rabbit_received(queue, message.exchange, message.routing_key, message.redelivered, message.body, message.headers)
+            except Exception:
+                return None
+
+        publish = Exchange.publish
+
+        @functools.wraps(publish)
+        async def exchange_publish(self, message, routing_key, *args, **kwargs):
+            try:
+                tp = rec.message_sent("rabbitmq", self.name or routing_key, routing_key if self.name else None, message.body,
+                                      message.headers, "exchange" if self.name else "queue")
+                if tp:
+                    message.headers = dict(message.headers or {}, traceparent=tp)
+            except Exception:
+                pass
+            return await publish(self, message, routing_key, *args, **kwargs)
+        Exchange.publish = exchange_publish
+
+        consume = Queue.consume
+
+        @functools.wraps(consume)
+        async def queue_consume(self, callback, *args, **kwargs):
+            # (QueueIterator consumes with a callback of its own: its messages are recorded as the loop takes them)
+            if callable(callback) and not getattr(callback, "_untangle", False) and not str(getattr(callback, "__module__", "") or "").startswith("aio_pika."):
+                queue, user_callback = self.name, callback
+
+                async def callback(message):
+                    return await handled_async(received(queue, message), user_callback, message)
+                callback._untangle = True
+            return await consume(self, callback, *args, **kwargs)
+        Queue.consume = queue_consume
+
+        anext = QueueIterator.__anext__
+
+        @functools.wraps(anext)
+        async def iterator_next(self):
+            poll_done(self)
+            message = await anext(self)
+            poll_start(self, received(getattr(getattr(self, "_amqp_queue", None), "name", None), message))
+            return message
+        QueueIterator.__anext__ = iterator_next
+
+        close = QueueIterator.close
+
+        @functools.wraps(close)
+        async def iterator_close(self, *args, **kwargs):
+            poll_done(self)  # the loop is over: so is the processing of the last message it took
+            return await close(self, *args, **kwargs)
+        QueueIterator.close = iterator_close
+
+        get = Queue.get
+
+        @functools.wraps(get)
+        async def queue_get(self, *args, **kwargs):
+            poll_done(self)
+            message = await get(self, *args, **kwargs)
+            if message is not None:
+                poll_start(self, received(self.name, message))
+            return message
+        Queue.get = queue_get
+    when_imported("aio_pika", aio_pika_hooks)
+
+    # ---- NATS ----
+    def nats_hooks():
+        from nats.aio.client import Client
+        from nats.aio.subscription import Subscription, _SubscriptionMessageIterator
+
+        def received(msg, group=None):
+            try:
+                headers = msg.headers or {}
+                return rec.message_received("nats", msg.subject, headers.get("traceparent"), None, msg.data, headers,
+                                            extra={"group": group or None, "reply": True if msg.reply and not str(msg.reply).startswith("$JS.") else None})
+            except Exception:
+                return None
+
+        publish = Client.publish
+
+        @functools.wraps(publish)
+        async def nats_publish(self, subject, payload=b"", reply="", headers=None):
+            try:
+                if not str(subject).startswith("_INBOX."):  # a reply to a request: part of the request, not a message of its own
+                    tp = rec.message_sent("nats", subject, None, payload, headers)
+                    if tp:
+                        headers = dict(headers or {}, traceparent=tp)
+            except Exception:
+                pass
+            return await publish(self, subject, payload, reply, headers)
+        Client.publish = nats_publish
+
+        subscribe = Client.subscribe
+
+        @functools.wraps(subscribe)
+        async def nats_subscribe(self, subject, queue="", cb=None, *args, **kwargs):
+            if cb is not None and not getattr(cb, "_untangle", False):
+                user_cb, group = cb, queue
+
+                async def cb(msg):
+                    return await handled_async(received(msg, group), user_cb, msg)
+                cb._untangle = True
+            return await subscribe(self, subject, queue, cb, *args, **kwargs)
+        Client.subscribe = nats_subscribe
+
+        next_msg = Subscription.next_msg
+
+        @functools.wraps(next_msg)
+        async def subscription_next(self, *args, **kwargs):
+            poll_done(self)
+            msg = await next_msg(self, *args, **kwargs)
+            poll_start(self, received(msg, getattr(self, "_queue", None)))
+            return msg
+        Subscription.next_msg = subscription_next
+
+        anext = _SubscriptionMessageIterator.__anext__
+
+        @functools.wraps(anext)
+        async def iterator_next(self):
+            poll_done(self)
+            msg = await anext(self)
+            poll_start(self, received(msg, getattr(getattr(self, "_sub", None), "_queue", None)))
+            return msg
+        _SubscriptionMessageIterator.__anext__ = iterator_next
+    when_imported("nats.aio.client", nats_hooks)
+
+    # ---- SQS: boto3 / botocore, aiobotocore ----
+    def sqs_queue(params):
+        return str(params.get("QueueUrl") or "").rstrip("/").rsplit("/", 1)[-1] or "queue"
+
+    def attr_headers(attrs):
+        return {k: v.get("StringValue") for k, v in (attrs or {}).items() if isinstance(v, dict) and v.get("StringValue") is not None}
+
+    def with_attr(attrs, tp):
+        attrs = dict(attrs or {})
+        if len(attrs) >= 10:  # SQS allows 10 attributes a message
+            return None
+        attrs["traceparent"] = {"DataType": "String", "StringValue": tp}
+        return attrs
+
+    def sqs_before(client, operation, params):
+        """Returns the parameters to call with (a traceparent attribute added to what is sent; asking for it back
+        with what is received)."""
+        try:
+            if operation == "SendMessage":
+                tp = rec.message_sent("sqs", sqs_queue(params), params.get("MessageGroupId"), params.get("MessageBody"),
+                                      attr_headers(params.get("MessageAttributes")))
+                attrs = with_attr(params.get("MessageAttributes"), tp) if tp else None
+                if attrs is not None:
+                    params = dict(params, MessageAttributes=attrs)
+            elif operation == "SendMessageBatch":
+                entries = list(params.get("Entries") or [])
+                if entries:
+                    first = entries[0]
+                    tp = rec.message_sent("sqs", sqs_queue(params), first.get("MessageGroupId"), first.get("MessageBody"),
+                                          attr_headers(first.get("MessageAttributes")), count=len(entries))
+                    if tp:
+                        params = dict(params, Entries=[dict(e, MessageAttributes=a) if a is not None else e
+                                                       for e, a in ((e, with_attr(e.get("MessageAttributes"), tp)) for e in entries)])
+            elif operation == "ReceiveMessage" and rec.requests:
+                poll_done(client)
+                names = list(params.get("MessageAttributeNames") or [])
+                if not any(n in ("All", ".*", "traceparent") for n in names):
+                    params = dict(params, MessageAttributeNames=names + ["traceparent"])
+        except Exception:
+            pass
+        return params
+
+    def sqs_after(client, operation, params, result):
+        if operation != "ReceiveMessage" or not rec.requests:
+            return
+        try:
+            messages = result.get("Messages") or []
+            if messages:
+                first = messages[0]
+                headers = attr_headers(first.get("MessageAttributes"))
+                poll_start(client, rec.message_received("sqs", sqs_queue(params), headers.get("traceparent"), None, first.get("Body"),
+                                                        headers, len(messages), extra={"messageId": first.get("MessageId")}))
+        except Exception:
+            pass
+
+    def is_sqs(client):
+        try:
+            return client.meta.service_model.service_name == "sqs"
+        except Exception:
+            return False
+
+    def botocore_hooks():
+        from botocore.client import BaseClient
+        call = BaseClient._make_api_call
+
+        @functools.wraps(call)
+        def make_api_call(self, operation_name, api_params):
+            if not is_sqs(self):
+                return call(self, operation_name, api_params)
+            api_params = sqs_before(self, operation_name, api_params)
+            token = UNDER_HOP.set(True)  # the HTTP request it makes is the broker's protocol, not a call to draw
+            try:
+                result = call(self, operation_name, api_params)
+            finally:
+                UNDER_HOP.reset(token)
+            sqs_after(self, operation_name, api_params, result)
+            return result
+        BaseClient._make_api_call = make_api_call
+    when_imported("botocore.client", botocore_hooks)
+
+    def aiobotocore_hooks():
+        from aiobotocore.client import AioBaseClient
+        call = AioBaseClient._make_api_call
+
+        @functools.wraps(call)
+        async def make_api_call(self, operation_name, api_params):
+            if not is_sqs(self):
+                return await call(self, operation_name, api_params)
+            api_params = sqs_before(self, operation_name, api_params)
+            token = UNDER_HOP.set(True)
+            try:
+                result = await call(self, operation_name, api_params)
+            finally:
+                UNDER_HOP.reset(token)
+            sqs_after(self, operation_name, api_params, result)
+            return result
+        AioBaseClient._make_api_call = make_api_call
+    when_imported("aiobotocore.client", aiobotocore_hooks)
 
 
 def install_grpc_hooks(rec):
@@ -4358,6 +5082,7 @@ def start_attached(o):
         install_redis_hooks(rec)
         install_granian_hooks(rec)
         install_server_hooks(rec)
+        install_queue_hooks(rec)
         follow_spawned({"runs": os.path.abspath(runs), "service": service, "root": os.path.abspath(root), "host_root": o.get("host_root"),
                         "lines": o.get("lines"), "max_steps": o.get("max_steps"), "max_calls": o.get("max_calls"), "log": o.get("log"), "command": command})
         threading.settrace(rec.tracer)              # threads started from now on
@@ -4711,6 +5436,7 @@ def main(argv):
     install_redis_hooks(rec)
     install_granian_hooks(rec)
     install_server_hooks(rec)
+    install_queue_hooks(rec)
     if opts.requests:
         follow_spawned({"runs": os.path.abspath(opts.runs), "service": service, "root": os.path.abspath(opts.root), "host_root": opts.host_root,
                         "lines": opts.lines, "max_steps": opts.max_steps, "max_calls": opts.max_calls, "log": True, "command": command})

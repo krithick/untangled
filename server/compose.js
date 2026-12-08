@@ -19,7 +19,7 @@ const TRACER = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "bi
 export const COMPOSE_FILES = ["compose.yaml", "compose.yml", "docker-compose.yaml", "docker-compose.yml"];
 // Programs that show a service is Python. Anything else (redis-server, postgres, nginx, a Go binary...) is left alone.
 const PY_PROGRAMS = new Set(["uvicorn", "gunicorn", "hypercorn", "daphne", "granian", "celery", "flask", "fastapi", "django-admin",
-  "faust", "dramatiq", "arq", "streamlit"]);
+  "faust", "dramatiq", "arq", "rq", "streamlit"]);
 const PY = /^(?:.*\/)?python(?:\d+(?:\.\d+)*)?$/;
 
 /* The compose file: in the folder itself, else in a folder up to two levels down (deploy/compose/docker-compose.yml,

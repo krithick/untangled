@@ -146,13 +146,16 @@ export function stepOfHop(m, hop) {
   return idx ? idx[0] : 0;
 }
 
+const TASK_NAMES = { rq: "RQ", dramatiq: "Dramatiq", arq: "arq" };
+
 /* A hop as one line: "POST payments:8001/charge → 200", "send task reserve_stock", "Catalog/GetItem (gRPC) → NOT_FOUND". */
 export function hopText(h) {
   if (h.kind === "redis") return `Redis ${h.command}${h.args ? ` ${String(h.args).length > 80 ? String(h.args).slice(0, 79) + "…" : h.args}` : ""}${h.error ? ` → ${h.error}` : ""}`;
   if (h.kind === "sql" && h.outbox) return `event ${h.outbox.events.map((e) => e.type || "?").join(", ")} (outbox)${h.error ? ` → ${h.error}` : ""}`;
   if (h.kind === "sql") { const t = String(h.statement || "").replace(/\s+/g, " ").trim(); return `SQL ${t.length > 90 ? t.slice(0, 89) + "…" : t}${h.error ? ` → ${h.error}` : ""}`; }
-  if (h.kind === "celery") return `send task ${String(h.task || "").split(".").pop()} to ${h.queue || "the queue"}`;
+  if (h.kind === "celery" || h.kind === "task") return `send task ${String(h.task || "").split(".").pop()} to ${h.queue || "the queue"}${h.kind === "task" ? ` (${TASK_NAMES[h.system] || h.system})` : ""}`;
   if (h.kind === "kafka") return `send to Kafka topic ${h.topic}`;
+  if (h.kind === "message") return `send to ${h.system === "rabbitmq" ? `RabbitMQ ${h.where || "queue"}` : h.system === "sqs" ? "SQS queue" : h.system === "nats" ? "NATS subject" : `${h.system} topic`} ${h.topic}${h.key != null ? ` (${h.system === "rabbitmq" ? "routing key" : h.system === "sqs" ? "group" : "key"} ${h.key})` : ""}`;
   const end = h.error ? ` → ${h.error}` : h.status != null ? ` → ${h.status}${h.detail ? ` ${h.detail}` : ""}` : "";
   if (h.kind === "grpc") return `${String(h.path || "").replace(/^\//, "")} (gRPC)${end}`;
   if (h.kind === "ws") return `WebSocket ${h.scheme || "ws"}://${h.host || ""}${h.path || "/"}${h.error ? ` → ${h.error}` : h.close ? ` → closed ${h.close.code}${h.close.by ? ` by the ${h.close.by}` : ""}` : h.open ? " → still open" : ""}`;

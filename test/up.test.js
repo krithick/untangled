@@ -27,6 +27,8 @@ test("a service's run command becomes the recorder's arguments", () => {
   assert.deepEqual(dj.args, ["manage.py", "runserver", "8000", "--noreload"]);
   assert.match(recorderArgs("granian --interface asgi app:app --workers 4").notes[0], /several workers/, "workers the recorder doesn't follow");
   assert.deepEqual(recorderArgs("hypercorn app:app --workers 4").notes, [], "hypercorn's workers are spawned with the recorder in them");
+  assert.deepEqual(recorderArgs("rq worker --url redis://redis:6379 emails").args, ["-m", "rq.cli", "worker", "--url", "redis://redis:6379", "emails"], "rq's command is the module rq.cli");
+  assert.deepEqual(recorderArgs("dramatiq tasks --processes 2").args, ["-m", "dramatiq", "tasks", "--processes", "2"]);
   assert.deepEqual(recorderArgs("gunicorn -k gevent app:app --workers 4").notes, [], "gunicorn's workers are forked: all recorded");
   const uw = recorderArgs("uwsgi --http :8000 --wsgi-file app.py --workers 4");
   assert.deepEqual(uw, { args: ["uwsgi", "--http", ":8000", "--wsgi-file", "app.py", "--workers", "4"], env: {}, notes: [] },
