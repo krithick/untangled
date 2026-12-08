@@ -29,11 +29,10 @@ test("a service's run command becomes the recorder's arguments", () => {
   const uv = recorderArgs("uvicorn app.main:app --reload --reload-dir src --port 8000 --workers 4");
   assert.deepEqual(uv, { args: ["-m", "uvicorn", "app.main:app", "--reload", "--reload-dir", "src", "--port", "8000", "--workers", "4"], env: {}, notes: [] },
     "uvicorn's reloaded server and its workers are spawned with the recorder in them");
-  const fl = recorderArgs("flask run --reload --port 8000");
-  assert.deepEqual(fl.args, ["-m", "flask", "run", "--port", "8000"]);
-  assert.match(fl.notes[0], /--reload left out/, "Flask's reloader starts a plain new process");
-  const dj = recorderArgs("python manage.py runserver 8000");
-  assert.deepEqual(dj.args, ["manage.py", "runserver", "8000", "--noreload"]);
+  assert.deepEqual(recorderArgs("flask run --reload --port 8000"), { args: ["-m", "flask", "run", "--reload", "--port", "8000"], env: {}, notes: [] },
+    "the recorder puts itself in the command line Flask's reloader starts the server with");
+  assert.deepEqual(recorderArgs("python manage.py runserver 8000"), { args: ["manage.py", "runserver", "8000"], env: {}, notes: [] }, "and Django's");
+  assert.match(recorderArgs("granian --interface asgi app:app --reload").notes[0], /--reload left out/, "a reloader the recorder doesn't follow");
   assert.match(recorderArgs("granian --interface asgi app:app --workers 4").notes[0], /several workers/, "workers the recorder doesn't follow");
   assert.deepEqual(recorderArgs("hypercorn app:app --workers 4").notes, [], "hypercorn's workers are spawned with the recorder in them");
   assert.deepEqual(recorderArgs("rq worker --url redis://redis:6379 emails").args, ["-m", "rq.cli", "worker", "--url", "redis://redis:6379", "emails"], "rq's command is the module rq.cli");

@@ -1065,6 +1065,97 @@ test("ASGI reload (uvicorn --reload): the server the reloader starts again after
   assert.equal(docs.filter((d) => d.request.path === "/sse" && d.request.eventCount === 3).length, 2, "before the edit and after it");
 });
 
+/* Flask's reloader (werkzeug's) and Django's runserver run the server in a new process, started with the program's
+   own command line, and start it again after each edit: the recorder puts itself in that command line. */
+const reloaders = [
+  ["Flask (app.run(debug=True))", "flask", "app.py", (port) => ["app.py", String(port)], /Restarting with stat/g, {
+    "app.py": `import os
+import sys
+
+from flask import Flask
+
+app = Flask(__name__)
+
+
+def greeting(name):
+    return "hello " + name
+
+
+@app.get("/hello/<name>")
+def hello(name):
+    return {"msg": greeting(name), "pid": os.getpid()}
+
+
+if __name__ == "__main__":
+    app.run(host="127.0.0.1", port=int(sys.argv[1]), debug=True)
+` }],
+  ["Django (manage.py runserver)", "django", "views.py", (port) => ["manage.py", "runserver", `127.0.0.1:${port}`], /Watching for file changes/g, {
+    "manage.py": `import os
+import sys
+
+from django.core.management import execute_from_command_line
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "settings")
+execute_from_command_line(sys.argv)
+`,
+    "settings.py": `SECRET_KEY = "not-secret"
+DEBUG = True
+ALLOWED_HOSTS = ["*"]
+ROOT_URLCONF = "views"
+INSTALLED_APPS = []
+DATABASES = {}
+USE_TZ = True
+`,
+    "views.py": `import os
+
+from django.http import JsonResponse
+from django.urls import path
+
+
+def greeting(name):
+    return "hello " + name
+
+
+def hello(request, name):
+    return JsonResponse({"msg": greeting(name), "pid": os.getpid()})
+
+
+urlpatterns = [path("hello/<name>", hello)]
+` }],
+];
+for (const [name, mod, edited, args, started, files] of reloaders) {
+  test(`${name} with its reloader: the server it runs in a new process, and starts again after an edit, is recorded`, { skip: !canImport(py, mod) && `${mod} isn't installed`, timeout: 40000 }, async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "untangle-reloader-")), runs = path.join(dir, "runs");
+    for (const [f, text] of Object.entries(files)) fs.writeFileSync(path.join(dir, f), text);
+    const port = freePort(), base = `http://127.0.0.1:${port}`, url = "/hello/sam";
+    const server = runPy(py, ["--requests", "--runs", runs, "--service", "web", ...args(port)], { cwd: dir, stdio: ["ignore", "pipe", "pipe"] });
+    let log = "";
+    server.stdout.on("data", (d) => { log += d; }); server.stderr.on("data", (d) => { log += d; });
+    const hello = async (not) => { // the answer of a server process other than `not`
+      for (let i = 0; i < 150; i++) {
+        try { const got = await (await fetch(base + url)).json(); if (got.pid !== not) return got; } catch { /* (re)starting */ }
+        await new Promise((r) => setTimeout(r, 100));
+      }
+      throw new Error(`no answer from a new server: ${log.slice(-600)}`);
+    };
+    let first, second;
+    try {
+      first = await hello();
+      assert.notEqual(first.pid, server.pid, "the reloader runs the server in a process of its own");
+      await waitForFiles(runs, (f) => f.endsWith(".json"), 1);
+      await new Promise((r) => setTimeout(r, 1100)); // a later modification time than the one the reloader saw
+      fs.appendFileSync(path.join(dir, edited), "\n# edited\n");
+      for (let i = 0; i < 150 && (log.match(started) || []).length < 2; i++) await new Promise((r) => setTimeout(r, 100));
+      second = await hello(first.pid); // the first server has exited by now
+      await waitForFiles(runs, (f) => f.endsWith(".json"), 2);
+    } finally { await stopAll([server]); }
+    const docs = fs.readdirSync(runs).filter((f) => f.endsWith(".json")).map((f) => JSON.parse(fs.readFileSync(path.join(runs, f), "utf8")));
+    assert.deepEqual(docs.map((d) => [d.request.method, d.request.path, d.request.status]), [["GET", url, 200], ["GET", url, 200]], "before the edit and after it");
+    assert.notEqual(first.pid, second.pid, "the server was started again");
+    for (const d of docs) assert.ok(d.calls.some((c) => c.name === "greeting" && c.returns === "'hello sam'"), "the app's own calls");
+  });
+}
+
 test("SQL queries are messages to their database, with the query, parameters and line kept for the editor", () => {
   const sql = (at, statement, o = {}) => ({ kind: "sql", db: "time (postgresql)", statement, caller: 2, at, end: at + 1.5, callFile: "repo.py", callLine: 9, callCode: "conn.execute(q)", ...o });
   const time = rec("time", "a1", null, { method: "POST", path: "/weeks/submit" }, [

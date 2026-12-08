@@ -61,7 +61,7 @@ export function winQuote(arg) {
 }
 
 /** A service's "run" command → the recorder's arguments (script.py args, or -m module args), with notes about
-    what was changed: --reload is dropped (it restarts in a new process the recorder doesn't follow). */
+    what was changed: --reload is dropped where the recorder doesn't follow the process it restarts. */
 // Console scripts whose module has another name.
 const MODULES = { "django-admin": "django", rq: "rq.cli" }; // commands whose module has another name
 export function recorderArgs(run) {
@@ -79,16 +79,12 @@ export function recorderArgs(run) {
   else if (/^[A-Za-z_][\w.-]*$/.test(tokens[0]) && !NOT_PYTHON.has(tokens[0].toLowerCase())) args = ["-m", MODULES[tokens[0]] || tokens[0].replace(/-/g, "_"), ...tokens.slice(1)]; // uvicorn, gunicorn, flask, celery...
   else throw new Error(`"${tokens[0]}" isn't a Python program, so it can't be recorded`);
   // uvicorn and hypercorn start their workers, and the server their reloader restarts, with multiprocessing's spawn,
-  // which the recorder follows; other reloaders (Flask's) start a plain new process, which isn't recorded
+  // which the recorder follows; Flask's reloader (werkzeug's) and Django's runserver start it with the program's own
+  // command line, which the recorder puts itself in (follow_reloaders); other servers' reloaders aren't followed
   const spawns = args[0] === "-m" && ["uvicorn", "hypercorn"].includes(args[1]);
   const before = args.length;
-  if (!spawns) args = args.filter((a, j) => a !== "--reload" && !(args[j - 1] === "--reload-dir") && a !== "--reload-dir");
+  if (!spawns && !(args[0] === "-m" && args[1] === "flask")) args = args.filter((a, j) => a !== "--reload" && !(args[j - 1] === "--reload-dir") && a !== "--reload-dir");
   if (args.length !== before) notes.push("--reload left out: it restarts the app in a new process, which isn't recorded");
-  const script = args[0] === "-m" ? null : args[0];
-  if (script && /(^|[\\/])manage\.py$/.test(script) && args.includes("runserver") && !args.includes("--noreload")) {
-    args.push("--noreload");
-    notes.push("--noreload added: Django's reloader runs the server in a new process, which isn't recorded");
-  }
   const w = args.findIndex((a) => a === "--workers" || a === "-w");
   // gunicorn's and uWSGI's workers are forked from a process the recorder is in, and uvicorn's and hypercorn's are
   // spawned with the recorder started in them, so all of them are recorded

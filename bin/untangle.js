@@ -334,7 +334,8 @@ untangled.json, to check and edit:
     "services": [ { "name": "orders", "dir": "orders", "run": "uvicorn app:app --port 8000",
                     "env": { "PAYMENTS_URL": "http://localhost:8001" } } ] }
 "run" is the command you'd type in that folder. A virtualenv in the service's folder or the main folder
-(.venv, venv) is used when there is one; or set "python". --reload is left out while recording.
+(.venv, venv) is used when there is one; or set "python". uvicorn's, hypercorn's, Flask's and Django's reloaders
+are followed (the server they restart is recorded too); other servers' --reload is left out while recording.
 
 With Docker Compose (a compose.yaml or docker-compose.yml in the folder, or up to two folders down such as
 deploy/compose/, or named with --compose-file; and no services in untangled.json),

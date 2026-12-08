@@ -6384,6 +6384,39 @@ def follow_spawned(o):
     when_imported("multiprocessing.forkserver", forkserver_hook)
 
 
+def follow_reloaders(recorder_args):
+    """Flask's reloader (werkzeug's) and Django's runserver watch the files in one process and run the server in a
+    new one, started again after each edit, with the program's own command line (python app.py, python -m flask run,
+    python manage.py runserver), which the recorder isn't in. The command line each builds for it gets this file and
+    the recorder's options (recorder_args) put in front of the script or -m, after Python's own -W and -X options."""
+    def with_recorder(args):
+        args = list(args)
+        if not args or args[0] != sys.executable:
+            return args  # a program that runs itself (a .exe entry point on Windows)
+        i = 1
+        while i < len(args) and args[i][:2] in ("-W", "-X"):
+            i += 1
+        if i < len(args) and os.path.abspath(args[i]) == THIS:
+            return args
+        return args[:i] + [THIS] + list(recorder_args) + args[i:]
+
+    def follow(module_name, name):
+        def hook():
+            module = sys.modules[module_name]
+            original = getattr(module, name, None)
+            if original is None or getattr(original, "_untangle", False):
+                return
+
+            @functools.wraps(original)
+            def child_arguments(*args, **kwargs):
+                return with_recorder(original(*args, **kwargs))
+            child_arguments._untangle = True
+            setattr(module, name, child_arguments)  # called by its global name, from the same module
+        when_imported(module_name, hook)
+    follow("werkzeug._reloader", "_get_args_for_reloading")
+    follow("django.utils.autoreload", "get_child_arguments")
+
+
 def fix_uvicorn_reload_on_windows():
     """uvicorn's reloader, on Windows, stops the server it restarts with a Ctrl+C event (os.kill(pid, CTRL_C_EVENT)),
     which Windows sends to every process in the console: npx, untangled run, untangled up (which then stops every
@@ -6734,6 +6767,10 @@ def main(argv):
         follow_spawned({"runs": os.path.abspath(opts.runs), "service": service, "root": os.path.abspath(opts.root), "host_root": opts.host_root,
                         "lines": opts.lines, "max_steps": opts.max_steps, "max_calls": opts.max_calls, "log": True, "command": command,
                         "entries": opts.entry})
+        follow_reloaders(["--requests", "--runs", os.path.abspath(opts.runs), "--service", service, "--root", os.path.abspath(opts.root)]
+                         + (["--host-root", opts.host_root] if opts.host_root else []) + (["--lines"] if opts.lines else [])
+                         + ["--max-steps", str(opts.max_steps), "--max-calls", str(opts.max_calls)]
+                         + [a for e in opts.entry for a in ("--entry", e)])
     if os.getpid() == 1:
         # The first process of a container ignores SIGTERM unless it handles it, so `docker compose stop` would wait
         # and then kill it. Exit cleanly instead (servers like uvicorn and celery put their own handler here, and
