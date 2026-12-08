@@ -190,6 +190,25 @@ class Request:
         self.parts, self.first_part = 0, None  # response body parts sent (asgi, streamed wsgi), and when the first went
         self.disconnected = False         # asgi: the client went away before the response was finished
         self.response_done = False        # asgi: the last part of the response was sent (more_body false)
+        self.ws = None                    # a WebSocket connection: its messages [{d: "in" | "out", t: ms, m: text}]
+        self.ws_count = 0                 # all its messages, kept or not
+        self.close = None                 # how it closed: {code, by: "client" | "server", reason?}
+
+    def ws_message(self, direction, msg):
+        """A WebSocket message received (websocket.receive) or sent (websocket.send)."""
+        self.ws_count += 1
+        if not BODIES or len(self.ws) >= MAX_WS_MESSAGES:
+            return
+        text, data = msg.get("text"), msg.get("bytes")
+        if text is not None:
+            shown = body_text(str(text).encode("utf-8", "replace"), "application/json" if str(text).lstrip()[:1] in ("{", "[") else "text/plain")
+        elif data is not None:
+            shown = body_text(bytes(data))  # text when it reads as text, else "<N bytes>"
+        else:
+            return
+        if shown and len(shown) > MAX_WS_TEXT:
+            shown = shown[:MAX_WS_TEXT] + " …"
+        self.ws.append({"d": direction, "t": self.since(time.perf_counter()), "m": shown or ""})
 
     def sent_part(self, data):
         if data:
@@ -335,8 +354,10 @@ class Recorder:
         names = code.co_varnames[:code.co_argcount]
         if "scope" in names and "receive" in names and "send" in names:  # an ASGI app: FastAPI, Starlette, Django async...
             scope = frame.f_locals.get("scope")
-            if isinstance(scope, dict) and scope.get("type") == "http":
+            if isinstance(scope, dict) and scope.get("type") in ("http", "websocket"):
                 req = Request("asgi", frame)
+                if scope.get("type") == "websocket":
+                    req.ws = []
                 headers = {}
                 for pair in scope.get("headers") or []:
                     try:
@@ -344,7 +365,7 @@ class Recorder:
                     except Exception:
                         pass
                 query = scope.get("query_string") or b""
-                req.fill(scope.get("method"), (scope.get("path") or "/") + ("?" + query.decode("latin-1") if query else ""), headers.get("traceparent"))
+                req.fill("WS" if req.ws is not None else scope.get("method"), (scope.get("path") or "/") + ("?" + query.decode("latin-1") if query else ""), headers.get("traceparent"))
                 return req
         elif "start_response" in names and ("environ" in names or "env" in names):  # a WSGI app: app(environ, start_response)
             env = frame.f_locals.get("environ", frame.f_locals.get("env"))
@@ -508,6 +529,19 @@ class Recorder:
                     if req.bodies is not None:
                         h = {bytes(k).decode("latin-1").lower(): bytes(v).decode("latin-1") for k, v in msg.get("headers") or []}
                         req.bodies[1] = BodyTap(h.get("content-type", ""), h.get("content-encoding"))
+                elif kind == "websocket.send" and req.ws is not None:
+                    req.ws_message("out", msg)
+                elif kind == "websocket.accept" and req.ws is not None:
+                    req.status = 101
+                    if req.headers is not None and msg.get("headers"):
+                        req.headers[1] = header_pairs(msg.get("headers"))
+                elif kind == "websocket.close" and req.ws is not None:
+                    if req.status is None:
+                        req.status = 403  # closed before it was accepted: the handshake is refused
+                    if req.close is None:
+                        req.close = {"code": msg.get("code", 1000), "by": "server"}
+                        if msg.get("reason"):
+                            req.close["reason"] = short(msg.get("reason")).strip("'\"")
                 elif kind == "http.response.body":
                     req.sent_part(msg.get("body"))
                     req.response_done = not msg.get("more_body", False)
@@ -520,6 +554,10 @@ class Recorder:
             if event == "return" and isinstance(arg, dict):
                 if arg.get("type") == "http.request" and req.bodies is not None:
                     req.bodies[0].add(arg.get("body"))
+                elif arg.get("type") == "websocket.receive" and req.ws is not None and not req.done:
+                    req.ws_message("in", arg)
+                elif arg.get("type") == "websocket.disconnect" and req.ws is not None and req.close is None and not req.done:
+                    req.close = {"code": arg.get("code", 1005), "by": "client"}
                 elif arg.get("type") == "http.disconnect" and req.status is not None and not req.response_done and not req.done:
                     req.disconnected = True  # while the response was being sent (a stream the client stopped reading)
             return returned
@@ -898,6 +936,11 @@ class Recorder:
             doc["firstPartMs"] = round(req.first_part * 1000, 1)
         if req.disconnected:
             doc["disconnected"] = True
+        if req.ws is not None:  # a WebSocket connection: its messages, how many there were, and how it closed
+            doc["messages"] = req.ws
+            doc["messageCount"] = req.ws_count
+            if req.close:
+                doc["close"] = req.close
         return doc
 
     def to_doc(self, req, command, end=None):
@@ -1093,6 +1136,8 @@ def body_text(data, content_type=None, encoding=None, more=False):
 
 
 MAX_EVENTS = 50
+MAX_WS_MESSAGES = 200  # WebSocket messages kept per connection (all are counted)
+MAX_WS_TEXT = 2000     # characters kept of each
 
 
 def sse_text(text):

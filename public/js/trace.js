@@ -361,7 +361,18 @@ function stitchTrace(group, opts) {
     const keyOf = (c) => (c.name === "<script>" ? entry : name(`${svc}|${c.cls ? c.module + "." + c.cls : c.module}`,
       `${svc}: ${c.cls || (c.module === "__main__" ? scriptName(d) : String(c.module).split(".").pop())}`));
     const fix = (c) => ({ ...c, file: rel(d, c.file), callFile: rel(d, c.callFile) });
+    /* a WebSocket connection's messages, each under the innermost call running when it came or went (the handler
+       awaiting receive or send), so it sits among the code it led to */
+    const wsBy = new Map(), q = d.request;
+    for (const m of (q && q.method === "WS" && q.messages || []).slice(0, MAX_WS_DRAWN)) {
+      let best = null;
+      for (const c of calls) if (c.name !== "<script>" && c.start <= m.t && (c.end == null || c.end >= m.t) && (!best || c.start >= best.start)) best = c;
+      const k = best ? best.id : null;
+      if (!wsBy.has(k)) wsBy.set(k, []);
+      wsBy.get(k).push(m);
+    }
     const under = (id, from) => [
+      ...(wsBy.get(id) || []).map((m) => ({ t: m.t, n: wsMessageNode(m, name("client", "Client", true), from) })),
       ...(kids.get(id) || []).map((c) => ({ t: c.start, n: c.name === "<script>" ? null : node(c, from) })),
       ...(id === null ? (kids.get(null) || []).filter((c) => c.name === "<script>").flatMap((c) => (kids.get(c.id) || []).map((k) => ({ t: k.start, n: node(k, from) }))) : []),
       ...(hopsBy.get(id) || []).flatMap((h) => (h.outbox ? outboxNodes(d, h, from) : [hopNode(d, h, from)]).map((n) => ({ t: h.at, n }))),
@@ -433,6 +444,13 @@ function stitchTrace(group, opts) {
       const from = r.messaging.system === "celery" ? queueKey(r.messaging.queue || "celery") : topicKey(r.messaging.topic);
       first.push(from);
       top.push(consumeNode(r, from, null));
+    } else if (r.request && r.request.method === "WS") {
+      const entry = name(svcKey(r.service || "service"), r.service || "service");
+      const client = name("client", "Client", true);
+      first.push(client);
+      const n = wsNode(r, client, entry);
+      n.kids = nodesOf(r, entry);
+      top.push(n);
     } else if (r.request) {
       const entry = name(svcKey(r.service || "service"), r.service || "service");
       const client = name("client", "Client", true);
@@ -464,11 +482,34 @@ function stitchTrace(group, opts) {
     stats: { kind: "code", services: services.size, recordings: group.length, calls, shown: res.shown, participants: res.participants, errors: res.errors, truncated: res.truncated } };
 }
 
+/* A WebSocket connection: "WebSocket /ws/lobby", answered with how it closed, how many messages and how long it lasted.
+   Its messages (the first MAX_WS_DRAWN) are async messages between the client and the service, among the code they ran. */
+const MAX_WS_DRAWN = 100;
+const WS_FAILED = new Set([1002, 1003, 1007, 1008, 1009, 1010, 1011, 1015]); // protocol errors, policy, server error
+function wsNode(r, client, entry) {
+  const q = r.request, c = q.close || {}, count = q.messageCount ?? (q.messages || []).length, accepted = q.status === 101;
+  const how = !accepted ? `refused${c.code ? ` ${c.code}` : ""}` : c.code ? `closed ${c.code} by the ${c.by || "server"}${c.reason ? `: ${c.reason}` : ""}` : "closed";
+  const n = { from: client, to: entry, label: `WebSocket ${q.path || ""}`, error: !accepted || WS_FAILED.has(c.code), callAt: null, retAt: null, quiet: false, kids: [],
+    reply: `${how} · ${count} message${count === 1 ? "" : "s"} · ${ms(r.duration || 0)}` };
+  n.sql = { k: "ws", d: "conn", q: String(q.path || ""), ...(q.status != null ? { s: q.status } : {}), n: count, ...(q.close ? { c: q.close } : {}),
+    ...(q.requestHeaders ? { rh: q.requestHeaders } : {}), ...(q.responseHeaders ? { sh: q.responseHeaders } : {}), ms: ms(r.duration || 0) };
+  n.sig = `ws:${r.span}`;
+  return n;
+}
+function wsMessageNode(m, client, entry) {
+  const text = String(m.m || "").replace(/\s+/g, " "), inbound = m.d === "in";
+  const n = { from: inbound ? client : entry, to: inbound ? entry : client, arrow: inbound ? "-)" : "--)", label: `message ${text.length > 60 ? text.slice(0, 59) + "…" : text}`,
+    quiet: true, error: false, callAt: null, retAt: null, kids: [], sql: { k: "ws", d: inbound ? "received" : "sent", m: m.m, t: ms(m.t || 0) } };
+  n.sig = `ws:${m.d}:${m.m}`;
+  return n;
+}
+
 /* What a recording was: "POST /checkout", "gRPC shop.Inventory/Reserve", "Message on order-events", "Run of x.py". */
 export function hitTitle(d) {
   if (d.messaging && d.messaging.system === "celery") return `Task ${d.messaging.task}`;
   if (d.messaging) return `Message on ${d.messaging.topic}`;
   if (!d.request) return `Run of ${scriptName(d)}`;
+  if (d.request.method === "WS") return `WebSocket ${d.request.path}`;
   return d.request.method === "GRPC" ? `gRPC ${String(d.request.path || "").replace(/^\//, "")}` : `${d.request.method} ${d.request.path}`;
 }
 

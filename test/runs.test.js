@@ -268,6 +268,55 @@ test("FastAPI streaming: generators, server-sent events, gzip, and a client that
   assert.match(r.source, /%% sql: 0 .*"np":\d+.*"dc":true/);
 });
 
+/* WebSockets with FastAPI: each connection is a recording with its messages both ways (secrets hidden), the
+   handshake, and how it closed; in the diagram the messages sit among the code they led to. */
+const hasWs = hasFastapi && spawnSync(py, ["-c", "import websockets"]).status === 0;
+test("FastAPI WebSockets: messages both ways, how each connection closed, and a refused one", { skip: !hasWs && "fastapi, uvicorn and websockets aren't installed", timeout: 60000 }, async () => {
+  const runs = fs.mkdtempSync(path.join(os.tmpdir(), "untangle-ws-"));
+  const port = freePort();
+  const server = runPy(py, ["--requests", "--runs", runs, "--service", "chat", "ws.py", String(port)], { cwd: path.join(root, "test/asgi"), stdio: ["ignore", "pipe", "pipe"] });
+  // Node's WebSocket doesn't always report a connection that was refused, so each conversation has a time limit
+  const talk = (p, msgs, closeAfter) => new Promise((resolve) => {
+    const ws = new WebSocket(`ws://127.0.0.1:${port}${p}`), got = [];
+    const timer = setTimeout(() => { resolve({ got, code: "timeout" }); try { ws.close(); } catch {} }, 5000);
+    ws.onopen = () => msgs.forEach((m) => ws.send(JSON.stringify(m)));
+    ws.onmessage = (e) => { got.push(JSON.parse(e.data)); if (got.length === closeAfter) ws.close(1000); };
+    ws.onclose = (e) => { clearTimeout(timer); resolve({ got, code: e.code }); };
+    ws.onerror = () => {};
+  });
+  try {
+    await waitForLine(server, "listening");
+    await waitFor(`http://127.0.0.1:${port}/docs`);
+    const first = await talk("/ws/lobby", [{ op: "join", password: "pw" }, { op: "say", text: "hi" }], 2);
+    assert.deepEqual(first.got.map((m) => m.echo.op), ["join", "say"], "the app works as before");
+    const second = await talk("/ws/lobby", [{ op: "say", text: "x" }, { op: "bye" }]);
+    assert.equal(second.code, 4000);
+    await talk("/closed", []);
+    await waitForFiles(runs, (f) => f.endsWith(".json"), 3);
+  } finally { await stopAll([server]); }
+  const docs = fs.readdirSync(runs).filter((f) => f.endsWith(".json")).map((f) => JSON.parse(fs.readFileSync(path.join(runs, f), "utf8")));
+  const lobby = docs.filter((d) => d.request.path === "/ws/lobby").sort((a, b) => a.startedAt - b.startedAt);
+  const q = lobby[0].request;
+  assert.equal(q.method, "WS");
+  assert.equal(q.status, 101);
+  assert.deepEqual(q.messages.map((m) => [m.d, m.m]), [
+    ["in", '{"op": "join", "password": "<hidden>"}'], ["out", '{"echo": {"op": "join", "password": "<hidden>"}, "token": "<hidden>"}'],
+    ["in", '{"op": "say", "text": "hi"}'], ["out", '{"echo": {"op": "say", "text": "hi"}, "token": "<hidden>"}']], "messages both ways, in order, secrets hidden");
+  assert.equal(q.messageCount, 4);
+  assert.deepEqual(q.close, { code: 1000, by: "client" });
+  assert.ok(q.requestHeaders.some(([k]) => k.toLowerCase() === "sec-websocket-version"), "the handshake headers");
+  assert.deepEqual(lobby[1].request.close, { code: 4000, by: "server", reason: "bye now" });
+  const refused = docs.find((d) => d.request.path === "/closed").request;
+  assert.deepEqual([refused.status, refused.close], [403, { code: 1008, by: "server" }], "closed before accepting: refused");
+  assert.doesNotMatch(JSON.stringify(docs), /tok-123|"pw"/);
+  const [r] = stitchRecordings([lobby[0]]);
+  assert.match(r.source, /title WebSocket \/ws\/lobby/);
+  assert.match(r.source, /Client-\)chat__ws_py: message \{"op": "join", "password": "‹hidden›"\}\n\s+chat__ws_py->>chat__ws_py: reply_to\(.*\n.*\n\s+chat__ws_py--\)Client: message \{"echo"/,
+    "a message, the code it ran, and the answer");
+  assert.match(r.source, /chat-->>Client: closed 1000 by the client · 4 messages · /);
+  assert.match(r.source, /%% sql: \d+ \{"k":"ws","d":"received","m":"\{\\"op\\": \\"join\\"/);
+});
+
 test("Kafka with FastAPI: each order reaches both consumer groups (aiokafka and confluent-kafka)", { skip: !hasFastapi && "fastapi, uvicorn and httpx aren't installed", timeout: 60000 }, async () => {
   const runs = fs.mkdtempSync(path.join(os.tmpdir(), "untangle-kafka-fastapi-"));
   const env = { ...process.env, PYTHONPATH: standins, UNTANGLE_TEST_BROKER: path.join(runs, "broker.jsonl") };
