@@ -505,6 +505,65 @@ test("GraphQL subscriptions over server-sent events: Ariadne served, read with h
   assert.equal(gqlSse('{"n": 1}', [{ m: "{}" }]), null, "not GraphQL");
 });
 
+test("GraphQL multipart subscriptions: Strawberry served, read with httpx, aiohttp and requests, each part as it arrived, read as GraphQL", { skip: !hasGql && "strawberry-graphql and gql aren't installed", timeout: 60000 }, async () => {
+  const runs = fs.mkdtempSync(path.join(os.tmpdir(), "untangle-gql-multipart-"));
+  const port = freePort(), cwd = path.join(root, "test/asgi");
+  const server = runPy(py, ["--requests", "--runs", runs, "--service", "api", "gql_server.py", String(port)], { cwd, stdio: ["ignore", "pipe", "pipe"] });
+  let ran;
+  try {
+    await waitForLine(server, "listening");
+    await waitFor(`http://127.0.0.1:${port}/docs`);
+    ran = await runToEnd(runPy(py, ["--out", path.join(runs, "app.json"), "--service", "app", "gql_multipart_client.py", String(port)], { cwd, stdio: ["ignore", "pipe", "pipe"] }));
+    await waitForFiles(runs, (f) => f.endsWith(".json") && f !== "app.json", 4); // three subscriptions and /docs
+  } finally { await stopAll([server]); }
+  assert.equal(ran.code, 0, "the client program works as before");
+  const app = JSON.parse(fs.readFileSync(path.join(runs, "app.json"), "utf8"));
+  const docs = fs.readdirSync(runs).filter((f) => f.endsWith(".json") && f !== "app.json").map((f) => JSON.parse(fs.readFileSync(path.join(runs, f), "utf8")))
+    .filter((d) => d.request.path === "/graphql");
+  assert.doesNotMatch(JSON.stringify([app, docs]), /tk-555|k-6060/, "the token in each part (and in the bytes the client's code handled) and the key in the Authorization header are hidden");
+  assert.deepEqual(app.hops.map((h) => `${h.callLine} ${h.multipart} ${h.eventCount} ${h.ended}`), ["30 true 3 server", "40 true 2 server", "49 true 2 client"],
+    "httpx, aiohttp, requests: each part (heartbeats left out), and who ended the stream");
+  assert.deepEqual(app.hops[0].events.map((e) => JSON.parse(e.m).payload.data.ticks.n), [0, 1, 2]);
+  const served = (name) => docs.find((d) => d.request.requestBody.includes(name)).request;
+  assert.deepEqual(["OnTicks", "Broken", "Forever"].map((n) => `${served(n).multipart} ${served(n).eventCount}`), ["true 3", "true 2", `true ${served("Forever").eventCount}`]);
+  assert.ok(served("OnTicks").events[1].t - served("OnTicks").events[0].t >= 5, "each when it went out");
+  assert.equal(served("Forever").disconnected, true);
+  assert.deepEqual(gqlSse(served("Broken").requestBody, served("Broken").events).labels.map((l) => l.label + (l.error ? " (error)" : "")),
+    ['next Broken {"broken":1}', "errors in Broken: the feed went away (error)"]);
+  // joined: each part arrives before the client's code that handled it
+  const [r] = stitchRecordings([app, ...docs]);
+  assert.match(r.source, /app__gql_multipart_client_py->>api: GraphQL over multipart \/graphql: subscribe OnTicks\(count: 3\)\n\s+api->>api__gql_server_py: ticks\(count=3\)/);
+  assert.match(r.source, /api-->>app__gql_multipart_client_py: reply 200, multipart stream · /);
+  assert.match(r.source, /api--\)app__gql_multipart_client_py: next OnTicks \{"ticks":\{"n":0,"token":"‹hidden›"\}\}\n\s+app__gql_multipart_client_py->>app__gql_multipart_client_py: results\(buffer=b'', chunk=b'\\r\\nContent-Type\.\.\."\}\}\}\}\\r\\n--graphql'\)\n\s+[^\n]*returns \(\[b'\{"payload":\{"dat\.\.\.en":"‹hidden›"\}\}\}\}'\]/);
+  assert.match(r.source, /api--\)app__gql_multipart_client_py: stream ended · 3 parts · /);
+  assert.match(r.source, /api--\)app__gql_multipart_client_py: errors in Broken: the feed went away/);
+  assert.match(r.source, /app__gql_multipart_client_py-\)api: stopped reading · 2 parts · /);
+  assert.doesNotMatch(r.source, /actor Client/);
+  assert.match(r.source, /%% sql: \d+ \{"k":"sse",[^\n]*"g":"next OnTicks[^\n]*"mp":true\}/, "the editor's box gets the label");
+  // the server alone (a browser subscribed): each part goes out right after the code that made it
+  const alone = stitchRecordings(docs).map((x) => x.source).join("\n");
+  assert.match(alone, /title GraphQL over multipart \/graphql: subscribe OnTicks\(count: 3\)/);
+  assert.match(alone, /returns Tick\(n=0, token='‹hidden›'\)\n\s+api__gql_server_py--\)Client: next OnTicks \{"ticks":\{"n":0/);
+  assert.match(alone, /api-->>Client: reply 200, multipart stream · 3 parts · /);
+  assert.match(alone, /reply 200, multipart stream · \d+ parts? · .* · client went away/);
+  // @defer's incremental delivery, a transport error, and the other shapes
+  const shapes = gqlSse('{"query": "query Q { a ... @defer { b } }"}', [{ m: '{"data": {"a": 1}, "hasNext": true}' }, { m: '{"incremental": [{"data": {"b": 2}, "path": []}], "hasNext": false}' }, { m: '{"payload": null, "errors": [{"message": "upstream down"}]}' }, { m: '{"hasNext": false}' }]);
+  assert.deepEqual(shapes.labels.map((l) => l.label + (l.error ? " (error)" : "")), ['next Q {"a":1}', 'incremental Q [{"b":2}]', "error in Q: upstream down (error)", "complete Q"]);
+  const unit = spawnSync(py, ["-c", String.raw`import sys, json; sys.path.insert(0, "bin"); import flowtrace as f
+class R:
+    done = False
+    def since(self, t): return 1.0
+hop = {"at": 0}; tap = f.EventTap((R(), hop), 'multipart/mixed; boundary="-"')
+for chunk in (b'---\r\ncontent-type: application/json\r\n\r\n{"data":{"a":1},"hasNext":true}\r\n---', b'\r\ncontent-type: application/json\r\n\r\n{}\r\n---\r\ncontent-type: application/json\r\n\r\n{"incremental":[{"data":{"token":"s"}}],"hasNext":false}\r\n---', b'--\r\n'):
+    tap.add(chunk)
+print(json.dumps([hop["eventCount"], hop["multipart"], [e["m"] for e in hop["events"]]]))
+print(f.hide_in_text('{"x":{"token":"s"},"credentials":{"user":"u","p":[1,"}"]},"n":1}'))
+print(f._var_repr.repr(b'{"payload":{"token":"s"}}'), f._var_repr.repr(bytearray(b"a=1&password=s")))`], { cwd: root, encoding: "utf8" });
+  assert.equal(unit.stdout, '[2, true, ["{\\"data\\": {\\"a\\": 1}, \\"hasNext\\": true}", "{\\"incremental\\": [{\\"data\\": {\\"token\\": \\"<hidden>\\"}}], \\"hasNext\\": false}"]]\n'
+    + '{"x":{"token":"<hidden>"},"credentials":"<hidden>","n":1}\n'
+    + "b'{\"payload\":{\"token\":\"<hidden>\"}}' bytearray(b'a=1&password=<hidden>')\n", unit.stderr);
+});
+
 test("Kafka with FastAPI: each order reaches both consumer groups (aiokafka and confluent-kafka)", { skip: !hasFastapi && "fastapi, uvicorn and httpx aren't installed", timeout: 60000 }, async () => {
   const runs = fs.mkdtempSync(path.join(os.tmpdir(), "untangle-kafka-fastapi-"));
   const env = { ...process.env, PYTHONPATH: standins, UNTANGLE_TEST_BROKER: path.join(runs, "broker.jsonl") };

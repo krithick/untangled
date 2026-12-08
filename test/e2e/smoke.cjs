@@ -204,6 +204,10 @@ const ISLANDS = "erDiagram\n" + ["A", "B", "C", "D", "E", "F"].map((p) => `  ${p
     assert.match(await open('next OnTicks {"ticks":{"n":1'), /GraphQL event received.*next OnTicks[\s\S]*Data[\s\S]*"n": 1/s);
     await demo.click("#t-fit"); await demo.waitForTimeout(300); // the whole diagram in view
     assert.match(await open("errors in Broken"), /GraphQL event received[\s\S]*the feed went away/);
+    const [third] = await Promise.all([demo.waitForEvent("filechooser"), demo.click("#b-trace")]); // and over multipart HTTP
+    await third.setFiles(path.join(__dirname, "gql-multipart-run.json"));
+    await demo.waitForSelector("svg text >> text=GraphQL over multipart /graphql: subscribe OnTicks(count: 3)");
+    assert.match(await open('next OnTicks {"ticks":{"n":0'), /GraphQL part received.*next OnTicks[\s\S]*Data[\s\S]*"n": 0/s);
     await demo.close();
   });
   step("exporting a PNG downloads a file", async () => {

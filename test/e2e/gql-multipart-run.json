@@ -1,0 +1,959 @@
+{
+ "format": "untangle-code-trace",
+ "version": 2,
+ "language": "python",
+ "python": "3.13.18",
+ "service": "app",
+ "root": "/srv/app",
+ "command": [
+  "gql_multipart_client.py",
+  "18779"
+ ],
+ "trace": "5c98315b1356dfd8b0efcb010712db0e",
+ "span": "da769a4d14734ca5",
+ "parentSpan": null,
+ "request": null,
+ "startedAt": 1796724384121.852,
+ "duration": 567.507,
+ "truncated": false,
+ "messaging": null,
+ "hops": [
+  {
+   "span": "c65db5bfc3459e71",
+   "method": "POST",
+   "host": "127.0.0.1:18779",
+   "path": "/graphql",
+   "scheme": "http",
+   "caller": 2,
+   "at": 456.922,
+   "callFile": "gql_multipart_client.py",
+   "callLine": 30,
+   "callCode": "with httpx.Client() as client, client.stream(\"POST\", URL, headers=HEADERS, json={\"query\": TICKS, \"variables\": {\"count\": 3}}) as r:",
+   "requestHeaders": [
+    [
+     "host",
+     "127.0.0.1:18779"
+    ],
+    [
+     "accept-encoding",
+     "gzip, deflate"
+    ],
+    [
+     "connection",
+     "keep-alive"
+    ],
+    [
+     "user-agent",
+     "python-httpx/0.28.1"
+    ],
+    [
+     "accept",
+     "multipart/mixed;subscriptionSpec=\"1.0\",application/json"
+    ],
+    [
+     "authorization",
+     "Bearer <hidden>"
+    ],
+    [
+     "content-length",
+     "107"
+    ],
+    [
+     "content-type",
+     "application/json"
+    ],
+    [
+     "traceparent",
+     "00-5c98315b1356dfd8b0efcb010712db0e-c65db5bfc3459e71-01"
+    ]
+   ],
+   "status": 200,
+   "responseHeaders": [
+    [
+     "date",
+     "Tue, 08 Dec 2026 10:06:23 GMT"
+    ],
+    [
+     "server",
+     "uvicorn"
+    ],
+    [
+     "content-type",
+     "multipart/mixed;boundary=graphql;subscriptionSpec=1.0,application/json"
+    ],
+    [
+     "transfer-encoding",
+     "chunked"
+    ]
+   ],
+   "headersMs": 23.028,
+   "events": [
+    {
+     "t": 497.227,
+     "m": "{\"payload\": {\"data\": {\"ticks\": {\"n\": 0, \"token\": \"<hidden>\"}}}}"
+    },
+    {
+     "t": 508.422,
+     "m": "{\"payload\": {\"data\": {\"ticks\": {\"n\": 1, \"token\": \"<hidden>\"}}}}"
+    },
+    {
+     "t": 519.725,
+     "m": "{\"payload\": {\"data\": {\"ticks\": {\"n\": 2, \"token\": \"<hidden>\"}}}}"
+    }
+   ],
+   "eventCount": 3,
+   "multipart": true,
+   "ended": "server",
+   "end": 520.363,
+   "requestBody": "{\"query\": \"subscription OnTicks($count: Int!) { ticks(count: $count) { n token } }\", \"variables\": {\"count\": 3}}",
+   "responseBody": "<multipart/mixed, 509 bytes>"
+  },
+  {
+   "span": "7fb339445c8b4203",
+   "method": "POST",
+   "host": "127.0.0.1:18779",
+   "path": "/graphql",
+   "scheme": "http",
+   "caller": 12,
+   "at": 522.863,
+   "callFile": "gql_multipart_client.py",
+   "callLine": 40,
+   "callCode": "async with session.post(URL, headers=HEADERS, json={\"query\": \"subscription Broken { broken }\"}) as r:",
+   "status": 200,
+   "requestHeaders": [
+    [
+     "Host",
+     "127.0.0.1:18779"
+    ],
+    [
+     "Accept",
+     "multipart/mixed;subscriptionSpec=\"1.0\",application/json"
+    ],
+    [
+     "Authorization",
+     "Bearer <hidden>"
+    ],
+    [
+     "traceparent",
+     "00-5c98315b1356dfd8b0efcb010712db0e-7fb339445c8b4203-01"
+    ],
+    [
+     "Accept-Encoding",
+     "gzip, deflate"
+    ],
+    [
+     "User-Agent",
+     "Python/3.13 aiohttp/3.11.11"
+    ],
+    [
+     "Content-Length",
+     "43"
+    ],
+    [
+     "Content-Type",
+     "application/json"
+    ]
+   ],
+   "responseHeaders": [
+    [
+     "Date",
+     "Tue, 08 Dec 2026 10:06:23 GMT"
+    ],
+    [
+     "Server",
+     "uvicorn"
+    ],
+    [
+     "Content-Type",
+     "multipart/mixed;boundary=graphql;subscriptionSpec=1.0,application/json"
+    ],
+    [
+     "Transfer-Encoding",
+     "chunked"
+    ]
+   ],
+   "headersMs": 6.917,
+   "events": [
+    {
+     "t": 532.589,
+     "m": "{\"payload\": {\"data\": {\"broken\": 1}}}"
+    },
+    {
+     "t": 535.922,
+     "m": "{\"payload\": {\"data\": null, \"errors\": [{\"message\": \"the feed went away\"}]}}"
+    }
+   ],
+   "eventCount": 2,
+   "multipart": true,
+   "ended": "server",
+   "end": 536.532,
+   "requestBody": "{\"query\": \"subscription Broken { broken }\"}",
+   "responseBody": "<multipart/mixed, 364 bytes>"
+  },
+  {
+   "span": "a70d4d573c9ecdf3",
+   "method": "POST",
+   "host": "127.0.0.1:18779",
+   "path": "/graphql",
+   "scheme": "http",
+   "caller": 20,
+   "at": 539.223,
+   "callFile": "gql_multipart_client.py",
+   "callLine": 49,
+   "callCode": "r = requests.post(URL, headers=HEADERS, json={\"query\": \"subscription Forever { forever }\"}, stream=True)",
+   "requestHeaders": [
+    [
+     "Host",
+     "127.0.0.1:18779"
+    ],
+    [
+     "traceparent",
+     "00-5c98315b1356dfd8b0efcb010712db0e-a70d4d573c9ecdf3-01"
+    ],
+    [
+     "User-Agent",
+     "python-requests/2.32.3"
+    ],
+    [
+     "Accept-Encoding",
+     "gzip, deflate"
+    ],
+    [
+     "Accept",
+     "multipart/mixed;subscriptionSpec=\"1.0\",application/json"
+    ],
+    [
+     "Connection",
+     "keep-alive"
+    ],
+    [
+     "Authorization",
+     "Bearer <hidden>"
+    ],
+    [
+     "Content-Length",
+     "45"
+    ],
+    [
+     "Content-Type",
+     "application/json"
+    ]
+   ],
+   "status": 200,
+   "responseHeaders": [
+    [
+     "date",
+     "Tue, 08 Dec 2026 10:06:23 GMT"
+    ],
+    [
+     "server",
+     "uvicorn"
+    ],
+    [
+     "content-type",
+     "multipart/mixed;boundary=graphql;subscriptionSpec=1.0,application/json"
+    ],
+    [
+     "Transfer-Encoding",
+     "chunked"
+    ]
+   ],
+   "headersMs": 3.667,
+   "events": [
+    {
+     "t": 555.744,
+     "m": "{\"payload\": {\"data\": {\"forever\": 0}}}"
+    },
+    {
+     "t": 566.539,
+     "m": "{\"payload\": {\"data\": {\"forever\": 1}}}"
+    }
+   ],
+   "eventCount": 2,
+   "multipart": true,
+   "ended": "client",
+   "end": 567.055,
+   "requestBody": "{\"query\": \"subscription Forever { forever }\"}",
+   "responseBody": "<multipart/mixed, 321 bytes>"
+  }
+ ],
+ "calls": [
+  {
+   "id": 1,
+   "parent": null,
+   "module": "__main__",
+   "cls": null,
+   "name": "<script>",
+   "qualname": "<module>",
+   "file": "gql_multipart_client.py",
+   "line": 1,
+   "args": [],
+   "start": 364.857,
+   "defCode": "\"\"\"Test fixture: subscribes to gql_server.py over multipart HTTP (Apollo's protocol: a POST answered with",
+   "end": 567.416,
+   "returnLine": 63,
+   "returnCode": "forever()"
+  },
+  {
+   "id": 2,
+   "parent": 1,
+   "module": "__main__",
+   "cls": null,
+   "name": "ticks",
+   "qualname": "ticks",
+   "file": "gql_multipart_client.py",
+   "line": 29,
+   "args": [],
+   "start": 419.769,
+   "callFile": "gql_multipart_client.py",
+   "callLine": 61,
+   "callCode": "ticks()",
+   "defCode": "def ticks():",
+   "end": 520.647,
+   "returnLine": 30,
+   "returnCode": "with httpx.Client() as client, client.stream(\"POST\", URL, headers=HEADERS, json={\"query\": TICKS, \"variables\": {\"count\": 3}}) as r:",
+   "returns": "None"
+  },
+  {
+   "id": 3,
+   "parent": 2,
+   "module": "__main__",
+   "cls": null,
+   "name": "results",
+   "qualname": "results",
+   "file": "gql_multipart_client.py",
+   "line": 22,
+   "args": [
+    [
+     "buffer",
+     "b''"
+    ],
+    [
+     "chunk",
+     "b'\\r\\nContent-Type...r\\n{}\\r\\n--graphql'"
+    ]
+   ],
+   "start": 485.666,
+   "callFile": "gql_multipart_client.py",
+   "callLine": 33,
+   "callCode": "got, rest = results(rest, chunk)",
+   "defCode": "def results(buffer, chunk):",
+   "end": 485.701,
+   "returnLine": 26,
+   "returnCode": "return [p.split(b\"\\r\\n\\r\\n\", 1)[-1].strip() for p in done if b\"{\" in p], rest",
+   "returns": "([b'{}'], b'')"
+  },
+  {
+   "id": 4,
+   "parent": 2,
+   "module": "__main__",
+   "cls": null,
+   "name": "handle",
+   "qualname": "handle",
+   "file": "gql_multipart_client.py",
+   "line": 18,
+   "args": [
+    [
+     "part",
+     "b'{}'"
+    ]
+   ],
+   "start": 485.751,
+   "callFile": "gql_multipart_client.py",
+   "callLine": 35,
+   "callCode": "handle(part)",
+   "defCode": "def handle(part):",
+   "end": 485.787,
+   "returnLine": 19,
+   "returnCode": "return json.loads(part).get(\"payload\")",
+   "returns": "None"
+  },
+  {
+   "id": 5,
+   "parent": 2,
+   "module": "__main__",
+   "cls": null,
+   "name": "results",
+   "qualname": "results",
+   "file": "gql_multipart_client.py",
+   "line": 22,
+   "args": [
+    [
+     "buffer",
+     "b''"
+    ],
+    [
+     "chunk",
+     "b'\\r\\nContent-Type...\"}}}}\\r\\n--graphql'"
+    ]
+   ],
+   "start": 497.473,
+   "callFile": "gql_multipart_client.py",
+   "callLine": 33,
+   "callCode": "got, rest = results(rest, chunk)",
+   "defCode": "def results(buffer, chunk):",
+   "end": 497.502,
+   "returnLine": 26,
+   "returnCode": "return [p.split(b\"\\r\\n\\r\\n\", 1)[-1].strip() for p in done if b\"{\" in p], rest",
+   "returns": "([b'{\"payload\":{\"dat...en\":\"<hidden>\"}}}}'], b'')"
+  },
+  {
+   "id": 6,
+   "parent": 2,
+   "module": "__main__",
+   "cls": null,
+   "name": "handle",
+   "qualname": "handle",
+   "file": "gql_multipart_client.py",
+   "line": 18,
+   "args": [
+    [
+     "part",
+     "b'{\"payload\":{\"dat...en\":\"<hidden>\"}}}}'"
+    ]
+   ],
+   "start": 497.595,
+   "callFile": "gql_multipart_client.py",
+   "callLine": 35,
+   "callCode": "handle(part)",
+   "defCode": "def handle(part):",
+   "end": 497.623,
+   "returnLine": 19,
+   "returnCode": "return json.loads(part).get(\"payload\")",
+   "returns": "{'data': {'ticks': {...}}}"
+  },
+  {
+   "id": 7,
+   "parent": 2,
+   "module": "__main__",
+   "cls": null,
+   "name": "results",
+   "qualname": "results",
+   "file": "gql_multipart_client.py",
+   "line": 22,
+   "args": [
+    [
+     "buffer",
+     "b''"
+    ],
+    [
+     "chunk",
+     "b'\\r\\nContent-Type...\"}}}}\\r\\n--graphql'"
+    ]
+   ],
+   "start": 508.61,
+   "callFile": "gql_multipart_client.py",
+   "callLine": 33,
+   "callCode": "got, rest = results(rest, chunk)",
+   "defCode": "def results(buffer, chunk):",
+   "end": 508.635,
+   "returnLine": 26,
+   "returnCode": "return [p.split(b\"\\r\\n\\r\\n\", 1)[-1].strip() for p in done if b\"{\" in p], rest",
+   "returns": "([b'{\"payload\":{\"dat...en\":\"<hidden>\"}}}}'], b'')"
+  },
+  {
+   "id": 8,
+   "parent": 2,
+   "module": "__main__",
+   "cls": null,
+   "name": "handle",
+   "qualname": "handle",
+   "file": "gql_multipart_client.py",
+   "line": 18,
+   "args": [
+    [
+     "part",
+     "b'{\"payload\":{\"dat...en\":\"<hidden>\"}}}}'"
+    ]
+   ],
+   "start": 508.723,
+   "callFile": "gql_multipart_client.py",
+   "callLine": 35,
+   "callCode": "handle(part)",
+   "defCode": "def handle(part):",
+   "end": 508.747,
+   "returnLine": 19,
+   "returnCode": "return json.loads(part).get(\"payload\")",
+   "returns": "{'data': {'ticks': {...}}}"
+  },
+  {
+   "id": 9,
+   "parent": 2,
+   "module": "__main__",
+   "cls": null,
+   "name": "results",
+   "qualname": "results",
+   "file": "gql_multipart_client.py",
+   "line": 22,
+   "args": [
+    [
+     "buffer",
+     "b''"
+    ],
+    [
+     "chunk",
+     "b'\\r\\nContent-Type...\"}}}}\\r\\n--graphql'"
+    ]
+   ],
+   "start": 519.916,
+   "callFile": "gql_multipart_client.py",
+   "callLine": 33,
+   "callCode": "got, rest = results(rest, chunk)",
+   "defCode": "def results(buffer, chunk):",
+   "end": 519.945,
+   "returnLine": 26,
+   "returnCode": "return [p.split(b\"\\r\\n\\r\\n\", 1)[-1].strip() for p in done if b\"{\" in p], rest",
+   "returns": "([b'{\"payload\":{\"dat...en\":\"<hidden>\"}}}}'], b'')"
+  },
+  {
+   "id": 10,
+   "parent": 2,
+   "module": "__main__",
+   "cls": null,
+   "name": "handle",
+   "qualname": "handle",
+   "file": "gql_multipart_client.py",
+   "line": 18,
+   "args": [
+    [
+     "part",
+     "b'{\"payload\":{\"dat...en\":\"<hidden>\"}}}}'"
+    ]
+   ],
+   "start": 520.033,
+   "callFile": "gql_multipart_client.py",
+   "callLine": 35,
+   "callCode": "handle(part)",
+   "defCode": "def handle(part):",
+   "end": 520.059,
+   "returnLine": 19,
+   "returnCode": "return json.loads(part).get(\"payload\")",
+   "returns": "{'data': {'ticks': {...}}}"
+  },
+  {
+   "id": 11,
+   "parent": 2,
+   "module": "__main__",
+   "cls": null,
+   "name": "results",
+   "qualname": "results",
+   "file": "gql_multipart_client.py",
+   "line": 22,
+   "args": [
+    [
+     "buffer",
+     "b''"
+    ],
+    [
+     "chunk",
+     "b'\\r\\n--graphql--\\r\\n'"
+    ]
+   ],
+   "start": 520.244,
+   "callFile": "gql_multipart_client.py",
+   "callLine": 33,
+   "callCode": "got, rest = results(rest, chunk)",
+   "defCode": "def results(buffer, chunk):",
+   "end": 520.261,
+   "returnLine": 26,
+   "returnCode": "return [p.split(b\"\\r\\n\\r\\n\", 1)[-1].strip() for p in done if b\"{\" in p], rest",
+   "returns": "([], b'--\\r\\n')"
+  },
+  {
+   "id": 12,
+   "parent": 1,
+   "module": "__main__",
+   "cls": null,
+   "name": "broken",
+   "qualname": "broken",
+   "file": "gql_multipart_client.py",
+   "line": 38,
+   "args": [],
+   "start": 522.2,
+   "async": true,
+   "callFile": "gql_multipart_client.py",
+   "callLine": 62,
+   "callCode": "asyncio.run(broken())",
+   "defCode": "async def broken():",
+   "end": 536.89,
+   "returnLine": 39,
+   "returnCode": "async with aiohttp.ClientSession() as session:",
+   "returns": "None"
+  },
+  {
+   "id": 13,
+   "parent": 12,
+   "module": "__main__",
+   "cls": null,
+   "name": "results",
+   "qualname": "results",
+   "file": "gql_multipart_client.py",
+   "line": 22,
+   "args": [
+    [
+     "buffer",
+     "b''"
+    ],
+    [
+     "chunk",
+     "b'\\r\\nContent-Type...r\\n{}\\r\\n--graphql'"
+    ]
+   ],
+   "start": 532.056,
+   "callFile": "gql_multipart_client.py",
+   "callLine": 43,
+   "callCode": "got, rest = results(rest, chunk)",
+   "defCode": "def results(buffer, chunk):",
+   "end": 532.079,
+   "returnLine": 26,
+   "returnCode": "return [p.split(b\"\\r\\n\\r\\n\", 1)[-1].strip() for p in done if b\"{\" in p], rest",
+   "returns": "([b'{}'], b'')"
+  },
+  {
+   "id": 14,
+   "parent": 12,
+   "module": "__main__",
+   "cls": null,
+   "name": "handle",
+   "qualname": "handle",
+   "file": "gql_multipart_client.py",
+   "line": 18,
+   "args": [
+    [
+     "part",
+     "b'{}'"
+    ]
+   ],
+   "start": 532.115,
+   "callFile": "gql_multipart_client.py",
+   "callLine": 45,
+   "callCode": "handle(part)",
+   "defCode": "def handle(part):",
+   "end": 532.154,
+   "returnLine": 19,
+   "returnCode": "return json.loads(part).get(\"payload\")",
+   "returns": "None"
+  },
+  {
+   "id": 15,
+   "parent": 12,
+   "module": "__main__",
+   "cls": null,
+   "name": "results",
+   "qualname": "results",
+   "file": "gql_multipart_client.py",
+   "line": 22,
+   "args": [
+    [
+     "buffer",
+     "b''"
+    ],
+    [
+     "chunk",
+     "b'\\r\\nContent-Type...:1}}}\\r\\n--graphql'"
+    ]
+   ],
+   "start": 532.73,
+   "callFile": "gql_multipart_client.py",
+   "callLine": 43,
+   "callCode": "got, rest = results(rest, chunk)",
+   "defCode": "def results(buffer, chunk):",
+   "end": 532.747,
+   "returnLine": 26,
+   "returnCode": "return [p.split(b\"\\r\\n\\r\\n\", 1)[-1].strip() for p in done if b\"{\" in p], rest",
+   "returns": "([b'{\"payload\":{\"data\":{\"broken\":1}}}'], b'')"
+  },
+  {
+   "id": 16,
+   "parent": 12,
+   "module": "__main__",
+   "cls": null,
+   "name": "handle",
+   "qualname": "handle",
+   "file": "gql_multipart_client.py",
+   "line": 18,
+   "args": [
+    [
+     "part",
+     "b'{\"payload\":{\"data\":{\"broken\":1}}}'"
+    ]
+   ],
+   "start": 532.808,
+   "callFile": "gql_multipart_client.py",
+   "callLine": 45,
+   "callCode": "handle(part)",
+   "defCode": "def handle(part):",
+   "end": 532.826,
+   "returnLine": 19,
+   "returnCode": "return json.loads(part).get(\"payload\")",
+   "returns": "{'data': {'broken': 1}}"
+  },
+  {
+   "id": 17,
+   "parent": 12,
+   "module": "__main__",
+   "cls": null,
+   "name": "results",
+   "qualname": "results",
+   "file": "gql_multipart_client.py",
+   "line": 22,
+   "args": [
+    [
+     "buffer",
+     "b''"
+    ],
+    [
+     "chunk",
+     "b'\\r\\nContent-Type...\"}]}}\\r\\n--graphql'"
+    ]
+   ],
+   "start": 536.067,
+   "callFile": "gql_multipart_client.py",
+   "callLine": 43,
+   "callCode": "got, rest = results(rest, chunk)",
+   "defCode": "def results(buffer, chunk):",
+   "end": 536.088,
+   "returnLine": 26,
+   "returnCode": "return [p.split(b\"\\r\\n\\r\\n\", 1)[-1].strip() for p in done if b\"{\" in p], rest",
+   "returns": "([b'{\"payload\":{\"dat...eed went away\"}]}}'], b'')"
+  },
+  {
+   "id": 18,
+   "parent": 12,
+   "module": "__main__",
+   "cls": null,
+   "name": "handle",
+   "qualname": "handle",
+   "file": "gql_multipart_client.py",
+   "line": 18,
+   "args": [
+    [
+     "part",
+     "b'{\"payload\":{\"dat...eed went away\"}]}}'"
+    ]
+   ],
+   "start": 536.192,
+   "callFile": "gql_multipart_client.py",
+   "callLine": 45,
+   "callCode": "handle(part)",
+   "defCode": "def handle(part):",
+   "end": 536.212,
+   "returnLine": 19,
+   "returnCode": "return json.loads(part).get(\"payload\")",
+   "returns": "{'data': None, 'errors': [{...}]}"
+  },
+  {
+   "id": 19,
+   "parent": 12,
+   "module": "__main__",
+   "cls": null,
+   "name": "results",
+   "qualname": "results",
+   "file": "gql_multipart_client.py",
+   "line": 22,
+   "args": [
+    [
+     "buffer",
+     "b''"
+    ],
+    [
+     "chunk",
+     "b'\\r\\n--graphql--\\r\\n'"
+    ]
+   ],
+   "start": 536.341,
+   "callFile": "gql_multipart_client.py",
+   "callLine": 43,
+   "callCode": "got, rest = results(rest, chunk)",
+   "defCode": "def results(buffer, chunk):",
+   "end": 536.354,
+   "returnLine": 26,
+   "returnCode": "return [p.split(b\"\\r\\n\\r\\n\", 1)[-1].strip() for p in done if b\"{\" in p], rest",
+   "returns": "([], b'--\\r\\n')"
+  },
+  {
+   "id": 20,
+   "parent": 1,
+   "module": "__main__",
+   "cls": null,
+   "name": "forever",
+   "qualname": "forever",
+   "file": "gql_multipart_client.py",
+   "line": 48,
+   "args": [],
+   "start": 537.244,
+   "callFile": "gql_multipart_client.py",
+   "callLine": 63,
+   "callCode": "forever()",
+   "defCode": "def forever():",
+   "end": 567.282,
+   "returnLine": 58,
+   "returnCode": "r.close()",
+   "returns": "None"
+  },
+  {
+   "id": 21,
+   "parent": 20,
+   "module": "__main__",
+   "cls": null,
+   "name": "results",
+   "qualname": "results",
+   "file": "gql_multipart_client.py",
+   "line": 22,
+   "args": [
+    [
+     "buffer",
+     "b''"
+    ],
+    [
+     "chunk",
+     "b'\\r\\nContent-Type...r\\n{}\\r\\n--graphql'"
+    ]
+   ],
+   "start": 544.905,
+   "callFile": "gql_multipart_client.py",
+   "callLine": 52,
+   "callCode": "got, rest = results(rest, chunk)",
+   "defCode": "def results(buffer, chunk):",
+   "end": 544.928,
+   "returnLine": 26,
+   "returnCode": "return [p.split(b\"\\r\\n\\r\\n\", 1)[-1].strip() for p in done if b\"{\" in p], rest",
+   "returns": "([b'{}'], b'')"
+  },
+  {
+   "id": 22,
+   "parent": 20,
+   "module": "__main__",
+   "cls": null,
+   "name": "handle",
+   "qualname": "handle",
+   "file": "gql_multipart_client.py",
+   "line": 18,
+   "args": [
+    [
+     "part",
+     "b'{}'"
+    ]
+   ],
+   "start": 544.964,
+   "callFile": "gql_multipart_client.py",
+   "callLine": 54,
+   "callCode": "if handle(part):",
+   "defCode": "def handle(part):",
+   "end": 544.983,
+   "returnLine": 19,
+   "returnCode": "return json.loads(part).get(\"payload\")",
+   "returns": "None"
+  },
+  {
+   "id": 23,
+   "parent": 20,
+   "module": "__main__",
+   "cls": null,
+   "name": "results",
+   "qualname": "results",
+   "file": "gql_multipart_client.py",
+   "line": 22,
+   "args": [
+    [
+     "buffer",
+     "b''"
+    ],
+    [
+     "chunk",
+     "b'\\r\\nContent-Type...:0}}}\\r\\n--graphql'"
+    ]
+   ],
+   "start": 555.98,
+   "callFile": "gql_multipart_client.py",
+   "callLine": 52,
+   "callCode": "got, rest = results(rest, chunk)",
+   "defCode": "def results(buffer, chunk):",
+   "end": 556.014,
+   "returnLine": 26,
+   "returnCode": "return [p.split(b\"\\r\\n\\r\\n\", 1)[-1].strip() for p in done if b\"{\" in p], rest",
+   "returns": "([b'{\"payload\":{\"data\":{\"forever\":0}}}'], b'')"
+  },
+  {
+   "id": 24,
+   "parent": 20,
+   "module": "__main__",
+   "cls": null,
+   "name": "handle",
+   "qualname": "handle",
+   "file": "gql_multipart_client.py",
+   "line": 18,
+   "args": [
+    [
+     "part",
+     "b'{\"payload\":{\"data\":{\"forever\":0}}}'"
+    ]
+   ],
+   "start": 556.122,
+   "callFile": "gql_multipart_client.py",
+   "callLine": 54,
+   "callCode": "if handle(part):",
+   "defCode": "def handle(part):",
+   "end": 556.196,
+   "returnLine": 19,
+   "returnCode": "return json.loads(part).get(\"payload\")",
+   "returns": "{'data': {'forever': 0}}"
+  },
+  {
+   "id": 25,
+   "parent": 20,
+   "module": "__main__",
+   "cls": null,
+   "name": "results",
+   "qualname": "results",
+   "file": "gql_multipart_client.py",
+   "line": 22,
+   "args": [
+    [
+     "buffer",
+     "b''"
+    ],
+    [
+     "chunk",
+     "b'\\r\\nContent-Type...:1}}}\\r\\n--graphql'"
+    ]
+   ],
+   "start": 566.764,
+   "callFile": "gql_multipart_client.py",
+   "callLine": 52,
+   "callCode": "got, rest = results(rest, chunk)",
+   "defCode": "def results(buffer, chunk):",
+   "end": 566.797,
+   "returnLine": 26,
+   "returnCode": "return [p.split(b\"\\r\\n\\r\\n\", 1)[-1].strip() for p in done if b\"{\" in p], rest",
+   "returns": "([b'{\"payload\":{\"data\":{\"forever\":1}}}'], b'')"
+  },
+  {
+   "id": 26,
+   "parent": 20,
+   "module": "__main__",
+   "cls": null,
+   "name": "handle",
+   "qualname": "handle",
+   "file": "gql_multipart_client.py",
+   "line": 18,
+   "args": [
+    [
+     "part",
+     "b'{\"payload\":{\"data\":{\"forever\":1}}}'"
+    ]
+   ],
+   "start": 566.909,
+   "callFile": "gql_multipart_client.py",
+   "callLine": 54,
+   "callCode": "if handle(part):",
+   "defCode": "def handle(part):",
+   "end": 566.995,
+   "returnLine": 19,
+   "returnCode": "return json.loads(part).get(\"payload\")",
+   "returns": "{'data': {'forever': 1}}"
+  }
+ ],
+ "exitCode": 0,
+ "failure": null
+}

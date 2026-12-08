@@ -375,7 +375,7 @@ function stitchTrace(group, opts) {
     (q && q.method === "WS" && q.messages || []).slice(0, MAX_WS_DRAWN).forEach((m, i) => events.push({ t: m.t, make: (here) => wsMessageNode(m, client(), here, false, gq[i]) }));
     if (q && Array.isArray(q.events) && !peer && !readBy.has(d.parentSpan)) { // server-sent events this request sent, to a client nobody recorded (else drawn as it read them)
       const gs = (gqlSse(q.requestBody, q.events, q.path) || {}).labels || [];
-      q.events.slice(0, MAX_WS_DRAWN).forEach((e, i) => events.push({ t: e.t, make: (here) => sseEventNode(e, client(), here, gs[i], true) }));
+      q.events.slice(0, MAX_WS_DRAWN).forEach((e, i) => events.push({ t: e.t, make: (here) => sseEventNode(e, client(), here, gs[i], true, !!q.multipart) }));
     }
     for (const h of d.hops || []) { // server-sent events come from the recorded service, if it was, or the host
       if (h.kind === "ws" && wsTarget(h)) continue;
@@ -476,8 +476,8 @@ function stitchTrace(group, opts) {
       const client = name("client", "Client", true);
       first.push(client);
       const q = r.request, grpc = q.method === "GRPC", failed = grpc && !!q.status && q.status !== "OK", gs = gqlSse(q.requestBody, q.events, q.path);
-      const parts = Array.isArray(q.events) ? `, event stream · ${countOf(q.eventCount ?? q.events.length, "event")}` : q.responseParts > 1 ? `, streamed in ${q.responseParts} parts` : "";
-      const n = { from: client, to: entry, label: grpc ? `${rpcName(q.path)} (gRPC)` : gs ? gqlSseLabel(q.path, gs) : `${q.method || "?"} ${q.path || ""}`,
+      const parts = Array.isArray(q.events) ? `, ${q.multipart ? "multipart" : "event"} stream · ${countOf(q.eventCount ?? q.events.length, partWord(q))}` : q.responseParts > 1 ? `, streamed in ${q.responseParts} parts` : "";
+      const n = { from: client, to: entry, label: grpc ? `${rpcName(q.path)} (gRPC)` : gs ? gqlSseLabel(q.path, gs, q.multipart) : `${q.method || "?"} ${q.path || ""}`,
         reply: grpc ? `${q.status || "OK"}${failed && q.error ? `: ${q.error}` : ""} · ${ms(r.duration || 0)}` : `reply${typeof q.status === "number" ? ` ${q.status}` : ""}${parts} · ${ms(r.duration || 0)}${q.disconnected ? " · client went away" : ""}`,
         error: failed || (typeof q.status === "number" && q.status >= 500), callAt: null, retAt: null, quiet: false, kids: nodesOf(r, entry) };
       if (q.requestBody || q.responseBody || q.requestHeaders || q.responseHeaders) n.sql = { k: grpc ? "grpc" : "http", q: grpc ? String(q.path || "") : `${q.method || "?"} ${q.path || ""}`,
@@ -601,12 +601,20 @@ export function gqlSse(body, events, path) {
         if (v.event === "next") return result(v.data && typeof v.data === "object" ? v.data : null);
         return { label: v.event, error: false };
       }
-      return "data" in v || Array.isArray(v.errors) ? result(v) : null; // a bare result
+      if ("payload" in v) { // a multipart subscription's part: {payload: result}, or {payload: null, errors} when the transport failed
+        if (v.payload && typeof v.payload === "object") return result(v.payload);
+        if (Array.isArray(v.errors)) return { label: `error in ${name}: ${squash(v.errors.map((e) => (e && e.message) || "?").join("; "), 50)}`, error: true };
+        return null;
+      }
+      if (Array.isArray(v.incremental)) return { label: `incremental ${name} ${squash(JSON.stringify(v.incremental.map((x) => x.data ?? x.items)), 40)}`, error: v.incremental.some((x) => x && x.errors) };
+      if ("data" in v || Array.isArray(v.errors)) return result(v); // a bare result (@defer's first part too)
+      return v.hasNext === false ? { label: `complete ${name}`, error: false } : null;
     }),
   };
 }
-/* "GraphQL over SSE /graphql: subscribe OnTicks(count: 3)" */
-const gqlSseLabel = (path, gs) => `GraphQL over SSE ${shortPath(String(path || "").split("?")[0])}: ${gs.op}`;
+/* "GraphQL over SSE /graphql: subscribe OnTicks(count: 3)", or "GraphQL over multipart ..." (h.multipart) */
+const gqlSseLabel = (path, gs, multipart) => `GraphQL over ${multipart ? "multipart" : "SSE"} ${shortPath(String(path || "").split("?")[0])}: ${gs.op}`;
+const partWord = (h) => (h && h.multipart ? "part" : "event");
 /* A connection's protocol, for its label: "GraphQL over WebSocket /graphql (graphql-transport-ws)". */
 const wsLabel = (path, protocol, messages) => (gqlLabels(messages, protocol) ? `GraphQL over WebSocket ${shortPath(path)}${protocol ? ` (${protocol})` : ""}`
   : `WebSocket ${shortPath(path)}${protocol ? ` (${protocol})` : ""}`);
@@ -659,24 +667,24 @@ function wsHopEvents(h, peer) {
    read it, and how the stream ended: "stream ended · 3 events · 1.2 s" from the server, or "stopped reading · ..." when
    this program let go first. */
 const countOf = (n, what) => `${n} ${what}${n === 1 ? "" : "s"}`;
-function sseEventNode(e, peer, here, gq = null, sent = false) {
+function sseEventNode(e, peer, here, gq = null, sent = false, multipart = false) {
   const text = String(e.m || "").replace(/\s+/g, " ");
-  const n = { from: sent ? here : peer, to: sent ? peer : here, arrow: "--)", label: gq ? gq.label : `event ${text.length > 60 ? text.slice(0, 59) + "…" : text}`,
+  const n = { from: sent ? here : peer, to: sent ? peer : here, arrow: "--)", label: gq ? gq.label : `${multipart ? "part" : "event"} ${text.length > 60 ? text.slice(0, 59) + "…" : text}`,
     quiet: true, error: !!(gq && gq.error), callAt: null, retAt: null, kids: [],
-    sql: { k: "sse", m: e.m, t: ms(e.t || 0), ...(sent ? { d: "sent" } : {}), ...(gq ? { g: gq.label } : {}) } };
+    sql: { k: "sse", m: e.m, t: ms(e.t || 0), ...(sent ? { d: "sent" } : {}), ...(gq ? { g: gq.label } : {}), ...(multipart ? { mp: true } : {}) } };
   n.sig = `sse:${e.m}`;
   return n;
 }
 function sseEndNode(h, here, peer) {
   const byUs = h.ended === "client", took = h.end != null && h.at != null ? ` · ${ms(h.end - h.at)}` : "";
   const n = { from: byUs ? here : peer, to: byUs ? peer : here, arrow: byUs ? "-)" : "--)", quiet: true, error: false, callAt: null, retAt: null, kids: [],
-    label: `${byUs ? "stopped reading" : "stream ended"} · ${countOf(h.eventCount || 0, "event")}${took}` };
+    label: `${byUs ? "stopped reading" : "stream ended"} · ${countOf(h.eventCount || 0, partWord(h))}${took}` };
   n.sig = `sse-end:${h.span}`;
   return n;
 }
 function sseHopEvents(h, peer) {
   const gq = (gqlSse(h.requestBody, h.events, h.path) || {}).labels || [];
-  const out = (h.events || []).slice(0, MAX_WS_DRAWN).map((e, i) => ({ t: e.t, make: (here) => sseEventNode(e, peer(), here, gq[i]) }));
+  const out = (h.events || []).slice(0, MAX_WS_DRAWN).map((e, i) => ({ t: e.t, make: (here) => sseEventNode(e, peer(), here, gq[i], false, !!h.multipart) }));
   if (h.ended && h.end != null) out.push({ t: h.end, make: (here) => sseEndNode(h, here, peer()) });
   return out;
 }
@@ -704,7 +712,7 @@ export function hitTitle(d) {
   if (!d.request) return `Run of ${scriptName(d)}`;
   if (d.request.method === "WS") return `${gqlLabels(d.request.messages, d.request.protocol) ? "GraphQL over WebSocket" : "WebSocket"} ${d.request.path}`;
   const gs = gqlSse(d.request.requestBody, d.request.events, d.request.path);
-  if (gs) return gqlSseLabel(d.request.path, gs);
+  if (gs) return gqlSseLabel(d.request.path, gs, d.request.multipart);
   return d.request.method === "GRPC" ? `gRPC ${String(d.request.path || "").replace(/^\//, "")}` : `${d.request.method} ${d.request.path}`;
 }
 
@@ -794,9 +802,9 @@ function httpNode(h, from, to, callAt, kids = []) {
   const grpc = h.kind === "grpc"; // status is a gRPC code name ("OK", "NOT_FOUND"), not an HTTP number
   const failed = !!h.error || (grpc ? !!h.status && h.status !== "OK" : h.status >= 500);
   const sse = Array.isArray(h.events) && !h.error, gs = sse && gqlSse(h.requestBody, h.events, h.path);
-  const label = grpc ? `${rpcName(h.path)} (gRPC${h.streaming ? `, ${h.streaming}` : ""})` : gs ? gqlSseLabel(h.path, gs) : `${h.method} ${shortPath(h.path)}`;
+  const label = grpc ? `${rpcName(h.path)} (gRPC${h.streaming ? `, ${h.streaming}` : ""})` : gs ? gqlSseLabel(h.path, gs, h.multipart) : `${h.method} ${shortPath(h.path)}`;
   const reply = h.error ? `failed: ${h.error}` : grpc && h.status ? `${h.status}${h.detail && h.status !== "OK" ? `: ${h.detail}` : ""}${took}`
-    : sse ? `reply ${h.status}, event stream${h.headersMs != null ? ` · ${ms(h.headersMs)}` : ""}${h.open ? ` · still being read when the recording ended (${countOf(h.eventCount || 0, "event")})` : ""}`
+    : sse ? `reply ${h.status}, ${h.multipart ? "multipart" : "event"} stream${h.headersMs != null ? ` · ${ms(h.headersMs)}` : ""}${h.open ? ` · still being read when the recording ended (${countOf(h.eventCount || 0, partWord(h))})` : ""}`
     : h.status ? `reply ${h.status}${took}` : `no reply${took}`;
   const n = { from, to, label, reply, error: failed, callAt, retAt: null, quiet: false, kids };
   const detail = grpc ? (h.detail ? { e: `${h.status}: ${h.detail}` } : {}) : {};

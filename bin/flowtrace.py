@@ -110,6 +110,17 @@ class SafeRepr(reprlib.Repr):
             x = hide_in_text(x[:5000])
         return super().repr_str(x, level)
 
+    def repr_bytes(self, x, level):
+        """bytes holding JSON or a form (a body, a message part) get the same treatment as text."""
+        if (b":" in x and b'"' in x) or b"=" in x:
+            try:
+                x = type(x)(hide_in_text(bytes(x[:5000]).decode("utf-8")).encode("utf-8"))
+            except (UnicodeDecodeError, TypeError, ValueError):
+                pass
+        return self._cut(repr(x))
+
+    repr_bytearray = repr_bytes
+
     def repr_instance(self, x, level):
         """Any other object: its repr, with name=value pairs under secret-looking names hidden (dataclasses,
         pydantic and Strawberry types: "User(name='bob', password='<hidden>')"), before it is cut short."""
@@ -119,6 +130,9 @@ class SafeRepr(reprlib.Repr):
             return "<%s>" % type(x).__name__
         if "=" in s:
             s = _KW_PAIR.sub(lambda m: m.group(1) + m.group(2) + "'<hidden>'" if SECRET.search(m.group(1)) else m.group(0), s[:5000])
+        return self._cut(s)
+
+    def _cut(self, s):
         if len(s) > self.maxother:
             i = max(0, (self.maxother - 3) // 2)
             j = max(0, self.maxother - 3 - i)
@@ -966,6 +980,8 @@ class Recorder:
         if req.sse is not None:  # server-sent events: each as it was sent
             doc["events"] = req.sse.get("events", [])
             doc["eventCount"] = req.sse.get("eventCount", 0)
+            if req.sse.get("multipart"):
+                doc["multipart"] = True
         if req.ws is not None:  # a WebSocket connection: its messages, how many there were, and how it closed
             doc["messages"] = req.ws
             doc["messageCount"] = req.ws_count
@@ -1036,7 +1052,7 @@ MAX_BODY_BYTES, MAX_BODY_TEXT = 64 * 1024, 4000
 _TEXT_TYPES = ("json", "xml", "x-www-form-urlencoded", "javascript", "graphql", "yaml", "csv", "x-ndjson")
 _KW_PAIR = re.compile(r"(?<![\w.])(\w+)(\s*=\s*)('(?:[^'\\]|\\.)*'|\"(?:[^\"\\]|\\.)*\"|[^,)\s]+)")  # name=value in a repr
 _GQL_ARG = re.compile(r'(?<![\w$])(\w+)(\s*:\s*)("(?:[^"\\]|\\.)*")')  # name: "literal" in a GraphQL document
-_JSON_PAIR = re.compile(r'"((?:[^"\\]|\\.)*)"(\s*:\s*)("(?:[^"\\]|\\.)*"?|[^,}\]\s]+)')
+_JSON_PAIR = re.compile(r'"((?:[^"\\]|\\.)*)"(\s*:\s*)("(?:[^"\\]|\\.)*"?|[^,}\]\s{\[][^,}\]\s]*)')  # not an object or list: the pairs inside it are matched themselves
 _FORM_PAIR = re.compile(r"(?<![\w.-])([\w.-]+)=([^&\s]+)")
 
 
@@ -1119,8 +1135,41 @@ def hide_gql(document):
     return _GQL_ARG.sub(lambda m: '%s%s"<hidden>"' % (m.group(1), m.group(2)) if SECRET.search(m.group(1)) else m.group(0), document)
 
 
+_JSON_OPEN = re.compile(r'"((?:[^"\\]|\\.)*)"\s*:\s*[{\[]')
+
+
+def _hide_nested(text):
+    """An object or list under a secret name ("credentials": {...}) as "<hidden>", up to its closing bracket (or
+    the end of text cut short)."""
+    out, pos = [], 0
+    for m in _JSON_OPEN.finditer(text):
+        if m.start() < pos or not SECRET.search(m.group(1)):
+            continue
+        depth, i, quoted = 0, m.end() - 1, False
+        while i < len(text):
+            ch = text[i]
+            if quoted:
+                if ch == "\\":
+                    i += 1
+                elif ch == '"':
+                    quoted = False
+            elif ch == '"':
+                quoted = True
+            elif ch in "{[":
+                depth += 1
+            elif ch in "}]":
+                depth -= 1
+                if depth == 0:
+                    break
+            i += 1
+        out.append(text[pos:m.end() - 1] + '"<hidden>"')
+        pos = i + 1
+    return "".join(out) + text[pos:] if out else text
+
+
 def hide_in_text(text):
     """Text that isn't whole JSON (cut short, XML, plain): "name": value and name=value pairs with secret names hidden."""
+    text = _hide_nested(text) if "{" in text or "[" in text else text
     text = _JSON_PAIR.sub(lambda m: '"%s"%s"<hidden>"' % (m.group(1), m.group(2)) if SECRET.search(m.group(1)) else m.group(0), text)
     return _FORM_PAIR.sub(lambda m: "%s=<hidden>" % m.group(1) if SECRET.search(m.group(1)) or m.group(1).lower() in QUERY_SECRETS else m.group(0), text)
 
@@ -1311,8 +1360,19 @@ def sse_event(block):
     return d if not ev else dict(ev, data=d)
 
 
+def multipart_boundary(content_type):
+    """The boundary of a multipart/mixed response (a GraphQL multipart subscription, or @defer's incremental
+    delivery), or None."""
+    kind, _, params = str(content_type or "").partition(";")
+    if kind.strip().lower() != "multipart/mixed":
+        return None
+    m = re.search(r'(?i)(?:^|;)\s*boundary\s*=\s*("[^"]+"|[^;,\s]+)', params)
+    return m.group(1).strip('"') if m else None
+
+
 def is_event_stream(content_type):
-    return str(content_type or "").split(";")[0].strip().lower() == "text/event-stream"
+    """A response read event by event: server-sent events (text/event-stream), or the parts of a multipart/mixed one."""
+    return str(content_type or "").split(";")[0].strip().lower() == "text/event-stream" or bool(multipart_boundary(content_type))
 
 
 _EVENT_END = re.compile(rb"\r?\n\r?\n")
@@ -1323,19 +1383,26 @@ class EventTap(BodyTap):
     each event as the program reads it goes to hop["events"] ({t: ms since the recording started, m: text}, at most
     MAX_WS_MESSAGES, eventCount counting all), and the hop lasts until the stream ends: "ended" is "server" (it
     finished the stream) or "client" (this program stopped reading or closed it), with "end" then; the time to the
-    response's headers is "headersMs". One still being read when the recording is saved is marked "open"."""
-    __slots__ = ("req", "hop", "rest", "inflate", "done", "last")
+    response's headers is "headersMs". One still being read when the recording is saved is marked "open".
+    A multipart/mixed response (GraphQL's multipart subscriptions, @defer) is split at its boundary instead, each
+    part's body an event, "multipart" set; empty parts and {} (a heartbeat) aren't kept."""
+    __slots__ = ("req", "hop", "rest", "inflate", "done", "last", "delim", "after")
 
     def __init__(self, pending, kind=None, encoding=None):
         BodyTap.__init__(self, kind, encoding)
         self.req, self.hop = pending
         self.rest, self.done, self.last = b"", False, None
+        boundary = multipart_boundary(kind)
+        self.delim = ("--" + boundary).encode("latin-1", "replace") if boundary else None
+        self.after = False  # just past a delimiter: "--" next would close the stream
         enc = str(encoding or "").lower().strip()
         self.inflate = zlib.decompressobj(31 if "gzip" in enc else 15) if enc in ("gzip", "x-gzip", "deflate") else None
         hop = self.hop
         if "end" in hop:
             hop["headersMs"] = round(hop.pop("end") - hop["at"], 3)
         hop.update(events=[], eventCount=0)
+        if self.delim:
+            hop["multipart"] = True
         hop["_sse"] = self
 
     def add(self, data):
@@ -1348,7 +1415,21 @@ class EventTap(BodyTap):
                 data = self.inflate.decompress(data)
             self.rest += data
             self.last = time.perf_counter()
-            while True:
+            while self.delim:  # multipart: the text up to each delimiter is a part, kept as it arrives; "--" after one closes the stream
+                if self.after:
+                    if len(self.rest) < 2:
+                        break
+                    if self.rest.startswith(b"--"):
+                        self.rest, self.delim = b"", False  # nothing after the close delimiter counts
+                        return
+                    self.after = False
+                i = self.rest.find(self.delim)
+                if i < 0:
+                    break
+                part, self.rest = self.rest[:i], self.rest[i + len(self.delim):]
+                self._part(part)
+                self.after = True
+            while self.delim is None:
                 m = _EVENT_END.search(self.rest)
                 if not m:
                     break
@@ -1359,10 +1440,31 @@ class EventTap(BodyTap):
         except Exception:
             pass
 
+    def _part(self, raw):
+        """One part of a multipart response: its headers, a blank line, its body (Strawberry starts the stream with a
+        part and no delimiter before it, so the text before the first one counts too)."""
+        raw = raw.strip(b"\r\n")
+        head, sep, body = raw.partition(b"\r\n\r\n")
+        if not sep or b":" not in head.split(b"\r\n", 1)[0]:
+            body = raw  # no headers
+        text = body.decode("utf-8", "replace").strip()
+        if not text:
+            return
+        try:
+            value = json.loads(text) if text[:1] in ("{", "[") else None
+        except ValueError:
+            value = None
+        if value == {}:
+            return  # a heartbeat
+        self._keep(hide_secrets(value) if value is not None else hide_in_text(text))
+
     def _event(self, block):
         ev = sse_event(block.decode("utf-8", "replace"))
         if ev is None:
             return
+        self._keep(ev)
+
+    def _keep(self, ev):
         hop = self.hop
         hop["eventCount"] += 1
         if len(hop["events"]) < MAX_WS_MESSAGES:
@@ -1372,7 +1474,7 @@ class EventTap(BodyTap):
     def ended(self, by):
         if self.done or self.req.done:
             return
-        if self.rest.strip() and b"data:" in self.rest:  # an event read up to its data (line by line), not its end
+        if self.delim is None and self.rest.strip() and b"data:" in self.rest:  # an event read up to its data (line by line), not its end
             try:
                 self._event(self.rest)
             except Exception:
