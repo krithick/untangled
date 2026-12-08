@@ -3350,6 +3350,39 @@ def when_imported(name, fn):
         sys.meta_path.insert(0, _AfterImportFinder())
 
 
+def install_thread_pool_hooks(rec):
+    """Work a request hands to a thread pool (ThreadPoolExecutor.submit, which loop.run_in_executor uses too) runs in
+    one of the pool's threads, where nothing says which request it belongs to: asyncio.to_thread and Starlette copy
+    the context into the thread, run_in_executor and submit don't. submit notes the request and the call that handed
+    the work over, and the worker sets them around the function: only the recorder's own context variables, so the
+    program's are as they were. Work still running when its request has ended isn't recorded."""
+    def hook():
+        pool = sys.modules["concurrent.futures.thread"].ThreadPoolExecutor
+        original = pool.submit
+        if getattr(original, "_untangle", False):
+            return
+
+        @functools.wraps(original)
+        def submit(self, fn, *args, **kwargs):
+            req = None if rec.stopped else rec.current()
+            if req is None or getattr(req, "done", False):
+                return original(self, fn, *args, **kwargs)
+            running = RUNNING.get()
+
+            def in_request(*a, **k):
+                tokens = (CURRENT.set(req) if rec.requests else None, RUNNING.set(running))
+                try:
+                    return fn(*a, **k)
+                finally:
+                    RUNNING.reset(tokens[1])
+                    if tokens[0] is not None:
+                        CURRENT.reset(tokens[0])
+            return original(self, in_request, *args, **kwargs)
+        submit._untangle = True
+        pool.submit = submit
+    when_imported("concurrent.futures.thread", hook)
+
+
 def install_sql_hooks(rec):
     """SQL queries, from SQLAlchemy (any database and driver, sync or asyncio, Core or ORM: its engine events, on
     every engine) and Django (CursorWrapper, which every query goes through)."""
@@ -5236,6 +5269,7 @@ def start_attached(o):
         install_server_hooks(rec)
         install_queue_hooks(rec)
         install_job_hooks(rec)
+        install_thread_pool_hooks(rec)
         follow_spawned({"runs": os.path.abspath(runs), "service": service, "root": os.path.abspath(root), "host_root": o.get("host_root"),
                         "lines": o.get("lines"), "max_steps": o.get("max_steps"), "max_calls": o.get("max_calls"), "log": o.get("log"), "command": command,
                         "entries": o.get("entries")})
@@ -5646,6 +5680,7 @@ def main(argv):
     install_server_hooks(rec)
     install_queue_hooks(rec)
     install_job_hooks(rec)
+    install_thread_pool_hooks(rec)
     fix_uvicorn_reload_on_windows()
     if opts.requests:
         follow_spawned({"runs": os.path.abspath(opts.runs), "service": service, "root": os.path.abspath(opts.root), "host_root": opts.host_root,

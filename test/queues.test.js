@@ -275,3 +275,15 @@ test("background work in a process pool: --entry functions run in workers the fo
   assert.deepEqual(of("pool:square").map((d) => d.calls[0].returns).sort(), methods.flatMap(() => ["4", "9"]).sort(),
     "each call in a worker process, though there the script runs as __mp_main__");
 });
+
+test("background work in a thread pool: run_in_executor, the default executor, to_thread and submit stay part of the request", { timeout: 30000 }, () => {
+  const s = setup();
+  const r = spawnSync(py, [flowtrace, "--requests", "--runs", s.runs, "--service", "threads", "--entry", "handle", "threads.py"], { cwd: dir, env: s.env, encoding: "utf8" });
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /\[2, 4, 6, 9\] 18/, "the program worked as before");
+  const docs = load(s.runs);
+  assert.deepEqual(docs.map((d) => d.request.path), ["threads:handle"], "work submitted outside a request isn't recorded");
+  const [d] = docs, byId = new Map(d.calls.map((c) => [c.id, c]));
+  assert.deepEqual(d.calls.map((c) => `${c.qualname}<${c.parent ? byId.get(c.parent).qualname : "-"} ${c.returns}`),
+    ["handle<- [2, 4, 6, 9]", "resize<handle 2", "resize<handle 4", "resize<handle 6", "thumbnail<handle 9", "resize<thumbnail 8"]);
+});
