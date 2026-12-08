@@ -6525,13 +6525,21 @@ def attach_command(argv):
         sys.stderr.write("untangled: attaching needs Python 3.14 or newer (this is %s). The program you attach to must "
                          "be 3.14 or newer too; start it under the recorder otherwise (untangled up, or untangled run --requests).\n" % sys.version.split()[0])
         return 2
+    if sys.platform == "win32":
+        pid = windows_interpreter(opts.pid)
+        if pid != opts.pid:
+            print("untangled: process %d is a virtualenv's launcher; its Python is process %d" % (opts.pid, pid))
+            opts.pid = pid
     pids = [opts.pid] + (python_children(opts.pid) if opts.children else [])
     codes = [attach_one(argv[0], pid, opts) for pid in pids]
     return 0 if any(c == 0 for c in codes) else max(codes)
 
 
 def python_children(pid):
-    """The process's descendants running the same program (Linux): gunicorn's and Celery's worker processes."""
+    """The process's descendants running the same program: gunicorn's and Celery's worker processes (Linux), uvicorn's
+    and multiprocessing's (Windows)."""
+    if sys.platform == "win32":
+        return windows_python_children(pid)
     try:
         exe = os.readlink("/proc/%d/exe" % pid)
         parents = {}
@@ -6552,6 +6560,86 @@ def python_children(pid):
         return [c for c in found if os.path.exists("/proc/%d/exe" % c) and os.readlink("/proc/%d/exe" % c) == exe]
     except OSError:
         return []
+
+
+def windows_processes():
+    """{pid: (parent pid, executable path or None)} for every process, from a Toolhelp snapshot."""
+    import ctypes
+    from ctypes import wintypes
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+
+    class Entry(ctypes.Structure):
+        _fields_ = [("dwSize", wintypes.DWORD), ("cntUsage", wintypes.DWORD), ("th32ProcessID", wintypes.DWORD),
+                    ("th32DefaultHeapID", ctypes.c_size_t), ("th32ModuleID", wintypes.DWORD), ("cntThreads", wintypes.DWORD),
+                    ("th32ParentProcessID", wintypes.DWORD), ("pcPriClassBase", ctypes.c_long), ("dwFlags", wintypes.DWORD),
+                    ("szExeFile", ctypes.c_wchar * 260)]
+    k32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+    k32.OpenProcess.restype = wintypes.HANDLE
+    snap = k32.CreateToolhelp32Snapshot(0x2, 0)  # TH32CS_SNAPPROCESS
+    if not snap or snap == wintypes.HANDLE(-1).value:
+        return {}
+    parents = {}
+    try:
+        entry = Entry()
+        entry.dwSize = ctypes.sizeof(Entry)
+        ok = k32.Process32FirstW(snap, ctypes.byref(entry))
+        while ok:
+            parents[entry.th32ProcessID] = entry.th32ParentProcessID
+            ok = k32.Process32NextW(snap, ctypes.byref(entry))
+    finally:
+        k32.CloseHandle(snap)
+
+    def exe(pid):
+        handle = k32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+        if not handle:
+            return None
+        try:
+            buf, size = ctypes.create_unicode_buffer(32768), wintypes.DWORD(32768)
+            return buf.value if k32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(size)) else None
+        finally:
+            k32.CloseHandle(handle)
+    return {pid: (parent, exe(pid)) for pid, parent in parents.items()}
+
+
+def venv_launcher(path):
+    """A virtualenv's python.exe on Windows: a launcher (<venv>\\Scripts, with pyvenv.cfg above) that runs the base
+    interpreter as its child, so the program is in that child."""
+    return bool(path) and os.path.isfile(os.path.join(os.path.dirname(os.path.dirname(path)), "pyvenv.cfg"))
+
+
+def windows_python_children(pid, procs=None):
+    """The process's descendants that run Python (Windows): the same program, or another python.exe, but not a
+    virtualenv's launcher (the worker is its child)."""
+    try:
+        procs = procs if procs is not None else windows_processes()
+    except (OSError, AttributeError, ValueError):
+        return []
+    own = (procs.get(pid) or (None, None))[1]
+    found, todo = [], [pid]
+    while todo:
+        p = todo.pop()
+        for child, (parent, path) in procs.items():
+            if parent == p and child not in found and child != pid:
+                found.append(child)
+                todo.append(child)
+
+    def is_python(child):
+        path = procs[child][1]
+        same = own and path and os.path.normcase(path) == os.path.normcase(own)
+        return bool(path) and (same or re.match(r"(?i)^pythonw?[\d.]*(_d)?\.exe$", os.path.basename(path))) and not venv_launcher(path)
+    return [c for c in found if is_python(c)]
+
+
+def windows_interpreter(pid):
+    """The process to attach to for pid (Windows): pid itself, or, for a virtualenv's launcher, its interpreter."""
+    try:
+        procs = windows_processes()
+    except (OSError, AttributeError, ValueError):
+        return pid
+    if not venv_launcher((procs.get(pid) or (None, None))[1]):
+        return pid
+    kids = [c for c, (parent, path) in procs.items() if parent == pid and path and not venv_launcher(path)]
+    return kids[0] if len(kids) == 1 else pid
 
 
 def is_uwsgi(target):

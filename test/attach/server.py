@@ -1,5 +1,6 @@
 """A server that is already running when Untangle attaches (test/debug.test.js): python server.py PORT [WORKERS].
-With WORKERS, the parent forks that many worker processes (as gunicorn does), each serving on PORT+1, PORT+2..."""
+With WORKERS, the parent forks that many worker processes (as gunicorn does), each serving on PORT+1, PORT+2...; on
+Windows, where there's no fork, it starts them with multiprocessing (spawned, as uvicorn's are)."""
 import json
 import os
 import sys
@@ -40,9 +41,14 @@ def serve(port):
 if __name__ == "__main__":
     port, workers = int(sys.argv[1]), int(sys.argv[2]) if len(sys.argv) > 2 else 0
     if workers:
-        for n in range(workers):
-            if os.fork() == 0:
-                serve(port + 1 + n)
+        if hasattr(os, "fork"):
+            for n in range(workers):
+                if os.fork() == 0:
+                    serve(port + 1 + n)
+        else:
+            import multiprocessing
+            for n in range(workers):
+                multiprocessing.Process(target=serve, args=(port + 1 + n,), daemon=True).start()
         print("listening", flush=True)
         while True:
             time.sleep(0.2)

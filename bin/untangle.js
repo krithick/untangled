@@ -147,6 +147,7 @@ the variables. Debug on a request steps through it. Ctrl+C stops recording; the 
 Needs Python 3.14 or newer in the program (it uses sys.remote_exec). Run it as the same user as the program
 (or with sudo). On Linux, attaching to a process that isn't your own child may need ptrace permission
 (kernel.yama.ptrace_scope); in Docker it uses docker exec as the program's own user, which usually works.
+On Windows, a virtualenv's python.exe is a launcher: giving its process id attaches to the Python it runs.
 
   --container api        a container (or a Docker Compose service, from this folder): its first process
   --runs untangled-runs  where the recordings go
@@ -197,8 +198,13 @@ Needs Python 3.14 or newer in the program (it uses sys.remote_exec). Run it as t
     if (!hostRoot) console.log(`Note: the code in ${cwd} isn't mounted from this machine, so the debugger shows only the lines that ran.`);
   } else {
     const pid = opts.pids;
-    const pyOf = (p) => { try { return fs.readlinkSync(`/proc/${p}/exe`); } catch { return null; } };
-    const py = opts["--python"] || pyOf(pid[0]) || process.env.PYTHON || "python3";
+    const pyOf = (p) => { // the program's own Python, to attach with
+      const out = (cmd, argv) => { const r = cp.spawnSync(cmd, argv, { encoding: "utf8" }); return r.status === 0 && r.stdout.trim() ? r.stdout.trim() : null; };
+      if (process.platform === "win32") return out("powershell", ["-NoProfile", "-NonInteractive", "-Command", `(Get-Process -Id ${Number(p)}).Path`]);
+      if (process.platform === "darwin") return out("ps", ["-p", String(Number(p)), "-o", "comm="]);
+      try { return fs.readlinkSync(`/proc/${p}/exe`); } catch { return null; }
+    };
+    const py = opts["--python"] || pyOf(pid[0]) || process.env.PYTHON || (process.platform === "win32" ? "python" : "python3");
     attachCmd = () => { let ok = null; for (const p of pid) { const r = cp.spawnSync(py, [tracer, "attach", p, "--runs", runs, ...(opts["--root"] ? ["--root", opts["--root"]] : []), ...common], { stdio: "inherit" }); if (r.error) { console.error(r.error.message); process.exit(1); } ok = ok === 0 ? 0 : r.status; } return { status: ok }; };
     detachAll = () => { for (const p of pid) cp.spawnSync(py, [tracer, "detach", p, "--children"], { stdio: "inherit" }); };
   }
