@@ -1,11 +1,13 @@
 """Work handed to thread pools from inside a request (here an --entry function, recorded like one): the pool's
-own executor through loop.run_in_executor, the loop's default one, asyncio.to_thread, and submit. Each call in a
+own executor through loop.run_in_executor, the loop's default one, asyncio.to_thread, submit, and multiprocessing's
+ThreadPool (apply, map). Each call in a
 pool thread belongs to the request, under the call that handed it over. Used by test/queues.test.js:
 
   flowtrace.py --requests --runs DIR --entry handle threads.py
 """
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
+from multiprocessing.pool import ThreadPool
 
 pool = ThreadPoolExecutor(2)
 
@@ -24,7 +26,10 @@ async def handle():
     b = await loop.run_in_executor(None, resize, 2)
     c = await asyncio.to_thread(resize, 3)
     d = pool.submit(thumbnail, 4).result()
-    return [a, b, c, d]
+    with ThreadPool(1) as threads:
+        e = threads.apply(resize, (5,))
+        f = threads.map(resize, [6])[0]
+    return [a, b, c, d, e, f]
 
 
 def outside():

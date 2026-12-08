@@ -3351,12 +3351,32 @@ def when_imported(name, fn):
         sys.meta_path.insert(0, _AfterImportFinder())
 
 
+def carry_request(rec, fn):
+    """fn, made to run in the request it was handed over in (and under the call that handed it over) when another
+    thread runs it: sets only the recorder's own context variables around it, so the program's are as they were.
+    fn itself outside a request."""
+    req = None if rec.stopped else rec.current()
+    if req is None or getattr(req, "done", False):
+        return fn
+    running = RUNNING.get()
+
+    def in_request(*a, **k):
+        tokens = (CURRENT.set(req) if rec.requests else None, RUNNING.set(running))
+        try:
+            return fn(*a, **k)
+        finally:
+            RUNNING.reset(tokens[1])
+            if tokens[0] is not None:
+                CURRENT.reset(tokens[0])
+    return in_request
+
+
 def install_thread_pool_hooks(rec):
-    """Work a request hands to a thread pool (ThreadPoolExecutor.submit, which loop.run_in_executor uses too) runs in
-    one of the pool's threads, where nothing says which request it belongs to: asyncio.to_thread and Starlette copy
-    the context into the thread, run_in_executor and submit don't. submit notes the request and the call that handed
-    the work over, and the worker sets them around the function: only the recorder's own context variables, so the
-    program's are as they were. Work still running when its request has ended isn't recorded."""
+    """Work a request hands to a thread pool (ThreadPoolExecutor.submit, which loop.run_in_executor uses too, and
+    multiprocessing's ThreadPool) runs in one of the pool's threads, where nothing says which request it belongs to:
+    asyncio.to_thread and Starlette copy the context into the thread, run_in_executor and submit don't. The work is
+    handed over through carry_request. Work still running when its request has ended isn't recorded.
+    (multiprocessing's process Pool is install_process_pool_hooks'.)"""
     def hook():
         pool = sys.modules["concurrent.futures.thread"].ThreadPoolExecutor
         original = pool.submit
@@ -3365,23 +3385,166 @@ def install_thread_pool_hooks(rec):
 
         @functools.wraps(original)
         def submit(self, fn, *args, **kwargs):
-            req = None if rec.stopped else rec.current()
-            if req is None or getattr(req, "done", False):
-                return original(self, fn, *args, **kwargs)
-            running = RUNNING.get()
-
-            def in_request(*a, **k):
-                tokens = (CURRENT.set(req) if rec.requests else None, RUNNING.set(running))
-                try:
-                    return fn(*a, **k)
-                finally:
-                    RUNNING.reset(tokens[1])
-                    if tokens[0] is not None:
-                        CURRENT.reset(tokens[0])
-            return original(self, in_request, *args, **kwargs)
+            return original(self, carry_request(rec, fn), *args, **kwargs)
         submit._untangle = True
         pool.submit = submit
     when_imported("concurrent.futures.thread", hook)
+
+
+POOL_CALL = "(lambda run: run(f, tp, task) if run else f)(getattr(__import__('sys').modules.get('_untangle_pool'), 'run', None))"
+
+
+class PoolCall:
+    """Work handed to a process pool in a request, with the traceparent of the task hop that notes it. It's
+    unpickled in the worker by eval'ing POOL_CALL: where the recorder runs (it registers _untangle_pool), into a
+    function that records the work as a task run continuing the request's trace (pool_worker_call); anywhere else,
+    into the work itself, so a worker without the recorder (a pool started before `untangled attach`) runs it as
+    before. Only builtins and the work are referred to, so unpickling needs nothing a plain worker lacks."""
+
+    def __init__(self, fn, tp, task):
+        self.fn, self.tp, self.task = fn, tp, task
+
+    def __call__(self, *args, **kwargs):
+        return self.fn(*args, **kwargs)
+
+    def __reduce__(self):
+        return eval, (POOL_CALL, {"f": self.fn, "tp": self.tp, "task": self.task})
+
+
+def callable_name(fn):
+    """module.qualname of a function (through functools.partial); the script's own functions under its file's name."""
+    while isinstance(fn, functools.partial):
+        fn = fn.func
+    qual = getattr(fn, "__qualname__", None) or getattr(fn, "__name__", None) or type(fn).__name__
+    module = getattr(fn, "__module__", None) or ""
+    if module in ("__main__", "__mp_main__"):
+        code = getattr(fn, "__code__", None)
+        module = os.path.splitext(os.path.basename(code.co_filename))[0] if code is not None else module
+    return "%s.%s" % (module, qual) if module else str(qual)
+
+
+def pool_worker_call(rec, fn, tp, task):
+    """In a pool's worker: fn as a task run of its own, continuing the trace of the request that submitted it."""
+    def run(*args, **kwargs):
+        started = None
+        try:
+            started = rec.task_started("pool", task, None, "process pool", tp, pool_args(fn, args, kwargs))
+        except Exception:
+            pass
+        try:
+            result = fn(*args, **kwargs)
+        except BaseException as e:
+            rec.task_ended(started, e)
+            raise
+        rec.task_ended(started, result=result)
+        return result
+    return run
+
+
+def pool_args(fn, args, kwargs):
+    """The arguments to show for work given to a pool: none for a chunk of a map (ProcessPoolExecutor.map's
+    partial(_process_chunk, fn), multiprocessing's mapstar), which would be the whole chunk."""
+    if not BODIES or (isinstance(fn, functools.partial) and getattr(fn.func, "__name__", "") == "_process_chunk"):
+        return None
+    if getattr(fn, "__name__", "") in ("mapstar", "starmapstar") and getattr(fn, "__module__", "") == "multiprocessing.pool":
+        return None
+    return named_args(fn, args, kwargs)
+
+
+def pool_task_name(fn):
+    """The function a pool runs, seen through ProcessPoolExecutor.map's chunks."""
+    if isinstance(fn, functools.partial) and getattr(fn.func, "__name__", "") == "_process_chunk" and fn.args:
+        fn = fn.args[0]
+    return callable_name(fn)
+
+
+def install_process_pool_hooks(rec):
+    """Work a request hands to a process pool (ProcessPoolExecutor.submit and map, loop.run_in_executor with one,
+    multiprocessing's Pool.apply_async, map and starmap and their sync forms) is a "task" hop of system "pool", and
+    the run in the worker process a task run continuing the request's trace, as an RQ job's would be: the work goes
+    as a PoolCall. A map is one hop, and a run per chunk (ProcessPoolExecutor.map: a hop per chunk). imap isn't
+    followed. multiprocessing's ThreadPool runs its work in threads: carry_request."""
+    module = type(sys)("_untangle_pool")
+    module.run = functools.partial(pool_worker_call, rec)
+    sys.modules["_untangle_pool"] = module
+
+    def sent(fn, shown_fn, args, kwargs):
+        """(traceparent, task name) for work handed to a process pool in a request, after noting the hop; None
+        outside one."""
+        if not rec.requests or rec.stopped:
+            return None
+        req = rec.current()
+        if req is None or getattr(req, "done", False):
+            return None
+        task = pool_task_name(fn)
+        tp = rec.task_sent("pool", task, None, "process pool", pool_args(shown_fn, args, kwargs))
+        return (tp, task) if tp else None
+
+    def executor_hook():
+        pool = sys.modules["concurrent.futures.process"].ProcessPoolExecutor
+        original = pool.submit
+        if getattr(original, "_untangle", False):
+            return
+
+        @functools.wraps(original)
+        def submit(self, fn, *args, **kwargs):
+            try:
+                got = sent(fn, fn, args, kwargs)
+            except Exception:
+                got = None
+            return original(self, PoolCall(fn, *got) if got else fn, *args, **kwargs)
+        submit._untangle = True
+        pool.submit = submit
+    when_imported("concurrent.futures.process", executor_hook)
+
+    def mp_pool_hook():
+        mp_pool = sys.modules["multiprocessing.pool"]
+        cls = mp_pool.Pool
+        apply_async, map_async = cls.apply_async, cls._map_async
+        if getattr(apply_async, "_untangle", False):
+            return
+        threads = lambda pool: isinstance(pool, mp_pool.ThreadPool)
+
+        @functools.wraps(apply_async)
+        def apply(self, func, args=(), kwds={}, *rest, **kw):
+            if threads(self):
+                func = carry_request(rec, func)
+            else:
+                try:
+                    got = sent(func, func, args, kwds)
+                except Exception:
+                    got = None
+                if got:
+                    func = PoolCall(func, *got)
+            return apply_async(self, func, args, kwds, *rest, **kw)
+
+        @functools.wraps(map_async)
+        def mapped(self, func, iterable, mapper, *rest, **kw):
+            if threads(self):
+                mapper = carry_request(rec, mapper)
+            else:
+                try:
+                    got = sent(func, mapper, (), {})
+                except Exception:
+                    got = None
+                if got:
+                    mapper = PoolCall(mapper, *got)
+            return map_async(self, func, iterable, mapper, *rest, **kw)
+        apply._untangle = mapped._untangle = True
+        cls.apply_async, cls._map_async = apply, mapped
+    when_imported("multiprocessing.pool", mp_pool_hook)
+
+    def forked():
+        """A process forked in a request (multiprocessing's fork start method, a pool's workers) doesn't go on with
+        that request: the copy it has would never be saved. Its work is recorded as it would be in a new process."""
+        try:
+            CURRENT.set(None)
+            RUNNING.set(None)
+            rec.frames.clear()
+        except Exception:
+            pass
+    if rec.requests and hasattr(os, "register_at_fork"):
+        os.register_at_fork(after_in_child=forked)
 
 
 def install_sql_hooks(rec):
@@ -5754,6 +5917,7 @@ def start_attached(o):
         install_queue_hooks(rec)
         install_job_hooks(rec)
         install_thread_pool_hooks(rec)
+        install_process_pool_hooks(rec)
         install_db_driver_hooks(rec)
         follow_spawned({"runs": os.path.abspath(runs), "service": service, "root": os.path.abspath(root), "host_root": o.get("host_root"),
                         "lines": o.get("lines"), "max_steps": o.get("max_steps"), "max_calls": o.get("max_calls"), "log": o.get("log"), "command": command,
@@ -6166,6 +6330,7 @@ def main(argv):
     install_queue_hooks(rec)
     install_job_hooks(rec)
     install_thread_pool_hooks(rec)
+    install_process_pool_hooks(rec)
     install_db_driver_hooks(rec)
     fix_uvicorn_reload_on_windows()
     if opts.requests:

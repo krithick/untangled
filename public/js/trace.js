@@ -400,6 +400,7 @@ function stitchTrace(group, opts) {
   /* Task queues (Celery, RQ, Dramatiq, arq) work the same way: the sender queues the task and goes on; a worker
      runs it later. A task that didn't succeed answers the queue with its state (FAILURE, RETRY). */
   const queueKey = (sys, q) => (sys === "celery" ? name(`queue|${q || "celery"}`, `${q || "celery"} (Celery queue)`)
+    : sys === "pool" ? name("queue|pool", "process pool") // work a request handed to a process pool, run in a worker process
     : name(`queue|${sys}|${q || "default"}`, `${q || "default"} (${TASK_SYSTEMS[sys] || sys} queue)`));
   const placeOf = (sys, m) => (TASK_SYSTEMS[sys] ? queueKey(sys, m.queue) : topicKey(sys, m.topic, m.where));
   function consumeNode(c, from, publishedAt, sentTo) {
@@ -433,7 +434,7 @@ function stitchTrace(group, opts) {
       const task = !!TASK_SYSTEMS[sys], to = placeOf(sys, h);
       const publishedAt = d.startedAt != null && h.at != null ? d.startedAt + h.at : null;
       const n = { from, to, arrow: "-)", quiet: true, error: false, retAt: null,
-        label: task ? `send task ${taskName(h.task)}` : `publish${h.key != null ? ` ${KEY_WORD[sys] || "key="}${h.key}` : ""}${h.count > 1 ? ` ${h.count} messages` : ""}`,
+        label: task ? `${sys === "pool" ? "submit" : "send task"} ${taskName(h.task)}` : `publish${h.key != null ? ` ${KEY_WORD[sys] || "key="}${h.key}` : ""}${h.count > 1 ? ` ${h.count} messages` : ""}`,
         callAt: whereAt(rel(d, h.callFile), h.callLine, h.callCode),
         kids: (reached.get(h.span) || []).map((c) => consumeNode(c, to, publishedAt, h.topic)) };
       if (!task && (h.payload || h.headers)) n.sql = messageDetail(h, "sent", sys);
@@ -849,7 +850,7 @@ function httpNode(h, from, to, callAt, kids = []) {
 }
 /* Task queues and message brokers, as diagrams name them. A hop is {kind: "celery"} or {kind: "kafka"}, or
    {kind: "task" | "message", system}. */
-export const TASK_SYSTEMS = { celery: "Celery", rq: "RQ", dramatiq: "Dramatiq", arq: "arq" };
+export const TASK_SYSTEMS = { celery: "Celery", rq: "RQ", dramatiq: "Dramatiq", arq: "arq", pool: "Process pool" };
 export const MESSAGE_SYSTEMS = { kafka: "Kafka", rabbitmq: "RabbitMQ", sqs: "SQS", nats: "NATS" };
 export const hopSystem = (h) => (h.kind === "celery" || h.kind === "kafka" ? h.kind : h.kind === "task" || h.kind === "message" ? h.system || null : null);
 const KEY_WORD = { rabbitmq: "routing key ", sqs: "group " };

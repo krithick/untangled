@@ -265,25 +265,49 @@ test("background work: each APScheduler job run, and each call of an --entry fun
   assert.match(src("Call of jobs.poll_feed"), /actor Background[\s\S]*Background->>jobs: call poll_feed\n\s+jobs->>jobs__jobs_py: poll_feed\(page=1\)/);
 });
 
-test("background work in a process pool: --entry functions run in workers the forkserver forked, or spawned, are recorded", { timeout: 60000 }, () => {
-  const s = setup(), methods = process.platform === "win32" ? ["spawn"] : ["forkserver", "spawn"];
+test("process pools: work a request hands to ProcessPoolExecutor and multiprocessing's Pool is followed into the workers, forked, forked by the forkserver or spawned", { timeout: 90000 }, () => {
+  const s = setup(), methods = process.platform === "win32" ? ["spawn"] : ["fork", "forkserver", "spawn"];
   const r = spawnSync(py, [flowtrace, "--requests", "--runs", s.runs, "--service", "pool", "--entry", "pool:square", "--entry", "crunch", "pool.py", ...methods],
     { cwd: dir, env: s.env, encoding: "utf8" });
   assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.stdout.trim(), methods.map((m) => `${m} 139 64`).join("\n").replace(/\r/g, ""), "the program worked as before");
   const docs = load(s.runs), of = (p) => docs.filter((d) => d.request.path === p);
-  assert.deepEqual(of("pool:crunch").map((d) => d.calls[0].returns), methods.map(() => "13"));
-  assert.deepEqual(of("pool:square").map((d) => d.calls[0].returns).sort(), methods.flatMap(() => ["4", "9"]).sort(),
-    "each call in a worker process, though there the script runs as __mp_main__");
+  const crunch = of("pool:crunch");
+  assert.deepEqual(crunch.map((d) => d.calls[0].returns), methods.map(() => "139"));
+  for (const d of crunch) {
+    const hops = d.hops.filter((h) => h.kind === "task");
+    assert.deepEqual(hops.map((h) => `${h.system} ${h.task} ${h.queue} ${JSON.stringify(h.args || null)}`), [
+      "pool pool.square process pool null", "pool pool.square process pool null", // ProcessPoolExecutor.map: a hop per chunk
+      'pool pool.square process pool [["n","4"]]', 'pool pool.square process pool [["n","5"]]', // submit, Pool.apply
+      "pool pool.square process pool null"]); // Pool.map: one hop, a run per chunk
+    const runs = docs.filter((x) => x.request.method === "TASK" && x.trace === d.trace);
+    assert.equal(runs.length, 6, "each piece of work, as a run in a worker continuing crunch's trace");
+    assert.ok(runs.every((x) => hops.some((h) => h.span === x.parentSpan) && x.messaging.system === "pool" && x.request.status === "SUCCESS"));
+    assert.deepEqual(runs.map((x) => x.calls[0].returns).sort(), ["16", "25", "36", "4", "49", "9"]);
+  }
+  assert.deepEqual(of("pool:square").map((d) => d.calls[0].returns), methods.map(() => "64"),
+    "work submitted outside a request: square is an --entry call of its own in the worker, though there the script runs as __mp_main__");
+  const [one] = stitchRecordings(docs.filter((d) => d.trace === crunch[0].trace));
+  assert.match(one.source, /pool__pool_py-\)process_pool: submit square\n\s+process_pool-\)pool: run square · [\d.]+ m?s later\n\s+pool->>pool__pool_py: square\(n=4\)/);
+  assert.match(one.source, /participant process_pool as process pool/);
 });
 
-test("background work in a thread pool: run_in_executor, the default executor, to_thread and submit stay part of the request", { timeout: 30000 }, () => {
+test("a process pool started before the recorder (as with untangled attach) runs the work as before", { timeout: 30000 }, () => {
+  // what a worker without the recorder unpickles: the function itself
+  const code = "import pickle, sys; sys.path.insert(0, %s); import importlib.util as u; sp = u.spec_from_file_location('ft', %s); ft = u.module_from_spec(sp); sp.loader.exec_module(ft); sys.modules.pop('_untangle_pool', None); import pool; f = pickle.loads(pickle.dumps(ft.PoolCall(pool.square, '00-' + '1' * 32 + '-' + '2' * 16 + '-01', 'pool.square'))); print(f is pool.square, f(6))";
+  const r = spawnSync(py, ["-c", code.replace("%s", JSON.stringify(dir)).replace("%s", JSON.stringify(flowtrace))], { cwd: dir, encoding: "utf8" });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.stdout.trim(), "True 36");
+});
+
+test("background work in a thread pool: run_in_executor, the default executor, to_thread, submit and multiprocessing's ThreadPool stay part of the request", { timeout: 30000 }, () => {
   const s = setup();
   const r = spawnSync(py, [flowtrace, "--requests", "--runs", s.runs, "--service", "threads", "--entry", "handle", "threads.py"], { cwd: dir, env: s.env, encoding: "utf8" });
   assert.equal(r.status, 0, r.stderr);
-  assert.match(r.stdout, /\[2, 4, 6, 9\] 18/, "the program worked as before");
+  assert.match(r.stdout, /\[2, 4, 6, 9, 10, 12\] 18/, "the program worked as before");
   const docs = load(s.runs);
   assert.deepEqual(docs.map((d) => d.request.path), ["threads:handle"], "work submitted outside a request isn't recorded");
   const [d] = docs, byId = new Map(d.calls.map((c) => [c.id, c]));
   assert.deepEqual(d.calls.map((c) => `${c.qualname}<${c.parent ? byId.get(c.parent).qualname : "-"} ${c.returns}`),
-    ["handle<- [2, 4, 6, 9]", "resize<handle 2", "resize<handle 4", "resize<handle 6", "thumbnail<handle 9", "resize<thumbnail 8"]);
+    ["handle<- [2, 4, 6, 9, ...]", "resize<handle 2", "resize<handle 4", "resize<handle 6", "thumbnail<handle 9", "resize<thumbnail 8", "resize<handle 10", "resize<handle 12"]);
 });
