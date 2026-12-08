@@ -5,6 +5,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import http from "node:http";
+import net from "node:net";
 import path from "node:path";
 import { spawn, spawnSync } from "node:child_process";
 import { stitchRecordings, codeFlowToMermaid, gqlLabels, gqlSse } from "../public/js/trace.js";
@@ -643,6 +644,13 @@ const waitForLine = (proc, text) => new Promise((resolve, reject) => {
   proc.stdout.on("data", look);
   proc.stderr.on("data", look);
 });
+const waitForPort = async (port) => { // a server that prints nothing once it listens
+  for (let i = 0; i < 150; i++) {
+    if (await new Promise((r) => { const c = net.connect(port, "127.0.0.1", () => { c.end(); r(true); }); c.on("error", () => r(false)); })) return;
+    await new Promise((r) => setTimeout(r, 100));
+  }
+  throw new Error(`nothing listens on ${port}`);
+};
 const runToEnd = (proc) => new Promise((resolve) => { let out = ""; proc.stdout.on("data", (d) => { out += d; }); proc.on("exit", (code) => resolve({ code, out })); });
 
 test("gRPC: three clients at once, each followed through inventory (asyncio) into catalog (sync), statuses included", { skip: !hasGrpc && "grpcio isn't installed", timeout: 60000 }, async () => {
@@ -832,7 +840,8 @@ const uwsgi = (() => {
   return bin && fs.existsSync(bin) ? { threads: threads === "True" } : null; // its threads are followed from Python 3.12 (sys.monitoring)
 })();
 const canImport = (python, modules) => spawnSync(python, ["-c", `import ${modules}`]).status === 0;
-const hasGunicorn = canImport(py, "gunicorn"), hasGevent = hasGunicorn && canImport(py, "gevent");
+const hasGunicorn = canImport(py, "gunicorn"), hasGevent = hasGunicorn && canImport(py, "gevent"), hasGranian = canImport(py, "granian");
+const py312 = spawnSync(py, ["-c", "import sys; sys.exit(sys.version_info < (3, 12))"]).status === 0;
 const evPy = process.env.UNTANGLE_TEST_EVENTLET_PYTHON || py, hasEventlet = canImport(evPy, "gunicorn.workers.geventlet, eventlet");
 const wsgiServers = { // how each is started (after flowtrace.py's own arguments), the line it prints once it listens, requests sent at once,
   // and whether a worker serves them all in one thread (green: gevent, eventlet)
@@ -846,6 +855,13 @@ const wsgiServers = { // how each is started (after flowtrace.py's own arguments
   eventlet: { title: ", under gunicorn's eventlet workers", skip: !hasEventlet && "gunicorn 25 (or older) and eventlet aren't installed: set UNTANGLE_TEST_EVENTLET_PYTHON",
     python: evPy, ready: "Listening at:", together: 4, green: true,
     args: (kind, port) => ["-m", "gunicorn", "-k", "eventlet", "-w", "2", "-b", `127.0.0.1:${port}`, "serve:application"] },
+  // granian calls the app from threads Rust starts (followed from Python 3.12, sys.monitoring), and sends a streamed body from another
+  granian: { title: ", under granian", skip: !(hasGranian && py312) && "granian isn't installed, or Python is older than 3.12", ready: "Started worker-2", together: 4,
+    args: (kind, port) => ["-m", "granian", "--interface", "wsgi", "--workers", "2", "--host", "127.0.0.1", "--port", String(port), "serve:application"] },
+  waitress: { title: ", under waitress", skip: !canImport(py, "waitress") && "waitress isn't installed", ready: "Serving on", together: 4,
+    args: (kind, port) => ["-m", "waitress", "--listen", `127.0.0.1:${port}`, "serve:application"] },
+  cheroot: { title: ", under cheroot (CherryPy's server)", skip: !canImport(py, "cheroot") && "cheroot isn't installed", ready: null, together: 4,
+    args: (kind, port) => ["-m", "cheroot", "--bind", `127.0.0.1:${port}`, "serve:application"] },
 };
 for (const [under, srv] of Object.entries(wsgiServers)) for (const kind of ["plain", "flask", "django"]) {
   const python = srv.python || py;
@@ -861,7 +877,8 @@ for (const [under, srv] of Object.entries(wsgiServers)) for (const kind of ["pla
       { cwd, env: { ...process.env, WSGI_KIND: kind, UPSTREAM: `http://127.0.0.1:${upstream.address().port}` }, stdio: ["ignore", "pipe", "pipe"] });
     const together = srv.together, relays = [0, 1, 2, 3, 4, 5]; // requests at once, served in each worker's threads or greenlets
     try {
-      await waitForLine(server, srv.ready);
+      if (srv.ready) await waitForLine(server, srv.ready);
+      else await waitForPort(port); // prints nothing once it listens
       const quotes = await Promise.all(relays.map((n) => fetch(`http://127.0.0.1:${port}/relay?n=${n}`).then((r) => r.json())));
       assert.deepEqual(quotes.map((q) => q.n), relays.map(String), "each relay gets its own quote");
       const at = await Promise.all(Array.from({ length: together }, () => fetch(`http://127.0.0.1:${port}/stream`).then((r) => r.text())));
@@ -930,7 +947,6 @@ for (const [under, srv] of Object.entries(wsgiServers)) for (const kind of ["pla
 /* ASGI worker processes: hypercorn runs the app in worker processes even by default (one), and uvicorn with --workers
    or --reload; both start them with multiprocessing's spawn, as new interpreters. The recorder starts in each before
    it runs (follow_spawned), so every worker's requests are recorded, and so is the server the reloader restarts. */
-const hasHypercorn = hasFastapi && canImport(py, "hypercorn");
 const spawnedBy = (pid) => { // Linux: the worker processes a server spawned, and whether each started the recorder
   if (process.platform !== "linux") return null;
   const kids = [];
@@ -943,18 +959,23 @@ const spawnedBy = (pid) => { // Linux: the worker processes a server spawned, an
   }
   return kids;
 };
-const asgiWorkers = [ // name, how it's started after flowtrace.py's arguments, its worker processes, the line a ready worker prints
-  ["hypercorn, its one worker by default", (port) => ["-m", "hypercorn", "-b", `127.0.0.1:${port}`, "sse:app"], 1, "Running on"],
-  ["hypercorn --workers 2", (port) => ["-m", "hypercorn", "-b", `127.0.0.1:${port}`, "--workers", "2", "sse:app"], 2, "Running on"],
-  ["uvicorn --workers 2", (port) => ["-m", "uvicorn", "sse:app", "--host", "127.0.0.1", "--port", String(port), "--workers", "2"], 2, "Application startup complete"],
+const asgiWorkers = [ // name, how it's started after flowtrace.py's arguments, its spawned worker processes, the line a ready worker prints, the server's module
+  ["hypercorn, its one worker by default", (port) => ["-m", "hypercorn", "-b", `127.0.0.1:${port}`, "sse:app"], 1, "Running on", "hypercorn"],
+  ["hypercorn --workers 2", (port) => ["-m", "hypercorn", "-b", `127.0.0.1:${port}`, "--workers", "2", "sse:app"], 2, "Running on", "hypercorn"],
+  ["uvicorn --workers 2", (port) => ["-m", "uvicorn", "sse:app", "--host", "127.0.0.1", "--port", String(port), "--workers", "2"], 2, "Application startup complete", "uvicorn"],
+  // the receive and send these two hand the app aren't Python functions (Rust; a functools.partial): the app gets Python ones around them
+  ["granian --workers 2", (port) => ["-m", "granian", "--interface", "asgi", "--workers", "2", "--host", "127.0.0.1", "--port", String(port), "sse:app"], 0, "Started worker-2", "granian"],
+  ["daphne", (port) => ["-m", "daphne", "-b", "127.0.0.1", "-p", String(port), "sse:app"], 0, "Listening on TCP address", "daphne"],
+  ["gunicorn's uvicorn worker", (port) => ["-m", "gunicorn", "-k", "uvicorn_worker.UvicornWorker", "-w", "2", "--graceful-timeout", "1", "-b", `127.0.0.1:${port}`, "sse:app"], 0, "Booting worker", "uvicorn_worker"],
 ];
-for (const [name, args, workers, ready] of asgiWorkers) {
-  const skip = name.startsWith("hypercorn") ? !hasHypercorn && "fastapi and hypercorn aren't installed" : !hasFastapi && "fastapi and uvicorn aren't installed";
+for (const [name, args, workers, ready, mod] of asgiWorkers) {
+  const skip = !(hasFastapi && canImport(py, mod)) && `fastapi and ${mod} aren't installed`;
   test(`ASGI workers (${name}): every worker's requests are recorded, server-sent events and all`, { skip, timeout: 30000 }, async () => {
     const runs = fs.mkdtempSync(path.join(os.tmpdir(), "untangle-asgi-workers-")), port = freePort(), base = `http://127.0.0.1:${port}`;
     const server = runPy(py, ["--requests", "--runs", runs, "--service", "feed", ...args(port)], { cwd: path.join(root, "test/asgi"), stdio: ["ignore", "pipe", "pipe"] });
     try {
       await waitForLine(server, ready);
+      await waitForPort(port);
       const kids = spawnedBy(server.pid);
       if (kids) assert.deepEqual(kids.map((k) => k.recorded), Array(workers).fill(true), "each worker process started the recorder");
       const texts = await Promise.all(Array.from({ length: 6 }, () => fetch(`${base}/sse`).then((r) => r.text())));

@@ -439,6 +439,12 @@ class Recorder:
             for name in ("receive", "send"):
                 fn = loc.get(name)
                 code = getattr(getattr(fn, "__func__", fn), "__code__", None)
+                if code is None and fn is not None:
+                    # not Python code (granian's send is in Rust, daphne's a functools.partial): the app gets a
+                    # wrapper in Python instead, whose calls are seen like any server's
+                    wrapper = asgi_wrapper(name, fn)
+                    set_local(frame, name, wrapper)
+                    code = wrapper.__code__
                 if code is not None and code not in self.asgi_codes:
                     self.asgi_codes[code] = name
         except Exception:
@@ -617,7 +623,8 @@ class Recorder:
                     req.bodies[1].add(bytes(data))
 
                 def gone(f, event, arg):  # the socket refused it: the client went away (a stream it stopped reading)
-                    if event == "exception" and issubclass(arg[0], (BrokenPipeError, ConnectionResetError, ConnectionAbortedError)):
+                    if event == "exception" and (issubclass(arg[0], (BrokenPipeError, ConnectionResetError, ConnectionAbortedError))
+                                                 or arg[0].__name__ == "ClientDisconnected"):  # waitress's
                         req.disconnected = True
                         if kept is not None and req.sse.get("eventCount", 0) > kept[0]:  # the events in it never went out
                             req.sse["eventCount"] = kept[0]
@@ -634,6 +641,9 @@ class Recorder:
         (which sends it, wsgi_write) returns. A generator app calls start_response only once it is iterated, so its
         write may be noted later. False when a server in C (uWSGI) called the app: nothing in Python sends the body."""
         parent = frame.f_back if frame is not None else None
+        if parent is not None and parent.f_code.co_filename.replace("\\", "/").endswith("granian/wsgi.py"):
+            req.streaming = True  # granian: its glue hands the body to Rust, which pulls the chunks (install_granian_hooks)
+            return True
         if parent is None:  # a server in C (uWSGI) called the app, and will pull the chunks itself (c_stream_frame)
             tid = threading.get_ident()
             old = self.c_streams.get(tid)
@@ -735,6 +745,9 @@ class Recorder:
             return self.local
         code = frame.f_code
         current = CURRENT.get() if self.requests else None
+        if current is not None and current.done and current.kind != "asgi":
+            CURRENT.set(None)  # a sync request another thread finished (granian's body, sent from Rust's thread)
+            current = None
         if current is not None and current.kind == "http.server" and current.method is None and not current.done:
             # a WSGI server built on http.server (Werkzeug's, behind `flask run` and app.run()): the request is the WSGI one
             inner = self.entry(frame, code)
@@ -1824,6 +1837,18 @@ def set_local(frame, name, value):
     if sys.version_info < (3, 13):
         import ctypes
         ctypes.pythonapi.PyFrame_LocalsToFast(ctypes.py_object(frame), ctypes.c_int(0))
+
+
+def asgi_wrapper(name, fn):
+    """A Python receive or send around the server's own (asgi_message sees the calls of its code)."""
+    if name == "send":
+        async def send(message):
+            return await fn(message)
+        return send
+
+    async def receive():
+        return await fn()
+    return receive
 
 
 def response_tap(req, content_type, encoding):
@@ -3309,6 +3334,72 @@ def end_redis(pending, result=None, error=None):
                 pass
 
 
+def install_granian_hooks(rec):
+    """granian's WSGI glue (granian/wsgi.py) hands a streamed body to Rust as a ResponseIterWrap, whose __next__ and
+    close Rust calls, on a thread of its own, once the glue has returned. In its place: one that keeps the request
+    going until the body is used up or closed, notes each chunk as it is sent, and runs the app's generator as part
+    of the request (CURRENT), whichever thread pulls it."""
+    def hook():
+        gw = sys.modules["granian.wsgi"]
+        original = gw.ResponseIterWrap
+        if getattr(original, "_untangle", False):
+            return
+
+        class ResponseIterWrap:
+            __slots__ = ("inner", "__next__", "close")
+            _untangle = True
+
+            def __init__(self, inner):
+                wrapped = original(inner)
+                self.inner = inner
+                req = CURRENT.get()
+                if req is None or req.done or req.kind != "wsgi" or not req.streaming:
+                    self.__next__, self.close = wrapped.__next__, wrapped.close
+                    return
+                pull, state = wrapped.__next__, {"used_up": False, "ended": False}
+                CURRENT.set(None)  # this thread may serve the next request while Rust sends this one's body
+
+                def end():
+                    if not state["ended"]:
+                        state["ended"] = True
+                        req.streaming = False
+                        rec.finish(req)
+
+                def next_chunk():
+                    token = CURRENT.set(req)
+                    try:
+                        chunk = pull()
+                    except StopIteration:
+                        state["used_up"] = True
+                        end()
+                        raise
+                    except BaseException:
+                        end()
+                        raise
+                    finally:
+                        CURRENT.reset(token)
+                    if isinstance(chunk, (bytes, bytearray)) and chunk and not req.done:
+                        req.sent_part(bytes(chunk))
+                        if req.bodies is not None and req.bodies[1] is not None:
+                            req.bodies[1].add(bytes(chunk))
+                    return chunk
+
+                def close():
+                    token = CURRENT.set(req)
+                    try:
+                        if callable(getattr(inner, "close", None)):
+                            inner.close()
+                    finally:
+                        CURRENT.reset(token)
+                        if not state["used_up"] and not state["ended"]:
+                            req.disconnected = True  # closed before the end: the client went away
+                        end()
+                self.__next__, self.close = next_chunk, close
+
+        gw.ResponseIterWrap = ResponseIterWrap
+    when_imported("granian.wsgi", hook)
+
+
 def install_redis_hooks(rec):
     """redis-py, sync and asyncio: Redis.execute_command (every command, whichever method made it) and
     Pipeline.execute (the queued commands, as one hop). Calls made by Celery or kombu are left to the celery hops."""
@@ -3974,6 +4065,7 @@ def start_attached(o):
         install_celery_hooks(rec)
         install_sql_hooks(rec)
         install_redis_hooks(rec)
+        install_granian_hooks(rec)
         follow_spawned({"runs": os.path.abspath(runs), "service": service, "root": os.path.abspath(root), "host_root": o.get("host_root"),
                         "lines": o.get("lines"), "max_steps": o.get("max_steps"), "max_calls": o.get("max_calls"), "log": o.get("log"), "command": command})
         threading.settrace(rec.tracer)              # threads started from now on
@@ -3982,8 +4074,7 @@ def start_attached(o):
         else:  # before 3.12 (started inside uWSGI, in its main thread)
             sys.settrace(rec.tracer)
         uw = sys.modules.get("uwsgi")
-        if uw is not None and getattr(uw, "cores", 1) > 1:
-            watch_c_threads(rec, uw.cores)
+        watch_c_threads(rec, uw.cores if uw is not None and getattr(uw, "cores", 1) > 1 else None)
         ATTACHED = rec
         _ack(o.get("ack"), "attached %s %s" % (os.getpid(), root))
     except BaseException as e:
@@ -4018,34 +4109,49 @@ def follow_spawned(o):
     when_imported("multiprocessing.spawn", hook)
 
 
-def watch_c_threads(rec, threads):
-    """uWSGI's --threads: a worker's other threads are started in C after the recorder was (in each worker, after the
-    fork), so threading.settrace never reaches them. sys.monitoring (3.12+) sees the first Python call in each: the
-    recorder's tracer is put on that thread then, from that call (the app uWSGI calls) on, until every thread has it."""
+def watch_c_threads(rec, threads=None):
+    """Threads started in C or Rust, which threading.settrace never reaches: uWSGI's --threads (started in each
+    worker after the fork), granian's threads that call a WSGI app, any server's that calls Python from native
+    code. sys.monitoring (3.12+) sees the first Python call in each: the recorder's tracer is put on that thread
+    then, from that call (the app the server calls) on. With a number of threads (uWSGI), it stops watching once
+    every thread has it; without, it keeps watching, at no cost once each function has been seen (any function
+    called from Python is left alone from then on)."""
     mon = getattr(sys, "monitoring", None)
     tool = next((t for t in (4, 3, 2) if mon is not None and mon.get_tool(t) is None), None)
     if tool is None:
+        if threads is None:
+            return
         sys.stderr.write("untangled: with uWSGI's --threads, only the requests each worker serves in its main thread are recorded%s\n"
                          % (" before Python 3.12" if mon is None else " (sys.monitoring has no free tool id)"))
         return
-    lock, traced = threading.Lock(), [0]
+    lock, traced = threading.Lock(), [0, False]
+
+    def done():
+        with lock:
+            if not traced[1]:
+                traced[1] = True
+                mon.set_events(tool, 0)
+                mon.register_callback(tool, mon.events.PY_START, None)
+                mon.free_tool_id(tool)
 
     def started(code, offset):
-        if sys.gettrace() is not None or rec.stopped:
-            return None
         frame = sys._getframe(1)
-        if frame.f_back is not None:  # called from Python: not where a C server comes in
+        if frame.f_back is not None:  # called from Python: not where a thread started in C comes in
             return mon.DISABLE
+        if rec.stopped:
+            done()
+            return None
+        if sys.gettrace() is not None:
+            return None
         sys.settrace(rec.tracer)
         local = rec.tracer(frame, "call", None)
         if local is not None:
             frame.f_trace = local
         with lock:
             traced[0] += 1
-            if traced[0] >= threads - 1:  # the worker's main thread has it already
-                mon.set_events(tool, 0)
-                mon.register_callback(tool, mon.events.PY_START, None)
-                mon.free_tool_id(tool)
+            finished = threads is not None and traced[0] >= threads - 1  # the worker's main thread has it already
+        if finished:
+            done()
         return None
 
     mon.use_tool_id(tool, "untangled")
@@ -4311,6 +4417,7 @@ def main(argv):
     install_celery_hooks(rec)
     install_sql_hooks(rec)
     install_redis_hooks(rec)
+    install_granian_hooks(rec)
     if opts.requests:
         follow_spawned({"runs": os.path.abspath(opts.runs), "service": service, "root": os.path.abspath(opts.root), "host_root": opts.host_root,
                         "lines": opts.lines, "max_steps": opts.max_steps, "max_calls": opts.max_calls, "log": True, "command": command})
@@ -4324,6 +4431,8 @@ def main(argv):
     status, failure = 0, None
     threading.settrace(rec.tracer)
     sys.settrace(rec.tracer)
+    if opts.requests:
+        watch_c_threads(rec)  # threads a server starts in native code (granian's)
     try:
         run()
     except SystemExit as e:
