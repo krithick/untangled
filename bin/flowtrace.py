@@ -59,7 +59,9 @@ Only the standard library is used, so it works on any Python 3.8 or newer. The o
 docs/ARCHITECTURE.md ("Recorded Python runs"). """
 import argparse
 import contextvars
+import functools
 import http.client
+import importlib
 import io
 import itertools
 import json
@@ -68,12 +70,14 @@ import os
 import re
 import reprlib
 import runpy
+import struct
 import sys
 import threading
 import time
 import traceback
 import types
 import urllib.parse
+import warnings
 import zlib
 
 THIS = os.path.realpath(__file__)
@@ -200,15 +204,9 @@ class Request:
         if not BODIES or len(self.ws) >= MAX_WS_MESSAGES:
             return
         text, data = msg.get("text"), msg.get("bytes")
-        if text is not None:
-            shown = body_text(str(text).encode("utf-8", "replace"), "application/json" if str(text).lstrip()[:1] in ("{", "[") else "text/plain")
-        elif data is not None:
-            shown = body_text(bytes(data))  # text when it reads as text, else "<N bytes>"
-        else:
+        if text is None and data is None:
             return
-        if shown and len(shown) > MAX_WS_TEXT:
-            shown = shown[:MAX_WS_TEXT] + " …"
-        self.ws.append({"d": direction, "t": self.since(time.perf_counter()), "m": shown or ""})
+        self.ws.append({"d": direction, "t": self.since(time.perf_counter()), "m": ws_text(text if text is not None else data)})
 
     def sent_part(self, data):
         if data:
@@ -947,6 +945,7 @@ class Recorder:
         end = end or time.perf_counter()
         for h in req.hops:
             finish_bodies(h)
+            finish_ws(h)
         for c in req.calls:  # milliseconds since the request (or run) started; anything still open ended now
             c.pop("_raised", None)
             c.pop("_parent", None)
@@ -965,7 +964,7 @@ class Recorder:
 
 # Query parameters whose values are hidden, besides secret-looking names: API keys (?key=), signatures, OAuth codes.
 QUERY_SECRETS = {"key", "sig", "code", "appid", "x-amz-credential"}
-DEFAULT_PORTS = {"http": 80, "https": 443}
+DEFAULT_PORTS = {"http": 80, "https": 443, "ws": 80, "wss": 443}
 
 
 def hide_query(path):
@@ -1138,6 +1137,105 @@ def body_text(data, content_type=None, encoding=None, more=False):
 MAX_EVENTS = 50
 MAX_WS_MESSAGES = 200  # WebSocket messages kept per connection (all are counted)
 MAX_WS_TEXT = 2000     # characters kept of each
+
+
+def ws_text(message):
+    """A WebSocket message as text to show: JSON with secrets hidden, other text, or "<N bytes>"."""
+    if isinstance(message, str):
+        shown = body_text(message.encode("utf-8", "replace"), "application/json" if message.lstrip()[:1] in ("{", "[") else "text/plain")
+    elif isinstance(message, (bytes, bytearray, memoryview)):
+        shown = body_text(bytes(message))  # text when it reads as text, else "<N bytes>"
+    else:
+        shown = "<sent in fragments>"  # an iterable of parts (websockets sends one message in several frames)
+    if shown and len(shown) > MAX_WS_TEXT:
+        shown = shown[:MAX_WS_TEXT] + " …"
+    return shown or ""
+
+
+class WsClient:
+    """An outgoing WebSocket connection (install_websocket_hooks, install_aiohttp_hooks): its hop gets every message
+    both ways ({d: "out" | "in", t, m}, as for an incoming connection), messageCount, and how it closed (close:
+    {code, by: "client" (this program) | "server", reason?}, with "end" set then). probe(conn) tells how a connection
+    closed that nobody saw closing: (code, by, reason), or None while it is open."""
+
+    def __init__(self, pending, conn, probe):
+        self.req, self.hop = pending
+        self.conn, self.probe = conn, probe
+        self.hop.update(messages=[], messageCount=0)
+        self.hop["_ws"] = self
+        self.sending = False  # inside a send that calls another send method (aiohttp's send_json calls send_str)
+        try:
+            conn._untangle_ws = self
+        except Exception:
+            pass
+
+    def message(self, direction, message, t=None):
+        req, hop = self.req, self.hop
+        if req.done:
+            return
+        hop["messageCount"] += 1
+        if BODIES and len(hop["messages"]) < MAX_WS_MESSAGES:
+            hop["messages"].append({"d": direction, "t": req.since(t or time.perf_counter()), "m": ws_text(message)})
+
+    def closed(self, code, by=None, reason=None, final=False):
+        if "close" in self.hop or (self.req.done and not final):
+            return
+        c = {"code": code if code is not None else 1005}
+        if by:
+            c["by"] = by
+        if reason:
+            c["reason"] = _header_text(reason)[:200]
+        self.hop["close"] = c
+        self.hop["end"] = self.req.since(time.perf_counter())
+
+    def check(self, final=False):
+        if "close" in self.hop:
+            return
+        try:
+            how = self.probe(self.conn)
+        except Exception:
+            how = None
+        if how:
+            self.closed(*how, final=final)
+
+
+def ws_opened(pending, conn, probe, status=101, request_headers=None, response_headers=None):
+    """The handshake of an outgoing WebSocket connection succeeded: the hop stays open until it closes."""
+    if not pending:
+        return None
+    req, hop = pending
+    hop["status"] = status
+    hop["connectMs"] = round(req.since(time.perf_counter()) - hop["at"], 3)
+    if HEADERS:
+        try:
+            if request_headers:
+                hop["requestHeaders"] = header_pairs(request_headers)
+            if response_headers:
+                hop["responseHeaders"] = header_pairs(response_headers)
+        except Exception:
+            pass
+    return WsClient(pending, conn, probe)
+
+
+def ws_failed(pending, error):
+    """The handshake failed: refused (with the HTTP status the server answered), or no connection at all."""
+    if pending:
+        req, hop = pending
+        hop["end"] = req.since(time.perf_counter())
+        hop["error"] = describe_error(type(error), error)
+        resp = getattr(error, "response", None)
+        status = getattr(resp, "status_code", None) or getattr(error, "status_code", None) or getattr(error, "status", None)
+        if isinstance(status, int):
+            hop["status"] = status
+
+
+def finish_ws(hop):
+    """When the recording is saved: how a connection closed that nobody saw closing, or that it is still open."""
+    tap = hop.pop("_ws", None)
+    if tap is not None:
+        tap.check(final=True)
+        if "close" not in hop:
+            hop["open"] = True
 
 
 def sse_text(text):
@@ -1546,8 +1644,13 @@ def install_http_hooks(rec):
     httpx.AsyncHTTPTransport.handle_async_request = handle_async_request
 
 
+WS_DIAL = contextvars.ContextVar("untangle_ws_dial", default=None)  # aiohttp: inside ws_connect, [its pending hop]
+
+
 def install_aiohttp_hooks(rec):
-    """aiohttp's client: every request goes through ClientSession._request (session.get(), .post(), ...)."""
+    """aiohttp's client: every request goes through ClientSession._request (session.get(), .post(), ...). ws_connect
+    sends its handshake through it too: that request becomes a "ws" hop (see WsClient), and the connection's
+    ClientWebSocketResponse notes its messages and how it closed."""
     try:
         import aiohttp
         from multidict import CIMultiDict
@@ -1560,7 +1663,12 @@ def install_aiohttp_hooks(rec):
     orig = cls._request
 
     async def _request(self, method, str_or_url, *args, **kwargs):
-        pending = None
+        pending, dial = None, WS_DIAL.get()
+        if dial is not None:
+            if dial:  # a second request inside ws_connect (a redirect): not the handshake
+                dial = None
+            else:
+                WS_DIAL.set(None)
         try:
             url = URL(str_or_url) if not isinstance(str_or_url, URL) else str_or_url
             base = getattr(self, "_base_url", None)
@@ -1570,12 +1678,17 @@ def install_aiohttp_hooks(rec):
                 url = url.extend_query(kwargs["params"])
             headers = CIMultiDict(kwargs.get("headers") or {})  # a copy: the caller's headers stay as they were
             scheme, host, path = http_where(url.scheme, url.host, url.port, url.raw_path_qs)
-            pending = rec.start_hop(str(method).upper(), host, path, headers.__setitem__, scheme=scheme)
+            if dial is not None:
+                scheme = {"http": "ws", "https": "wss"}.get(scheme, scheme)
+                pending = rec.start_hop("WS", host, path, headers.__setitem__, kind="ws", scheme=scheme)
+                dial.append(pending)
+            else:
+                pending = rec.start_hop(str(method).upper(), host, path, headers.__setitem__, scheme=scheme)
             if pending is not None:
                 kwargs["headers"] = headers
         except Exception:
             pending = None
-        taps = body_taps(pending[1]) if pending else None
+        taps = body_taps(pending[1]) if pending and dial is None else None
         if taps is not None:
             try:
                 given = kwargs.get("headers") or {}
@@ -1597,7 +1710,10 @@ def install_aiohttp_hooks(rec):
         except BaseException as e:
             rec.end_hop(pending, error=e)
             raise
-        rec.end_hop(pending, status=resp.status)
+        if dial is not None and pending:  # the WebSocket handshake: the hop lasts until the connection closes
+            pending[1]["status"] = resp.status
+        else:
+            rec.end_hop(pending, status=resp.status)
         if pending and HEADERS:
             try:  # what was really sent: the session's defaults and aiohttp's own (Host, User-Agent...) included
                 pending[1]["requestHeaders"] = header_pairs(resp.request_info.headers.items())
@@ -1621,6 +1737,390 @@ def install_aiohttp_hooks(rec):
 
     _request._untangle = True
     cls._request = _request
+
+    orig_ws = getattr(cls, "_ws_connect", None)
+    WSR = getattr(aiohttp, "ClientWebSocketResponse", None)
+    if orig_ws is None or WSR is None:
+        return
+
+    async def _ws_connect(self, url, *args, **kwargs):
+        dial = []
+        token = WS_DIAL.set(dial)
+        try:
+            ws = await orig_ws(self, url, *args, **kwargs)
+        except BaseException as e:
+            if dial and dial[0]:
+                req, hop = dial[0]
+                if "error" not in hop:
+                    hop["end"] = req.since(time.perf_counter())
+                    hop["error"] = describe_error(type(e), e)
+            raise
+        finally:
+            WS_DIAL.reset(token)
+        if dial and dial[0]:
+            ws_opened(dial[0], ws, lambda w: (w.close_code or 1006, None, None) if w.closed else None, dial[0][1].get("status", 101))
+        return ws
+    functools.update_wrapper(_ws_connect, orig_ws)
+    cls._ws_connect = _ws_connect
+
+    from aiohttp import WSMsgType
+
+    def tap_of(ws):
+        return ws.__dict__.get("_untangle_ws") if hasattr(ws, "__dict__") else None
+
+    def sender(name):
+        orig_send = getattr(WSR, name)
+
+        async def send(self, data, *args, **kwargs):
+            tap = tap_of(self)
+            if tap is None or tap.sending or (name == "send_frame" and (args[:1] or [kwargs.get("opcode")])[0] not in (WSMsgType.TEXT, WSMsgType.BINARY)):
+                return await orig_send(self, data, *args, **kwargs)
+            t, tap.sending = time.perf_counter(), True
+            try:
+                result = await orig_send(self, data, *args, **kwargs)
+            finally:
+                tap.sending = False
+            if name == "send_json":
+                data = kwargs.get("dumps", json.dumps)(data)
+            elif name == "send_frame" and args[:1] == (WSMsgType.TEXT,) and isinstance(data, (bytes, bytearray)):
+                data = bytes(data).decode("utf-8", "replace")
+            tap.message("out", data, t)
+            return result
+        functools.update_wrapper(send, orig_send)
+        setattr(WSR, name, send)
+    for name in ("send_str", "send_bytes", "send_json", "send_frame"):
+        if hasattr(WSR, name):
+            sender(name)
+    orig_receive, orig_close = WSR.receive, WSR.close
+
+    async def receive(self, *args, **kwargs):
+        msg = await orig_receive(self, *args, **kwargs)
+        tap = tap_of(self)
+        if tap is not None:
+            if msg.type in (WSMsgType.TEXT, WSMsgType.BINARY):
+                tap.message("in", msg.data)
+            elif msg.type == WSMsgType.CLOSE:
+                c = tap.hop.get("close")
+                if c is not None and c.get("by") == "server" and msg.extra and "reason" not in c:
+                    c["reason"] = str(msg.extra)[:200]
+            elif msg.type in (WSMsgType.CLOSED, WSMsgType.ERROR):
+                tap.check()
+        return msg
+
+    async def close(self, *args, **kwargs):
+        tap = tap_of(self)
+        if tap is not None and "close" not in tap.hop and not getattr(self, "_closed", False):
+            if getattr(self, "_closing", False) and getattr(self, "_close_code", None) is not None:
+                tap.closed(self._close_code, "server")  # receive() got the server's close and answers it (autoclose)
+            else:
+                reason = kwargs.get("message") or b""
+                tap.closed(kwargs.get("code", 1000), "client", reason or None)
+        return await orig_close(self, *args, **kwargs)
+    for name, fn, wrapped in (("receive", receive, orig_receive), ("close", close, orig_close)):
+        functools.update_wrapper(fn, wrapped)
+        setattr(WSR, name, fn)
+
+
+def _ws_close_state(p):
+    """How a websockets connection closed, from its protocol object (the new API's conn.protocol, or the legacy
+    connection itself): (code, by, reason), or None while it's open."""
+    rcvd, sent, first = getattr(p, "close_rcvd", None), getattr(p, "close_sent", None), getattr(p, "close_rcvd_then_sent", None)
+    if first is not None:  # the closing handshake happened: True when the server started it
+        frame = rcvd if first else sent
+        return (getattr(frame, "code", 1005), "server" if first else "client", getattr(frame, "reason", None))
+    state = getattr(p, "state", None)
+    if state is not None and getattr(state, "name", "") == "CLOSED":
+        if sent is not None:
+            return (sent.code, "client", sent.reason)
+        if rcvd is not None:
+            return (rcvd.code, "server", rcvd.reason)
+        return (1006, None, None)  # the connection was lost without a closing handshake
+    return None
+
+
+def _ws_extra_headers(given, added):
+    """The handshake headers given to websockets (None, a dict, websockets' Headers, or pairs) plus ours, as pairs."""
+    if not added:
+        return given
+    if given is None:
+        items = []
+    elif hasattr(given, "raw_items"):
+        items = list(given.raw_items())
+    elif hasattr(given, "items"):
+        items = list(given.items())
+    else:
+        items = list(given)
+    return items + added
+
+
+def _ws_wrap_messages(rec, cls, is_async, closed_error):
+    """send, recv and close of a websockets client connection class (asyncio, sync or legacy): note the messages
+    and how it closed, on connections that have a WsClient. The server's connections are other classes."""
+    if getattr(cls.send, "_untangle", False):
+        return
+    send, recv, close = cls.send, cls.recv, cls.close
+
+    def tap_of(conn):
+        return conn.__dict__.get("_untangle_ws") if hasattr(conn, "__dict__") else None
+
+    if is_async:
+        async def send_(self, message, *args, **kwargs):
+            tap, t = tap_of(self), time.perf_counter()
+            try:
+                result = await send(self, message, *args, **kwargs)
+            except BaseException:
+                if tap:
+                    tap.check()
+                raise
+            if tap:
+                tap.message("out", message, t)
+            return result
+
+        async def recv_(self, *args, **kwargs):
+            tap = tap_of(self)
+            try:
+                message = await recv(self, *args, **kwargs)
+            except BaseException as e:
+                if tap and isinstance(e, closed_error):
+                    tap.check()
+                raise
+            if tap:
+                tap.message("in", message)
+            return message
+
+        async def close_(self, *args, **kwargs):
+            try:
+                return await close(self, *args, **kwargs)
+            finally:
+                tap = tap_of(self)
+                if tap:
+                    tap.check()
+    else:
+        def send_(self, message, *args, **kwargs):
+            tap, t = tap_of(self), time.perf_counter()
+            try:
+                result = send(self, message, *args, **kwargs)
+            except BaseException:
+                if tap:
+                    tap.check()
+                raise
+            if tap:
+                tap.message("out", message, t)
+            return result
+
+        def recv_(self, *args, **kwargs):
+            tap = tap_of(self)
+            try:
+                message = recv(self, *args, **kwargs)
+            except BaseException as e:
+                if tap and isinstance(e, closed_error):
+                    tap.check()
+                raise
+            if tap:
+                tap.message("in", message)
+            return message
+
+        def close_(self, *args, **kwargs):
+            try:
+                return close(self, *args, **kwargs)
+            finally:
+                tap = tap_of(self)
+                if tap:
+                    tap.check()
+    for name, fn, orig in (("send", send_, send), ("recv", recv_, recv), ("close", close_, close)):
+        functools.update_wrapper(fn, orig)
+        fn._untangle = True
+        setattr(cls, name, fn)
+
+
+def install_websocket_hooks(rec):
+    """Outgoing WebSocket connections: websockets (its asyncio client, websockets.connect, the sync client and the
+    legacy one) and websocket-client (WebSocket, create_connection, WebSocketApp). The handshake gets a traceparent
+    header and starts a hop of kind "ws" (method "WS"), which stays open until the connection closes; see WsClient.
+    aiohttp's ws_connect is in install_aiohttp_hooks."""
+    try:
+        from websockets.exceptions import ConnectionClosed
+    except Exception:
+        ConnectionClosed = None
+    if ConnectionClosed is not None:
+        def where(u):
+            return http_where("wss" if getattr(u, "secure", False) else "ws", getattr(u, "host", ""), getattr(u, "port", None),
+                              getattr(u, "resource_name", None) or "/")
+
+        def hook_new(cls, is_async):  # websockets.asyncio.client / websockets.sync.client: handshake(additional_headers, ...)
+            if getattr(cls.handshake, "_untangle", False):
+                return
+            orig = cls.handshake
+
+            def start(self, args, kwargs):
+                added, pending = [], None
+                try:
+                    scheme, host, path = where(self.protocol.wsuri)
+                    pending = rec.start_hop("WS", host, path, lambda k, v: added.append((k, v)), kind="ws", scheme=scheme)
+                    if pending is not None:
+                        if args:
+                            args = (_ws_extra_headers(args[0], added),) + tuple(args[1:])
+                        else:
+                            kwargs["additional_headers"] = _ws_extra_headers(kwargs.get("additional_headers"), added)
+                except Exception:
+                    pending = None
+                return pending, args, kwargs
+
+            def opened(self, pending):
+                try:
+                    ws_opened(pending, self, lambda c: _ws_close_state(c.protocol), self.response.status_code,
+                              self.request.headers.raw_items(), self.response.headers.raw_items())
+                except Exception:
+                    pass
+            if is_async:
+                async def handshake(self, *args, **kwargs):
+                    pending, args, kwargs = start(self, args, kwargs)
+                    try:
+                        await orig(self, *args, **kwargs)
+                    except BaseException as e:
+                        ws_failed(pending, e)
+                        raise
+                    opened(self, pending)
+            else:
+                def handshake(self, *args, **kwargs):
+                    pending, args, kwargs = start(self, args, kwargs)
+                    try:
+                        orig(self, *args, **kwargs)
+                    except BaseException as e:
+                        ws_failed(pending, e)
+                        raise
+                    opened(self, pending)
+            functools.update_wrapper(handshake, orig)
+            handshake._untangle = True
+            cls.handshake = handshake
+            _ws_wrap_messages(rec, cls, is_async, ConnectionClosed)
+
+        for mod, is_async in (("websockets.asyncio.client", True), ("websockets.sync.client", False)):
+            try:
+                hook_new(importlib.import_module(mod).ClientConnection, is_async)
+            except Exception:
+                pass
+        try:  # websockets before 13, and websockets.legacy.client after (deprecated, but still used)
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                legacy = importlib.import_module("websockets.legacy.client")
+            cls = legacy.WebSocketClientProtocol
+            if not getattr(cls.handshake, "_untangle", False):
+                orig_legacy = cls.handshake
+
+                async def legacy_handshake(self, wsuri, *args, **kwargs):
+                    added, pending = [], None
+                    try:
+                        scheme, host, path = where(wsuri)
+                        pending = rec.start_hop("WS", host, path, lambda k, v: added.append((k, v)), kind="ws", scheme=scheme)
+                        if pending is not None:  # websockets 14 reads self.extra_headers; older versions the argument
+                            self.extra_headers = _ws_extra_headers(getattr(self, "extra_headers", None), added)
+                            if len(args) >= 4:  # origin, available_extensions, available_subprotocols, extra_headers
+                                args = tuple(args[:3]) + (_ws_extra_headers(args[3], added),) + tuple(args[4:])
+                            elif "extra_headers" in kwargs:
+                                kwargs["extra_headers"] = self.extra_headers
+                    except Exception:
+                        pending = None
+                    try:
+                        await orig_legacy(self, wsuri, *args, **kwargs)
+                    except BaseException as e:
+                        ws_failed(pending, e)
+                        raise
+                    try:
+                        ws_opened(pending, self, _ws_close_state, 101, self.request_headers.raw_items(), self.response_headers.raw_items())
+                    except Exception:
+                        pass
+                functools.update_wrapper(legacy_handshake, orig_legacy)
+                legacy_handshake._untangle = True
+                cls.handshake = legacy_handshake
+                _ws_wrap_messages(rec, cls, True, ConnectionClosed)
+        except Exception:
+            pass
+
+    try:  # websocket-client
+        import websocket as wsc
+        WS, ABNF = wsc.WebSocket, wsc.ABNF
+    except Exception:
+        return
+    if getattr(WS.connect, "_untangle", False):
+        return
+    orig_connect, orig_send, orig_frame, orig_data = WS.connect, WS.send, WS.recv_frame, WS.recv_data_frame
+
+    def close_frame(data):
+        data = bytes(data or b"")
+        code = struct.unpack("!H", data[:2])[0] if len(data) >= 2 else 1005
+        return code, data[2:].decode("utf-8", "replace") or None
+
+    def probe(ws):
+        return None if getattr(ws, "connected", False) else (1006, None, None)
+
+    def connect(self, url, **options):
+        added, pending = [], None
+        try:
+            u = urllib.parse.urlsplit(url)
+            scheme, host, path = http_where(u.scheme, u.hostname, u.port, (u.path or "/") + ("?" + u.query if u.query else ""))
+            pending = rec.start_hop("WS", host, path, lambda k, v: added.append((k, v)), kind="ws", scheme=scheme)
+            if pending is not None:
+                header = options.get("header")
+                if isinstance(header, dict):
+                    options["header"] = dict(header, **dict(added))
+                else:
+                    options["header"] = list(header or []) + ["%s: %s" % kv for kv in added]
+        except Exception:
+            pending = None
+        try:
+            result = orig_connect(self, url, **options)
+        except BaseException as e:
+            ws_failed(pending, e)
+            raise
+        try:
+            header = options.get("header") or []
+            sent = header.items() if isinstance(header, dict) else [h.split(":", 1) for h in header if ":" in h]
+            ws_opened(pending, self, probe, self.getstatus() or 101, [(k.strip(), v.strip()) for k, v in sent],
+                      (self.getheaders() or {}).items())
+        except Exception:
+            pass
+        return result
+
+    def send(self, payload, opcode=ABNF.OPCODE_TEXT):
+        tap = self.__dict__.get("_untangle_ws")
+        if tap is not None:
+            if opcode == ABNF.OPCODE_CLOSE:  # close() and send_close(); an answer to the server's close is already noted
+                code, reason = close_frame(payload)
+                tap.closed(code, "client", reason)
+            elif opcode in (ABNF.OPCODE_TEXT, ABNF.OPCODE_BINARY):
+                t = time.perf_counter()
+                result = orig_send(self, payload, opcode)
+                tap.message("out", payload, t)
+                return result
+        return orig_send(self, payload, opcode)
+
+    def recv_frame(self):
+        try:
+            frame = orig_frame(self)
+        except BaseException as e:
+            tap = self.__dict__.get("_untangle_ws")
+            if tap is not None and type(e).__name__ == "WebSocketConnectionClosedException":
+                tap.closed(1006)
+            raise
+        tap = self.__dict__.get("_untangle_ws")
+        if tap is not None and frame is not None and frame.opcode == ABNF.OPCODE_CLOSE:
+            code, reason = close_frame(frame.data)
+            tap.closed(code, "server", reason)  # unless this program closed first (then it's the server's answer)
+        return frame
+
+    def recv_data_frame(self, *args, **kwargs):  # recv(), recv_data() and WebSocketApp all read messages here
+        opcode, frame = orig_data(self, *args, **kwargs)
+        tap = self.__dict__.get("_untangle_ws")
+        if tap is not None and opcode in (ABNF.OPCODE_TEXT, ABNF.OPCODE_BINARY):
+            data = getattr(frame, "data", b"")
+            tap.message("in", data.decode("utf-8", "replace") if opcode == ABNF.OPCODE_TEXT and isinstance(data, (bytes, bytearray)) else data)
+        return opcode, frame
+    for name, fn, orig in (("connect", connect, orig_connect), ("send", send, orig_send), ("recv_frame", recv_frame, orig_frame),
+                           ("recv_data_frame", recv_data_frame, orig_data)):
+        functools.update_wrapper(fn, orig)
+        fn._untangle = True
+        setattr(WS, name, fn)
 
 
 def key_text(key):
@@ -2898,6 +3398,7 @@ def start_attached(o):
         rec.host_root = o.get("host_root")
         install_http_hooks(rec)
         install_aiohttp_hooks(rec)
+        install_websocket_hooks(rec)
         install_kafka_hooks(rec)
         install_grpc_hooks(rec)
         install_celery_hooks(rec)
@@ -3123,6 +3624,7 @@ def main(argv):
     rec.host_root = opts.host_root
     install_http_hooks(rec)
     install_aiohttp_hooks(rec)
+    install_websocket_hooks(rec)
     install_kafka_hooks(rec)
     install_grpc_hooks(rec)
     install_celery_hooks(rec)

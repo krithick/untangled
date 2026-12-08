@@ -7,7 +7,7 @@ import os from "node:os";
 import http from "node:http";
 import path from "node:path";
 import { spawn, spawnSync } from "node:child_process";
-import { stitchRecordings } from "../public/js/trace.js";
+import { stitchRecordings, codeFlowToMermaid } from "../public/js/trace.js";
 import { writeStitched } from "../server/runs.js";
 
 const root = path.join(import.meta.dirname, "..");
@@ -315,6 +315,54 @@ test("FastAPI WebSockets: messages both ways, how each connection closed, and a 
     "a message, the code it ran, and the answer");
   assert.match(r.source, /chat-->>Client: closed 1000 by the client · 4 messages · /);
   assert.match(r.source, /%% sql: \d+ \{"k":"ws","d":"received","m":"\{\\"op\\": \\"join\\"/);
+});
+
+const hasWsClients = hasWs && spawnSync(py, ["-c", "import aiohttp, websocket"]).status === 0;
+test("WebSocket clients: websockets (asyncio, sync, legacy), aiohttp and websocket-client, joined with the server they talk to", { skip: !hasWsClients && "websockets, aiohttp and websocket-client aren't installed", timeout: 60000 }, async () => {
+  const runs = fs.mkdtempSync(path.join(os.tmpdir(), "untangle-wsc-"));
+  const port = freePort(), cwd = path.join(root, "test/asgi");
+  const server = runPy(py, ["--requests", "--runs", runs, "--service", "chat", "ws.py", String(port)], { cwd, stdio: ["ignore", "pipe", "pipe"] });
+  let ran;
+  try {
+    await waitForLine(server, "listening");
+    await waitFor(`http://127.0.0.1:${port}/docs`);
+    ran = await runToEnd(runPy(py, ["--out", path.join(runs, "bot.json"), "--service", "bot", "ws_client.py", String(port)], { cwd, stdio: ["ignore", "pipe", "pipe"] }));
+    await waitForFiles(runs, (f) => f.endsWith(".json") && f !== "bot.json", 7); // six connections and /docs
+  } finally { await stopAll([server]); }
+  assert.equal(ran.code, 0, "the client program works as before");
+  const bot = JSON.parse(fs.readFileSync(path.join(runs, "bot.json"), "utf8"));
+  const hops = Object.fromEntries(bot.hops.filter((h) => h.kind === "ws").map((h) => [h.path, h]));
+  assert.deepEqual(Object.keys(hops), ["/ws/asyncio", "/ws/sync", "/ws/legacy", "/ws/aiohttp", "/ws/wsclient", "/closed"]);
+  const a = hops["/ws/asyncio"];
+  assert.deepEqual([a.method, a.scheme, a.status, a.messageCount], ["WS", "ws", 101, 3]);
+  assert.deepEqual(a.messages.map((m) => [m.d, m.m]), [["out", '{"op": "join", "password": "<hidden>"}'],
+    ["in", '{"echo": {"op": "join", "password": "<hidden>"}, "token": "<hidden>"}'], ["out", '{"op": "bye"}']], "both ways, in order, secrets hidden");
+  assert.ok(a.end > a.at + a.connectMs, "the hop lasts until the connection closed");
+  const closes = Object.fromEntries(Object.entries(hops).map(([p, h]) => [p, h.close]));
+  assert.deepEqual(closes, { "/ws/asyncio": { code: 4000, by: "server", reason: "bye now" }, "/ws/sync": { code: 1000, by: "client" },
+    "/ws/legacy": { code: 1001, by: "client", reason: "going away" }, "/ws/aiohttp": { code: 4000, by: "server", reason: "bye now" },
+    "/ws/wsclient": { code: 1000, by: "client" }, "/closed": undefined }, "who closed each, with which code");
+  assert.deepEqual(["/ws/sync", "/ws/legacy", "/ws/aiohttp", "/ws/wsclient"].map((p) => hops[p].messages.map((m) => m.d).join(" ")), ["out in", "out in", "out in out", "out in"]);
+  assert.deepEqual([hops["/closed"].status, /403/.test(hops["/closed"].error)], [403, true], "a refused handshake");
+  assert.deepEqual(hops["/ws/wsclient"].requestHeaders.find(([k]) => k === "X-Api-Key"), ["X-Api-Key", "<hidden>"]);
+  // every connection carried the trace: the server's recording of it continues the client's
+  const docs = fs.readdirSync(runs).filter((f) => f.endsWith(".json") && f !== "bot.json").map((f) => JSON.parse(fs.readFileSync(path.join(runs, f), "utf8")));
+  for (const [p, h] of Object.entries(hops)) assert.ok(docs.some((d) => d.request.path === p && d.parentSpan === h.span && d.trace === bot.trace), `${p} joined the trace`);
+  assert.doesNotMatch(JSON.stringify([bot, docs]), /tok-123|"pw"|k-999/);
+  // the client's recording alone: the server is an outside host
+  const alone = codeFlowToMermaid(bot).source;
+  assert.match(alone, new RegExp(String.raw`ws_client_py->>(_127_0_0_1_${port}): WebSocket /ws/asyncio\n\s+\1-->>ws_client_py: connected · .*\n\s+ws_client_py-\)\1: message \{"op": "join", "password": "‹hidden›"\}\n\s+\1--\)ws_client_py: message \{"echo".*\n\s+ws_client_py->>ws_client_py: handle\(`),
+    "connect, the messages among the code that sent and handled them");
+  assert.match(alone, /--\)ws_client_py: closed 4000: bye now · 3 messages · /);
+  assert.match(alone, /ws_client_py-\)_127_0_0_1_\d+: close 1001: going away · 2 messages/);
+  assert.match(alone, /--xws_client_py: failed: InvalidStatus: server rejected WebSocket connection: HTTP 403/);
+  // joined with the server: its code inside the connection, the messages between the two
+  const [r, ...more] = stitchRecordings([bot, ...docs.filter((d) => d.request.method === "WS")]);
+  assert.equal(more.length, 0, "one diagram");
+  assert.match(r.source, /bot__ws_client_py->>chat: WebSocket \/ws\/asyncio\n\s+chat->>chat__ws_py: chat\(websocket=‹WebSocket›, room='asyncio'\)\n\s+bot__ws_client_py-\)chat__ws_py: message \{"op": "join"/);
+  assert.match(r.source, /chat__ws_py--\)bot__ws_client_py: message \{"echo"/);
+  assert.match(r.source, /chat-->>bot__ws_client_py: closed 4000 by the server: bye now · 3 messages/);
+  assert.doesNotMatch(r.source, /actor Client/, "nobody else connected");
 });
 
 test("Kafka with FastAPI: each order reaches both consumer groups (aiokafka and confluent-kafka)", { skip: !hasFastapi && "fastapi, uvicorn and httpx aren't installed", timeout: 60000 }, async () => {

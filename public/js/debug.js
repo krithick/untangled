@@ -138,7 +138,7 @@ function drawHops() {
     if ((h.kind === "sql" && !h.outbox) || h.kind === "redis") { parts.push(sqlHtml(h)); continue; }
     const to = recs.filter((x) => hopSpans(h).includes(x.doc.parentSpan));
     if (h.outbox) { parts.push(sqlHtml(h).replace(/<\/div>$/, `${to.map((x) => `<br><button class="btn" data-go="${x.n}">Step into ${esc(recName(x))}</button>`).join("")}</div>`)); continue; }
-    const outside = !to.length && (!h.kind || h.kind === "grpc") ? `<br><small>${esc([took(h), `${h.host || "That service"} wasn't recorded (an outside API, or a service not started with Untangle)`].filter(Boolean).join(" · "))}</small>` : "";
+    const outside = !to.length && (!h.kind || h.kind === "grpc" || h.kind === "ws") ? `<br><small>${esc([took(h), `${h.host || "That service"} wasn't recorded (an outside API, or a service not started with Untangle)`].filter(Boolean).join(" · "))}</small>` : "";
     parts.push(`<div class="hop${hasHttpDetail(h) ? " sql" : ""}">${esc(D.hopText(h))}${outside}${h.kind === "kafka" ? messageHtml(h) : h.kind === "celery" ? taskHtml(h) : bodiesHtml(h)}${to.map((x) => `<br><button class="btn" data-go="${x.n}">Step into ${esc(recName(x))}</button>`).join("")}</div>`);
   }
   // reached from another recording: a way back to the line that called it
@@ -168,7 +168,8 @@ const bodiesHtml = (h, grpc = h.kind === "grpc") => { const hd = grpc ? "metadat
 /* A WebSocket connection's messages, in order: → received, ← sent, with when; and how it closed. */
 const wsHtml = (h) => (h.method !== "WS" ? "" : `<small>Messages (${h.messageCount ?? (h.messages || []).length}${(h.messages || []).length < (h.messageCount || 0) ? `, the first ${h.messages.length} kept` : ""})</small>`
   + (h.messages || []).map((m) => `<pre class="body">${m.d === "in" ? "→ received" : "← sent"} at ${esc(Math.round(m.t))} ms\n${esc(pretty(m.m))}</pre>`).join("")
-  + (h.close ? `<small>Closed ${esc(h.close.code)} by the ${esc(h.close.by)}${h.close.reason ? `: ${esc(h.close.reason)}` : ""}</small>` : ""));
+  + (h.close ? `<small>Closed ${esc(h.close.code)}${h.close.by ? ` by the ${esc(h.close.by)}` : " (the connection was lost)"}${h.close.reason ? `: ${esc(h.close.reason)}` : ""}</small>` : "")
+  + (h.open ? `<small>Still open when the recording ended.</small>` : ""));
 /* A streamed response: " · streamed in 8 parts, the first after 12 ms". */
 const streamText = (h) => (h.responseParts > 1 ? ` · streamed in ${h.responseParts} parts${h.firstPartMs != null ? `, the first after ${h.firstPartMs < 1000 ? `${h.firstPartMs} ms` : `${(h.firstPartMs / 1000).toFixed(2)} s`}` : ""}` : "");
 const hasHttpDetail = (h) => !!(h.requestBody || h.responseBody || h.requestHeaders || h.responseHeaders || h.messages || h.payload || (h.headers && h.kind === "kafka") || (h.kind === "celery" && h.args));
@@ -190,7 +191,7 @@ function sqlHtml(h) {
   return `<div class="hop sql">${events ? `<small>Written to the outbox table ${esc(h.outbox.table)}:</small>${events}` : ""}<small>${esc(facts)}</small><pre>${esc(String(h.statement || "").replace(SQL_BREAK, "\n  "))}</pre>${h.params ? `<small>Parameters: ${esc(h.params)}</small>` : ""}${h.error ? `<div class="bad">${esc(h.error)}</div>` : ""}</div>`;
 }
 /* Every query, Redis command and HTTP call of this recording, in order: click one to go to the line that made it. */
-const listed = (h) => h.kind === "sql" || h.kind === "redis" || !h.kind || h.kind === "grpc";
+const listed = (h) => h.kind === "sql" || h.kind === "redis" || !h.kind || h.kind === "grpc" || h.kind === "ws";
 function drawSql() {
   const m = cur.m, list = (cur.doc.hops || []).filter(listed);
   $("sql-panel").hidden = !list.length;

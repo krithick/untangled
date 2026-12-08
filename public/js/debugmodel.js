@@ -155,6 +155,7 @@ export function hopText(h) {
   if (h.kind === "kafka") return `send to Kafka topic ${h.topic}`;
   const end = h.error ? ` → ${h.error}` : h.status != null ? ` → ${h.status}${h.detail ? ` ${h.detail}` : ""}` : "";
   if (h.kind === "grpc") return `${String(h.path || "").replace(/^\//, "")} (gRPC)${end}`;
+  if (h.kind === "ws") return `WebSocket ${h.scheme || "ws"}://${h.host || ""}${h.path || "/"}${h.error ? ` → ${h.error}` : h.close ? ` → closed ${h.close.code}${h.close.by ? ` by the ${h.close.by}` : ""}` : h.open ? " → still open" : ""}`;
   return `${h.method || "GET"} ${h.host || ""}${h.path || ""}${end}`;
 }
 

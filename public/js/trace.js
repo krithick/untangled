@@ -261,24 +261,28 @@ export function codeFlowToMermaid(doc, opts = {}) {
 
   /* what each call sent out: queries (SQLAlchemy, Django), Redis commands and HTTP calls, as messages to the database,
      the Redis server or the host */
-  const drawn = (h) => h.kind === "sql" || h.kind === "redis" || isHttp(h);
-  const whereTo = (h) => (isHttp(h) ? outsideOf(h) : storeOf(h));
+  const drawn = (h) => h.kind === "sql" || h.kind === "redis" || h.kind === "ws" || isHttp(h);
+  const whereTo = (h) => (isHttp(h) || h.kind === "ws" ? outsideOf(h) : storeOf(h));
+  // WebSocket messages and closes, among the code running when they happened
+  const evBy = byRunningCall(calls, (doc.hops || []).filter((h) => h.kind === "ws").flatMap((h) => wsHopEvents(h, () => outsideOf(h)[0])));
   const sqlBy = new Map();
   for (const h of doc.hops || []) if (drawn(h)) { const k = h.caller ?? null; if (!sqlBy.has(k)) sqlBy.set(k, []); sqlBy.get(k).push(h); }
   for (const h of doc.hops || []) if (drawn(h)) { const [k, v] = whereTo(h); if (!names.has(k)) names.set(k, { name: v }); }
   const tree = (c, from) => {
     const to = keyOf(c);
     const kidsOf = [...(kids.get(c.id) || []).map((k) => ({ t: k.start, n: () => tree(k, to) })),
+      ...(evBy.get(c.id) || []).map((e) => ({ t: e.t, n: () => e.make(to) })),
       ...(sqlBy.get(c.id) || []).map((h) => ({ t: h.at, n: () => { const at = whereAt(h.callFile, h.callLine, h.callCode), [k] = whereTo(h);
-        return isHttp(h) ? [httpNode(h, to, k, at)] : h.outbox ? eventNodes(h, to, k, at) : [(h.kind === "redis" ? redisNode : sqlNode)(h, to, k, at)]; } }))]
+        return isHttp(h) ? [httpNode(h, to, k, at)] : h.kind === "ws" ? [wsConnectNode(h, to, k, at)] : h.outbox ? eventNodes(h, to, k, at) : [(h.kind === "redis" ? redisNode : sqlNode)(h, to, k, at)]; } }))]
       .sort((a, b) => (a.t ?? 0) - (b.t ?? 0)).flatMap((x) => [].concat(x.n()));
     return callNode(c, from, to, kidsOf);
   };
-  const top = [];
+  const items = (evBy.get(null) || []).map((e) => ({ t: e.t, n: () => e.make("__main__") }));
   for (const r of kids.get(null) || []) {
-    if (r.name === "<script>") top.push(...(kids.get(r.id) || []).map((k) => tree(k, "__main__")));
-    else top.push(tree(r, "__main__"));
+    if (r.name === "<script>") items.push(...(kids.get(r.id) || []).map((k) => ({ t: k.start, n: () => tree(k, "__main__") })));
+    else items.push({ t: r.start, n: () => tree(r, "__main__") });
   }
+  const top = items.sort((a, b) => (a.t ?? 0) - (b.t ?? 0)).map((x) => x.n());
   if (!top.length) throw new Error("The program ran, but none of its own functions were called.");
   const notes = doc.failure ? [`The program stopped with ${doc.failure}`] : [];
   const out = emitSequence(top, { names, first: ["__main__"], title: opts.title || `Run of ${script}`, notes, max: opts.maxCalls,
@@ -351,28 +355,26 @@ function stitchTrace(group, opts) {
   const name = (k, n, actor) => { if (!names.has(k)) names.set(k, { name: n, actor }); return k; };
   const services = new Set(group.map((d) => d.service || "service"));
 
-  const nodesOf = (d, entry) => walker(d).under(null, entry);
+  const nodesOf = (d, entry, peer) => walker(d, peer).under(null, entry);
+  const wsTarget = (h) => (h.kind === "ws" ? (reached.get(h.span) || []).find((x) => x.request && x.request.method === "WS") : null);
   /* For one recording: under(callId, from) is the list of messages made by that call (null: the request's
      top level), node(call, from) the message for one call, keyOf(call) the participant it runs in. */
-  function walker(d) {
+  function walker(d, peer) {
     const svc = d.service || "service", calls = (d.calls || []).filter((c) => c && c.id != null), kids = childrenOf(calls);
     const hopsBy = new Map();
     for (const h of d.hops || []) { const k = h.caller ?? null; if (!hopsBy.has(k)) hopsBy.set(k, []); hopsBy.get(k).push(h); }
     const keyOf = (c) => (c.name === "<script>" ? entry : name(`${svc}|${c.cls ? c.module + "." + c.cls : c.module}`,
       `${svc}: ${c.cls || (c.module === "__main__" ? scriptName(d) : String(c.module).split(".").pop())}`));
     const fix = (c) => ({ ...c, file: rel(d, c.file), callFile: rel(d, c.callFile) });
-    /* a WebSocket connection's messages, each under the innermost call running when it came or went (the handler
-       awaiting receive or send), so it sits among the code it led to */
-    const wsBy = new Map(), q = d.request;
-    for (const m of (q && q.method === "WS" && q.messages || []).slice(0, MAX_WS_DRAWN)) {
-      let best = null;
-      for (const c of calls) if (c.name !== "<script>" && c.start <= m.t && (c.end == null || c.end >= m.t) && (!best || c.start >= best.start)) best = c;
-      const k = best ? best.id : null;
-      if (!wsBy.has(k)) wsBy.set(k, []);
-      wsBy.get(k).push(m);
-    }
+    /* WebSocket messages, each under the innermost call running when it came or went (the handler awaiting receive
+       or send): those of the connection this recording served, with whoever connected (peer: the client, or the
+       recorded code that opened it), and those of connections it opened to outside hosts, with their close */
+    const q = d.request, client = () => peer || name("client", "Client", true), events = [];
+    for (const m of (q && q.method === "WS" && q.messages || []).slice(0, MAX_WS_DRAWN)) events.push({ t: m.t, make: (here) => wsMessageNode(m, client(), here) });
+    for (const h of d.hops || []) if (h.kind === "ws" && !wsTarget(h)) events.push(...wsHopEvents(h, () => name(...outsideOf(h))));
+    const evBy = byRunningCall(calls, events);
     const under = (id, from) => [
-      ...(wsBy.get(id) || []).map((m) => ({ t: m.t, n: wsMessageNode(m, name("client", "Client", true), from) })),
+      ...(evBy.get(id) || []).map((e) => ({ t: e.t, n: e.make(from) })),
       ...(kids.get(id) || []).map((c) => ({ t: c.start, n: c.name === "<script>" ? null : node(c, from) })),
       ...(id === null ? (kids.get(null) || []).filter((c) => c.name === "<script>").flatMap((c) => (kids.get(c.id) || []).map((k) => ({ t: k.start, n: node(k, from) }))) : []),
       ...(hopsBy.get(id) || []).flatMap((h) => (h.outbox ? outboxNodes(d, h, from) : [hopNode(d, h, from)]).map((n) => ({ t: h.at, n }))),
@@ -420,6 +422,14 @@ function stitchTrace(group, opts) {
       if (h.kind === "kafka" && (h.payload || h.headers)) n.sql = kafkaDetail(h, "sent");
       if (h.kind === "celery" && h.args) n.sql = celeryDetail(h, "sent");
       n.sig = `hop:${h.span}`;
+      return n;
+    }
+    if (h.kind === "ws") { // to a recorded service: its code inside, its messages between it and the code that connected
+      const target = wsTarget(h), at = whereAt(rel(d, h.callFile), h.callLine, h.callCode);
+      if (!target) return wsConnectNode(h, from, name(...outsideOf(h)), at);
+      const to = name(svcKey(target.service || "service"), target.service || "service");
+      const n = wsNode(target, from, to);
+      Object.assign(n, { callAt: at, kids: nodesOf(target, to, from), sig: `hop:${h.span}` });
       return n;
     }
     const target = (reached.get(h.span) || [])[0];
@@ -486,9 +496,11 @@ function stitchTrace(group, opts) {
    Its messages (the first MAX_WS_DRAWN) are async messages between the client and the service, among the code they ran. */
 const MAX_WS_DRAWN = 100;
 const WS_FAILED = new Set([1002, 1003, 1007, 1008, 1009, 1010, 1011, 1015]); // protocol errors, policy, server error
+const closeText = (c) => `closed ${c.code}${c.by ? ` by the ${c.by}` : ""}${c.reason ? `: ${c.reason}` : ""}`;
+const countText = (n) => `${n} message${n === 1 ? "" : "s"}`;
 function wsNode(r, client, entry) {
   const q = r.request, c = q.close || {}, count = q.messageCount ?? (q.messages || []).length, accepted = q.status === 101;
-  const how = !accepted ? `refused${c.code ? ` ${c.code}` : ""}` : c.code ? `closed ${c.code} by the ${c.by || "server"}${c.reason ? `: ${c.reason}` : ""}` : "closed";
+  const how = !accepted ? `refused${c.code ? ` ${c.code}` : ""}` : c.code ? closeText(c) : "closed";
   const n = { from: client, to: entry, label: `WebSocket ${q.path || ""}`, error: !accepted || WS_FAILED.has(c.code), callAt: null, retAt: null, quiet: false, kids: [],
     reply: `${how} · ${count} message${count === 1 ? "" : "s"} · ${ms(r.duration || 0)}` };
   n.sql = { k: "ws", d: "conn", q: String(q.path || ""), ...(q.status != null ? { s: q.status } : {}), n: count, ...(q.close ? { c: q.close } : {}),
@@ -496,12 +508,59 @@ function wsNode(r, client, entry) {
   n.sig = `ws:${r.span}`;
   return n;
 }
-function wsMessageNode(m, client, entry) {
+/* One message of a connection, between the other end (peer) and the code that was running here when it came in
+   ("in") or went out ("out"): an async arrow, no reply, solid towards the server and dashed towards the client
+   (clientSide: this recording opened the connection). */
+function wsMessageNode(m, peer, here, clientSide = false) {
   const text = String(m.m || "").replace(/\s+/g, " "), inbound = m.d === "in";
-  const n = { from: inbound ? client : entry, to: inbound ? entry : client, arrow: inbound ? "-)" : "--)", label: `message ${text.length > 60 ? text.slice(0, 59) + "…" : text}`,
+  const n = { from: inbound ? peer : here, to: inbound ? here : peer, arrow: inbound !== clientSide ? "-)" : "--)", label: `message ${text.length > 60 ? text.slice(0, 59) + "…" : text}`,
     quiet: true, error: false, callAt: null, retAt: null, kids: [], sql: { k: "ws", d: inbound ? "received" : "sent", m: m.m, t: ms(m.t || 0) } };
   n.sig = `ws:${m.d}:${m.m}`;
   return n;
+}
+/* An outgoing WebSocket connection (a hop of kind "ws") to a host nobody recorded: "WebSocket /feed", answered
+   "connected · 6 ms" (or how the handshake failed). Its messages and its closing are drawn when they happened, among
+   the code that was running (wsHopEvents). */
+function wsConnectNode(h, from, to, callAt) {
+  const ok = !h.error && h.status === 101;
+  const n = { from, to, label: `WebSocket ${shortPath(h.path)}`, error: !ok, callAt, retAt: null, quiet: false, kids: [],
+    reply: h.error ? `failed: ${h.error}` : !ok ? `refused${h.status != null ? ` ${h.status}` : ""}`
+      : `connected${h.connectMs != null ? ` · ${ms(h.connectMs)}` : ""}${h.open ? ` · still open when the recording ended (${countText(h.messageCount || 0)})` : ""}` };
+  n.sql = wsHopDetail(h);
+  n.sig = `hop:${h.span}`;
+  return n;
+}
+const wsHopDetail = (h) => ({ k: "ws", d: "conn", q: `${h.scheme || "ws"}://${h.host || ""}${h.path || "/"}`, ...(h.status != null ? { s: h.status } : {}),
+  n: h.messageCount ?? (h.messages || []).length, ...(h.close ? { c: h.close } : {}), ...(h.open ? { open: true } : {}), ...(h.error ? { e: h.error } : {}),
+  ...(h.requestHeaders ? { rh: h.requestHeaders } : {}), ...(h.responseHeaders ? { sh: h.responseHeaders } : {}), ...(h.end != null && h.at != null ? { ms: ms(h.end - h.at) } : {}) });
+/* How the connection ended, when it did: "close 1000 · 3 messages · 1.2 s" from this program, "closed 4000: bye now"
+   from the server, or "connection lost (1006)". */
+function wsCloseNode(h, here, peer) {
+  const c = h.close, byUs = c.by === "client", lost = !c.by;
+  const n = { from: byUs ? here : peer, to: byUs ? peer : here, arrow: byUs ? "-)" : "--)", quiet: true, error: lost || WS_FAILED.has(c.code), callAt: null, retAt: null, kids: [],
+    label: `${lost ? `connection lost (${c.code})` : `${byUs ? "close" : "closed"} ${c.code}${c.reason ? `: ${c.reason}` : ""}`} · ${countText(h.messageCount || 0)}${h.end != null && h.at != null ? ` · ${ms(h.end - h.at)}` : ""}` };
+  n.sql = wsHopDetail(h);
+  n.sig = `ws-close:${h.span}`;
+  return n;
+}
+/* The timed parts of an outgoing connection to an outside host: [{ t, make(here) }], its messages and its close. */
+function wsHopEvents(h, peer) {
+  const out = (h.messages || []).slice(0, MAX_WS_DRAWN).map((m) => ({ t: m.t, make: (here) => wsMessageNode(m, peer(), here, true) }));
+  if (h.close && h.end != null) out.push({ t: h.end, make: (here) => wsCloseNode(h, here, peer()) });
+  return out;
+}
+/* Timed events, each under the innermost call that was running at its time (ms since the recording started), so it
+   sits among the code it led to: a Map of call id (null: outside every call) → events. */
+function byRunningCall(calls, events) {
+  const out = new Map();
+  for (const e of events) {
+    let best = null;
+    for (const c of calls) if (c.name !== "<script>" && c.start <= e.t && (c.end == null || c.end >= e.t) && (!best || c.start >= best.start)) best = c;
+    const k = best ? best.id : null;
+    if (!out.has(k)) out.set(k, []);
+    out.get(k).push(e);
+  }
+  return out;
 }
 
 /* What a recording was: "POST /checkout", "gRPC shop.Inventory/Reserve", "Message on order-events", "Run of x.py". */
