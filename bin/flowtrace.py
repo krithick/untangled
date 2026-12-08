@@ -478,7 +478,7 @@ class Recorder:
                 req.headers[1] = header_pairs(headers)
             if req.bodies is not None:
                 h = {str(k).lower(): str(v) for k, v in headers}
-                req.bodies[1] = BodyTap(h.get("content-type", ""), h.get("content-encoding"))
+                req.bodies[1] = response_tap(req, h.get("content-type", ""), h.get("content-encoding"))
         except Exception:
             pass
         if req.bodies is None:
@@ -517,9 +517,20 @@ class Recorder:
             if req.streaming and req.bodies is not None and req.bodies[1] is not None:
                 code = frame.f_code
                 data = loc.get(code.co_varnames[code.co_argcount - 1])
+                kept = (req.sse.get("eventCount", 0), len(req.sse.get("events") or [])) if req.sse is not None else None
                 if isinstance(data, (bytes, bytearray, memoryview)):
                     req.sent_part(bytes(data))
                     req.bodies[1].add(bytes(data))
+
+                def gone(f, event, arg):  # the socket refused it: the client went away (a stream it stopped reading)
+                    if event == "exception" and issubclass(arg[0], (BrokenPipeError, ConnectionResetError, ConnectionAbortedError)):
+                        req.disconnected = True
+                        if kept is not None and req.sse.get("eventCount", 0) > kept[0]:  # the events in it never went out
+                            req.sse["eventCount"] = kept[0]
+                            del req.sse["events"][kept[1]:]
+                    return gone
+                frame.f_trace_lines = False
+                return gone
         except Exception:
             pass
         return None
@@ -563,11 +574,7 @@ class Recorder:
                         req.headers[1] = header_pairs(msg.get("headers") or [])
                     if req.bodies is not None:
                         h = {bytes(k).decode("latin-1").lower(): bytes(v).decode("latin-1") for k, v in msg.get("headers") or []}
-                        if is_event_stream(h.get("content-type")):  # each event as it goes out (EventTap)
-                            req.sse = {}
-                            req.bodies[1] = EventTap((req, req.sse), h.get("content-type", ""), h.get("content-encoding"))
-                        else:
-                            req.bodies[1] = BodyTap(h.get("content-type", ""), h.get("content-encoding"))
+                        req.bodies[1] = response_tap(req, h.get("content-type", ""), h.get("content-encoding"))
                 elif kind == "websocket.send" and req.ws is not None:
                     req.ws_message("out", msg)
                 elif kind == "websocket.accept" and req.ws is not None:
@@ -1659,7 +1666,7 @@ class TeeWriter:
             if req.headers is not None:
                 req.headers[1] = header_pairs(fields.items())
             if req.bodies is not None:
-                req.bodies[1] = BodyTap(fields.get("Content-Type", ""), fields.get("Content-Encoding"))
+                req.bodies[1] = response_tap(req, fields.get("Content-Type", ""), fields.get("Content-Encoding"))
             data = body
         if req.bodies is not None and req.bodies[1] is not None:
             req.bodies[1].add(data)
@@ -1685,6 +1692,15 @@ def watch_handler(handler, req):
             handler.wfile = TeeWriter(handler.wfile, req)
     except Exception:
         pass
+
+
+def response_tap(req, content_type, encoding):
+    """The tap for the response a server sends: an EventTap, keeping each event (or part) with when it went out,
+    for server-sent events and multipart streams; a BodyTap for anything else."""
+    if is_event_stream(content_type):
+        req.sse = {}
+        return EventTap((req, req.sse), content_type, encoding)
+    return BodyTap(content_type, encoding)
 
 
 def wsgi_result(req, result):

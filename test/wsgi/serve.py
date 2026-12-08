@@ -1,7 +1,9 @@
 """Test fixture: the same small API as a plain WSGI app, a Flask app or a Django app, served by wsgiref.
     python3 serve.py plain|flask|django PORT"""
+import itertools
 import json
 import sys
+import time
 from wsgiref.simple_server import WSGIRequestHandler, make_server
 
 KIND, PORT = sys.argv[1], int(sys.argv[2])
@@ -15,6 +17,23 @@ def chunk(i):
     return ("line %d\n" % i).encode()
 
 
+TOKEN = "tk-909"  # in every event; the recordings must hide it
+
+
+def tick(i):
+    return {"n": i, "token": TOKEN}
+
+
+def events(count):
+    """Server-sent events: count of them (None: until the client goes away), 10 ms apart."""
+    for i in itertools.count() if count is None else range(count):
+        time.sleep(0.01)
+        yield ("data: %s\n\n" % json.dumps(tick(i))).encode()
+
+
+SSE = "text/event-stream"
+
+
 def stream_lines(start_response):  # a generator: start_response runs once the server starts reading it
     start_response("200 OK", [("Content-Type", "text/plain"), ("X-Kind", "stream")])
     for i in range(3):
@@ -24,6 +43,9 @@ def stream_lines(start_response):  # a generator: start_response runs once the s
 def plain_app(environ, start_response):
     if environ["PATH_INFO"] == "/stream":
         return stream_lines(start_response)
+    if environ["PATH_INFO"].startswith("/events"):
+        start_response("200 OK", [("Content-Type", SSE), ("Cache-Control", "no-cache")])
+        return events(None if environ["PATH_INFO"] == "/events/forever" else 3)
     size = int(environ.get("CONTENT_LENGTH") or 0)
     body = json.loads(environ["wsgi.input"].read(size) or b"{}")
     out = json.dumps(sign_in(body.get("user"), body.get("password"))).encode()
@@ -41,6 +63,14 @@ def flask_app():
             for i in range(3):
                 yield chunk(i)
         return Response(stream_with_context(lines()), mimetype="text/plain", headers={"X-Kind": "stream"})
+
+    @app.get("/events")
+    def sse():
+        return Response(stream_with_context(events(3)), mimetype=SSE)
+
+    @app.get("/events/forever")
+    def sse_forever():
+        return Response(events(None), mimetype=SSE)
 
     @app.post("/login")
     def login():
@@ -65,13 +95,19 @@ def django_app():
         resp["X-Kind"] = "stream"
         return resp
 
+    def sse(request):
+        return StreamingHttpResponse(events(3), content_type=SSE)
+
+    def sse_forever(request):
+        return StreamingHttpResponse(events(None), content_type=SSE)
+
     def login(request):
         body = json.loads(request.body)
         resp = JsonResponse(sign_in(body["user"], body["password"]), status=201)
         resp["X-Kind"] = "django"
         resp.set_cookie("sid", "abc")
         return resp
-    globals()["urlpatterns"] = [path("login", login), path("stream", stream)]
+    globals()["urlpatterns"] = [path("login", login), path("stream", stream), path("events", sse), path("events/forever", sse_forever)]
     return get_wsgi_application()
 
 

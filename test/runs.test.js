@@ -820,7 +820,7 @@ test("Celery: each task sent is followed into the worker process that ran it, fa
    its headers and body, and the response its status, headers and body, secrets hidden. */
 const hasWsgi = { plain: !!python, flask: spawnSync(py, ["-c", "import flask"]).status === 0, django: spawnSync(py, ["-c", "import django"]).status === 0 };
 for (const kind of ["plain", "flask", "django"]) {
-  test(`WSGI (${kind}): the request's headers and body, and the response's status, headers and body`, { skip: !hasWsgi[kind] && `${kind} isn't installed`, timeout: 30000 }, async () => {
+  test(`WSGI (${kind}): the request's headers and body, the response's status, headers and body, and server-sent events as they went out`, { skip: !hasWsgi[kind] && `${kind} isn't installed`, timeout: 30000 }, async () => {
     const runs = fs.mkdtempSync(path.join(os.tmpdir(), `untangle-wsgi-${kind}-`));
     const port = freePort();
     const server = runPy(py, ["--requests", "--runs", runs, "--service", kind, "serve.py", kind, String(port)], { cwd: path.join(root, "test/wsgi"), stdio: ["ignore", "pipe", "pipe"] });
@@ -832,7 +832,11 @@ for (const kind of ["plain", "flask", "django"]) {
       assert.deepEqual(await res.json(), { user: "ana", token: "tok_ana", ok: true }, "the app works as before");
       const streamed = await fetch(`http://127.0.0.1:${port}/stream`);
       assert.equal(await streamed.text(), "line 0\nline 1\nline 2\n", "a streamed body arrives as before");
-      await waitForFiles(runs, (f) => f.endsWith(".json"), 2);
+      assert.equal((await (await fetch(`http://127.0.0.1:${port}/events`)).text()).match(/^data: /gm).length, 3, "server-sent events arrive as before");
+      const stop = new AbortController(), endless = (await fetch(`http://127.0.0.1:${port}/events/forever`, { signal: stop.signal })).body.getReader();
+      for (let got = ""; (got.match(/\n\n/g) || []).length < 2;) got += new TextDecoder().decode((await endless.read()).value);
+      stop.abort(); // this client stops reading an endless stream
+      await waitForFiles(runs, (f) => f.endsWith(".json"), 4);
     } finally { await stopAll([server]); }
     const docs = fs.readdirSync(runs).filter((f) => f.endsWith(".json")).map((f) => JSON.parse(fs.readFileSync(path.join(runs, f), "utf8")));
     const d = docs.find((x) => x.request.path === "/login"), s = docs.find((x) => x.request.path === "/stream");
@@ -841,6 +845,17 @@ for (const kind of ["plain", "flask", "django"]) {
     assert.equal(s.request.responseBody, "line 0\nline 1\nline 2\n", `${kind}: the streamed body`);
     assert.equal(s.request.responseParts, 3, `${kind}: sent in three parts`);
     assert.equal(s.calls.filter((c) => c.name === "chunk").length, 3, `${kind}: the calls made while streaming are part of the request`);
+    // server-sent events: each as it went out, among the code that made it; and a client that went away
+    const ev = docs.find((x) => x.request.path === "/events").request, gone = docs.find((x) => x.request.path === "/events/forever").request;
+    assert.deepEqual(ev.events.map((e) => e.m), [0, 1, 2].map((n) => `{"n": ${n}, "token": "<hidden>"}`), `${kind}: each event, the token hidden`);
+    assert.ok(ev.eventCount === 3 && ev.events[2].t - ev.events[0].t >= 10, `${kind}: with when it went out (10 ms apart)`);
+    assert.equal(gone.disconnected, true, `${kind}: the client went away`);
+    assert.ok(gone.eventCount >= 2 && gone.eventCount === gone.events.length, `${kind}: the events sent before it did (not the one whose write failed)`);
+    assert.doesNotMatch(JSON.stringify(docs), /tk-909/);
+    const hit = stitchRecordings(docs.filter((x) => x.request.path === "/events"))[0].source;
+    assert.match(hit, new RegExp(String.raw`returns \{'n': 0, 'token': '‹hidden›'\}\n\s+${kind}__serve_py--\)Client: event \{"n": 0, "token": "‹hidden›"\}`), `${kind}: drawn right after the code that made it`);
+    assert.match(hit, new RegExp(`${kind}-->>Client: reply 200, event stream · 3 events · `));
+    assert.match(stitchRecordings(docs.filter((x) => x.request.path === "/events/forever"))[0].source, /reply 200, event stream · \d+ events · .* · client went away/);
     const q = d.request, hdr = (list, name) => ((list || []).find((p) => p[0].toLowerCase() === name) || [])[1];
     assert.equal(q.status, 201);
     assert.equal(q.requestBody, '{"user": "ana", "password": "<hidden>"}');
