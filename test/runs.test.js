@@ -927,6 +927,81 @@ for (const [under, srv] of Object.entries(wsgiServers)) for (const kind of ["pla
   });
 }
 
+/* ASGI worker processes: hypercorn runs the app in worker processes even by default (one), and uvicorn with --workers
+   or --reload; both start them with multiprocessing's spawn, as new interpreters. The recorder starts in each before
+   it runs (follow_spawned), so every worker's requests are recorded, and so is the server the reloader restarts. */
+const hasHypercorn = hasFastapi && canImport(py, "hypercorn");
+const spawnedBy = (pid) => { // Linux: the worker processes a server spawned, and whether each started the recorder
+  if (process.platform !== "linux") return null;
+  const kids = [];
+  for (const d of fs.readdirSync("/proc").filter((x) => /^\d+$/.test(x))) {
+    try {
+      if (Number(fs.readFileSync(`/proc/${d}/stat`, "utf8").split(") ")[1].split(" ")[1]) !== pid) continue;
+      const cmd = fs.readFileSync(`/proc/${d}/cmdline`, "utf8");
+      if (cmd.includes("spawn_main")) kids.push({ pid: Number(d), recorded: cmd.includes("start_attached") });
+    } catch { /* gone */ }
+  }
+  return kids;
+};
+const asgiWorkers = [ // name, how it's started after flowtrace.py's arguments, its worker processes, the line a ready worker prints
+  ["hypercorn, its one worker by default", (port) => ["-m", "hypercorn", "-b", `127.0.0.1:${port}`, "sse:app"], 1, "Running on"],
+  ["hypercorn --workers 2", (port) => ["-m", "hypercorn", "-b", `127.0.0.1:${port}`, "--workers", "2", "sse:app"], 2, "Running on"],
+  ["uvicorn --workers 2", (port) => ["-m", "uvicorn", "sse:app", "--host", "127.0.0.1", "--port", String(port), "--workers", "2"], 2, "Application startup complete"],
+];
+for (const [name, args, workers, ready] of asgiWorkers) {
+  const skip = name.startsWith("hypercorn") ? !hasHypercorn && "fastapi and hypercorn aren't installed" : !hasFastapi && "fastapi and uvicorn aren't installed";
+  test(`ASGI workers (${name}): every worker's requests are recorded, server-sent events and all`, { skip, timeout: 30000 }, async () => {
+    const runs = fs.mkdtempSync(path.join(os.tmpdir(), "untangle-asgi-workers-")), port = freePort(), base = `http://127.0.0.1:${port}`;
+    const server = runPy(py, ["--requests", "--runs", runs, "--service", "feed", ...args(port)], { cwd: path.join(root, "test/asgi"), stdio: ["ignore", "pipe", "pipe"] });
+    try {
+      await waitForLine(server, ready);
+      const kids = spawnedBy(server.pid);
+      if (kids) assert.deepEqual(kids.map((k) => k.recorded), Array(workers).fill(true), "each worker process started the recorder");
+      const texts = await Promise.all(Array.from({ length: 6 }, () => fetch(`${base}/sse`).then((r) => r.text())));
+      assert.ok(texts.every((t) => /data: \[DONE\]/.test(t)), "the app works as before");
+      const stop = new AbortController(), ticks = (await fetch(`${base}/sse/ticks`, { signal: stop.signal })).body.getReader();
+      for (let got = ""; (got.match(/\n\n/g) || []).length < 2;) got += new TextDecoder().decode((await ticks.read()).value);
+      stop.abort();
+      await waitForFiles(runs, (f) => f.endsWith(".json"), 7);
+    } finally { await stopAll([server]); }
+    const docs = fs.readdirSync(runs).filter((f) => f.endsWith(".json")).map((f) => JSON.parse(fs.readFileSync(path.join(runs, f), "utf8")));
+    const sse = docs.filter((d) => d.request.path === "/sse");
+    assert.equal(sse.length, 6, "every request recorded, whichever worker served it");
+    for (const d of sse) assert.deepEqual(d.request.events.map((e) => e.m), ['{"n": 0, "token": "<hidden>"}', '{"n": 1, "token": "<hidden>"}', '{"event": "done", "data": "[DONE]"}']);
+    assert.equal(docs.find((d) => d.request.path === "/sse/ticks").request.disconnected, true, "the client that went away");
+    assert.ok(sse.every((d) => d.command.includes("sse:app")), "the command is the server's, not the worker's -c program");
+    assert.doesNotMatch(JSON.stringify(docs), /t-777/);
+  });
+}
+
+test("ASGI reload (uvicorn --reload): the server the reloader starts again after an edit is recorded too", { skip: !hasFastapi && "fastapi and uvicorn aren't installed", timeout: 30000 }, async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "untangle-reload-")), runs = fs.mkdtempSync(path.join(os.tmpdir(), "untangle-reload-runs-"));
+  fs.copyFileSync(path.join(root, "test/asgi/sse.py"), path.join(dir, "sse.py"));
+  const port = freePort(), base = `http://127.0.0.1:${port}`;
+  const server = runPy(py, ["--requests", "--runs", runs, "--service", "feed", "-m", "uvicorn", "sse:app", "--host", "127.0.0.1", "--port", String(port), "--reload"],
+    { cwd: dir, stdio: ["ignore", "pipe", "pipe"] });
+  try {
+    await waitForLine(server, "Application startup complete");
+    const before = spawnedBy(server.pid);
+    await (await fetch(`${base}/sse`)).text();
+    const reloading = waitForLine(server, "Reloading");
+    fs.appendFileSync(path.join(dir, "sse.py"), "\n# edited\n");
+    await reloading;
+    if (before) { // until the server it started again has replaced the first one
+      for (let i = 0; i < 100; i++) {
+        const now = spawnedBy(server.pid);
+        if (now.length === 1 && now[0].pid !== before[0].pid) { assert.ok(now[0].recorded, "the new server process started the recorder"); break; }
+        await new Promise((r) => setTimeout(r, 100));
+      }
+    } else await new Promise((r) => setTimeout(r, 2000));
+    await waitForLine(server, "Application startup complete");
+    assert.match(await (await fetch(`${base}/sse`)).text(), /data: \[DONE\]/);
+    await waitForFiles(runs, (f) => f.endsWith(".json"), 2);
+  } finally { await stopAll([server]); }
+  const docs = fs.readdirSync(runs).filter((f) => f.endsWith(".json")).map((f) => JSON.parse(fs.readFileSync(path.join(runs, f), "utf8")));
+  assert.equal(docs.filter((d) => d.request.path === "/sse" && d.request.eventCount === 3).length, 2, "before the edit and after it");
+});
+
 test("SQL queries are messages to their database, with the query, parameters and line kept for the editor", () => {
   const sql = (at, statement, o = {}) => ({ kind: "sql", db: "time (postgresql)", statement, caller: 2, at, end: at + 1.5, callFile: "repo.py", callLine: 9, callCode: "conn.execute(q)", ...o });
   const time = rec("time", "a1", null, { method: "POST", path: "/weeks/submit" }, [

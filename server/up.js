@@ -71,8 +71,11 @@ export function recorderArgs(run) {
   else if (UWSGI.test(tokens[0])) args = tokens; // a server in C: flowtrace.py starts it with the recorder loaded in it
   else if (/^[A-Za-z_][\w.-]*$/.test(tokens[0]) && !NOT_PYTHON.has(tokens[0].toLowerCase())) args = ["-m", MODULES[tokens[0]] || tokens[0].replace(/-/g, "_"), ...tokens.slice(1)]; // uvicorn, gunicorn, flask, celery...
   else throw new Error(`"${tokens[0]}" isn't a Python program, so it can't be recorded`);
+  // uvicorn and hypercorn start their workers, and the server their reloader restarts, with multiprocessing's spawn,
+  // which the recorder follows; other reloaders (Flask's) start a plain new process, which isn't recorded
+  const spawns = args[0] === "-m" && ["uvicorn", "hypercorn"].includes(args[1]);
   const before = args.length;
-  args = args.filter((a, j) => a !== "--reload" && !(args[j - 1] === "--reload-dir") && a !== "--reload-dir");
+  if (!spawns) args = args.filter((a, j) => a !== "--reload" && !(args[j - 1] === "--reload-dir") && a !== "--reload-dir");
   if (args.length !== before) notes.push("--reload left out: it restarts the app in a new process, which isn't recorded");
   const script = args[0] === "-m" ? null : args[0];
   if (script && /(^|[\\/])manage\.py$/.test(script) && args.includes("runserver") && !args.includes("--noreload")) {
@@ -80,9 +83,10 @@ export function recorderArgs(run) {
     notes.push("--noreload added: Django's reloader runs the server in a new process, which isn't recorded");
   }
   const w = args.findIndex((a) => a === "--workers" || a === "-w");
-  // gunicorn's and uWSGI's workers are forked from a process the recorder is in, so all of them are recorded
-  const forks = UWSGI.test(args[0]) || (args[0] === "-m" && args[1] === "gunicorn");
-  if (w >= 0 && Number(args[w + 1]) > 1 && !forks) notes.push("several workers: each is a separate process, and only some may be recorded; use one while recording");
+  // gunicorn's and uWSGI's workers are forked from a process the recorder is in, and uvicorn's and hypercorn's are
+  // spawned with the recorder started in them, so all of them are recorded
+  const followed = spawns || UWSGI.test(args[0]) || (args[0] === "-m" && args[1] === "gunicorn");
+  if (w >= 0 && Number(args[w + 1]) > 1 && !followed) notes.push("several workers: each is a separate process, and only some may be recorded; use one while recording");
   return { args, env, notes };
 }
 

@@ -17,12 +17,16 @@ test("a service's run command becomes the recorder's arguments", () => {
   assert.deepEqual(recorderArgs("python3 -u app.py --port 1").args, ["app.py", "--port", "1"]);
   assert.deepEqual(recorderArgs("/opt/venv/bin/python -m myapp.worker").args, ["-m", "myapp.worker"]);
   assert.deepEqual(recorderArgs("worker.py").args, ["worker.py"]);
-  const uv = recorderArgs("uvicorn app.main:app --reload --reload-dir src --port 8000");
-  assert.deepEqual(uv.args, ["-m", "uvicorn", "app.main:app", "--port", "8000"]);
-  assert.match(uv.notes[0], /--reload left out/);
+  const uv = recorderArgs("uvicorn app.main:app --reload --reload-dir src --port 8000 --workers 4");
+  assert.deepEqual(uv, { args: ["-m", "uvicorn", "app.main:app", "--reload", "--reload-dir", "src", "--port", "8000", "--workers", "4"], env: {}, notes: [] },
+    "uvicorn's reloaded server and its workers are spawned with the recorder in them");
+  const fl = recorderArgs("flask run --reload --port 8000");
+  assert.deepEqual(fl.args, ["-m", "flask", "run", "--port", "8000"]);
+  assert.match(fl.notes[0], /--reload left out/, "Flask's reloader starts a plain new process");
   const dj = recorderArgs("python manage.py runserver 8000");
   assert.deepEqual(dj.args, ["manage.py", "runserver", "8000", "--noreload"]);
-  assert.match(recorderArgs("uvicorn app:app --workers 4").notes[0], /several workers/, "uvicorn's workers are new processes, not recorded");
+  assert.match(recorderArgs("granian --interface asgi app:app --workers 4").notes[0], /several workers/, "workers the recorder doesn't follow");
+  assert.deepEqual(recorderArgs("hypercorn app:app --workers 4").notes, [], "hypercorn's workers are spawned with the recorder in them");
   assert.deepEqual(recorderArgs("gunicorn -k gevent app:app --workers 4").notes, [], "gunicorn's workers are forked: all recorded");
   const uw = recorderArgs("uwsgi --http :8000 --wsgi-file app.py --workers 4");
   assert.deepEqual(uw, { args: ["uwsgi", "--http", ":8000", "--wsgi-file", "app.py", "--workers", "4"], env: {}, notes: [] },
@@ -228,11 +232,11 @@ test("Compose: Python services get the recorder in their container; databases an
   const api = override.services.api;
   assert.deepEqual(api.command.slice(0, 4), ["sh", "-c", 'exec "$(command -v python || command -v python3)" "$@"', "untangled"]);
   assert.deepEqual(api.command.slice(4), ["/untangled/flowtrace.py", "--requests", "--lines", "--runs", "/untangled/runs", "--service", "api", "--root", "/srv/app",
-    "--host-root", path.join(dir, "app"), "-m", "uvicorn", "main:app", "--port", "8000"]);
+    "--host-root", path.join(dir, "app"), "-m", "uvicorn", "main:app", "--reload", "--port", "8000"]);
   assert.deepEqual(api.volumes, ["/u/flowtrace.py:/untangled/flowtrace.py:ro", "/runs:/untangled/runs"]);
   assert.equal(api.environment.PYTHONUNBUFFERED, "1");
   assert.equal(api.entrypoint, undefined, "no entrypoint to replace");
-  assert.match(by.api.notes[0], /--reload left out/);
+  assert.ok(!by.api.notes.some((n) => /--reload/.test(n)), "uvicorn's reloader spawns the server with the recorder in it");
   assert.equal(by.api.hostRoot, path.join(dir, "app"), "the bind mount says where the code is here");
   assert.deepEqual(override.services.worker.command.slice(-7), ["-m", "celery", "-A", "tasks", "worker", "-c", "2"]);
   assert.deepEqual(override.services.scheduler.command.slice(-5), ["-m", "celery", "-A", "tasks", "beat"], "the image's CMD is used");

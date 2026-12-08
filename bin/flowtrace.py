@@ -3956,7 +3956,7 @@ def start_attached(o):
         service = o.get("service") or os.path.basename(os.path.realpath(root)) or "service"
         runs = o["runs"]
         os.makedirs(runs, exist_ok=True)
-        command = list(sys.argv)
+        command = o.get("command") or list(sys.argv)
 
         def save(req):
             doc = rec.to_doc(req, command)
@@ -3974,6 +3974,8 @@ def start_attached(o):
         install_celery_hooks(rec)
         install_sql_hooks(rec)
         install_redis_hooks(rec)
+        follow_spawned({"runs": os.path.abspath(runs), "service": service, "root": os.path.abspath(root), "host_root": o.get("host_root"),
+                        "lines": o.get("lines"), "max_steps": o.get("max_steps"), "max_calls": o.get("max_calls"), "log": o.get("log"), "command": command})
         threading.settrace(rec.tracer)              # threads started from now on
         if hasattr(threading, "settrace_all_threads"):
             threading.settrace_all_threads(rec.tracer)  # and every thread already running (calls they make from now on)
@@ -3986,6 +3988,34 @@ def start_attached(o):
         _ack(o.get("ack"), "attached %s %s" % (os.getpid(), root))
     except BaseException as e:
         _ack(o.get("ack"), "error %s: %s" % (type(e).__name__, e))
+
+
+def follow_spawned(o):
+    """Processes started with multiprocessing's spawn are new interpreters, which the recorder isn't in: hypercorn's
+    workers (even its default one), uvicorn's --workers and --reload, and on Windows and macOS any multiprocessing
+    child. Once the program imports multiprocessing.spawn, the command line it gives a child (python -c "from
+    multiprocessing.spawn import spawn_main; spawn_main(...)") gets a few statements in front, on the same line (a
+    Windows command line), that load this file and call start_attached with o (the parent's folder, service and
+    options), before the child runs anything else. Children it starts are followed in turn."""
+    boot = ("import importlib.util as _u, sys as _s; _p = _u.spec_from_file_location('untangled_flowtrace', %r); "
+            "_m = _u.module_from_spec(_p); _s.modules['untangled_flowtrace'] = _m; _p.loader.exec_module(_m); "
+            "_m.start_attached(%r); del _u, _s, _p, _m; " % (THIS, o))
+
+    def hook():
+        spawn = sys.modules["multiprocessing.spawn"]
+        original = spawn.get_command_line
+        if getattr(original, "_untangle", False):
+            return
+
+        def get_command_line(**kwds):
+            cmd = original(**kwds)
+            if "-c" in cmd[:-1]:  # not a frozen program, which runs itself
+                i = cmd.index("-c") + 1
+                cmd = cmd[:i] + [boot + cmd[i]] + cmd[i + 1:]
+            return cmd
+        get_command_line._untangle = True
+        spawn.get_command_line = get_command_line
+    when_imported("multiprocessing.spawn", hook)
 
 
 def watch_c_threads(rec, threads):
@@ -4281,6 +4311,9 @@ def main(argv):
     install_celery_hooks(rec)
     install_sql_hooks(rec)
     install_redis_hooks(rec)
+    if opts.requests:
+        follow_spawned({"runs": os.path.abspath(opts.runs), "service": service, "root": os.path.abspath(opts.root), "host_root": opts.host_root,
+                        "lines": opts.lines, "max_steps": opts.max_steps, "max_calls": opts.max_calls, "log": True, "command": command})
     if os.getpid() == 1:
         # The first process of a container ignores SIGTERM unless it handles it, so `docker compose stop` would wait
         # and then kill it. Exit cleanly instead (servers like uvicorn and celery put their own handler here, and
