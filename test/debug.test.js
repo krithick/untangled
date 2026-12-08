@@ -10,7 +10,7 @@ import * as D from "../public/js/debugmodel.js";
 
 const root = path.join(import.meta.dirname, "..");
 const tracer = path.join(root, "bin/flowtrace.py");
-const py = process.env.UNTANGLE_TEST_PYTHON || "python3";
+const py = process.env.UNTANGLE_TEST_PYTHON || (process.platform === "win32" ? "python" : "python3");
 const python = spawnSync(py, ["--version"]).status === 0;
 const tmp = (name) => fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), `untangle-${name}-`)));
 

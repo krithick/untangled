@@ -9,6 +9,7 @@ import { splitCommand, recorderArgs, detectServices, readConfig } from "../serve
 import { createLocalApp } from "../server/local.js";
 
 const root = path.join(import.meta.dirname, "..");
+const win = process.platform === "win32", PY3 = win ? "python" : "python3";
 const tmp = (name) => fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), `untangle-${name}-`)));
 const write = (dir, files) => { for (const [f, text] of Object.entries(files)) { fs.mkdirSync(path.dirname(path.join(dir, f)), { recursive: true }); fs.writeFileSync(path.join(dir, f), text); } };
 
@@ -131,7 +132,7 @@ test("the Recorded page lists requests and methods, and draws a request or one c
 });
 
 /* The real thing: untangled up on a copy of examples/microservices (plain Python, no packages needed). */
-const python = spawnSync("python3", ["--version"]).status === 0;
+const python = spawnSync(PY3, ["--version"]).status === 0;
 test("untangled up starts every service, records a checkout across them, and stops them all on Ctrl+C", { skip: !python && "python3 isn't installed", timeout: 60000 }, async () => {
   const dir = tmp("up");
   fs.cpSync(path.join(root, "examples/microservices/orders"), path.join(dir, "orders"), { recursive: true });
@@ -161,12 +162,17 @@ test("untangled up starts every service, records a checkout across them, and sto
     const page = await fetch(`http://localhost:${ui}/runs`);
     assert.match(await page.text(), /Requests and methods/);
   } finally {
-    up.kill("SIGINT");
+    // Windows has no Ctrl+C to send to another process: there it and the services it started are stopped, and how
+    // it stops them itself isn't checked
+    if (win) spawnSync("taskkill", ["/pid", String(up.pid), "/T", "/F"], { stdio: "ignore" });
+    else up.kill("SIGINT");
     await new Promise((r) => (up.exitCode !== null ? r() : up.on("exit", r)));
   }
-  assert.equal(up.exitCode, 0, out);
-  assert.match(out, /Stopping the services/);
-  assert.match(out, /recordings? in untangled-runs/);
+  if (!win) {
+    assert.equal(up.exitCode, 0, out);
+    assert.match(out, /Stopping the services/);
+    assert.match(out, /recordings? in untangled-runs/);
+  }
   for (const port of [pay, ord]) await assert.rejects(fetch(`http://127.0.0.1:${port}/`), "the services were stopped too");
   const files = fs.readdirSync(path.join(dir, "untangled-runs")).filter((f) => f.endsWith(".json"));
   assert.ok(files.length >= 3, "the readiness checks and the checkout, from both services");

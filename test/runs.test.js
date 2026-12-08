@@ -12,6 +12,7 @@ import { stitchRecordings, codeFlowToMermaid, gqlLabels, gqlSse } from "../publi
 import { writeStitched } from "../server/runs.js";
 
 const root = path.join(import.meta.dirname, "..");
+const PY3 = process.platform === "win32" ? "python" : "python3"; // the system's Python, for the tests that need nothing installed
 const rec = (service, span, parentSpan, request, calls, hops = [], extra = {}) => ({
   format: "untangle-code-trace", version: 2, language: "python", service, root: `/repo/${service}`, command: ["app.py"],
   trace: "t".repeat(32), span, parentSpan, request, startedAt: 1000, duration: 20, hops, calls, ...extra });
@@ -57,14 +58,19 @@ test("recordings of one trace are joined: each service's code sits under the HTT
   assert.deepEqual({ services: r.stats.services, recordings: r.stats.recordings, errors: r.stats.errors }, { services: 2, recordings: 2, errors: 1 });
 });
 
-const python = spawnSync("python3", ["--version"]).status === 0;
+const python = spawnSync(PY3, ["--version"]).status === 0;
 const freePort = () => 20000 + Math.floor(Math.random() * 12000); // below the ports Linux hands out for outgoing connections (32768 up)
 /* Ctrl+C, after the servers have finished the last request (wsgiref's request handler swallows a Ctrl+C that
-   lands while it is still closing a request), with a hard stop if one still doesn't exit, so a test can't hang. */
+   lands while it is still closing a request), with a hard stop if one still doesn't exit, so a test can't hang.
+   Windows has no Ctrl+C to send to another process (kill ends it on the spot, and not the worker processes it
+   started), so there each process is stopped with those it started. */
 const stopAll = async (procs) => {
   await new Promise((r) => setTimeout(r, 400));
   const exited = procs.map((p) => new Promise((r) => (p.exitCode !== null ? r() : p.on("exit", r))));
-  for (const p of procs) p.kill("SIGINT");
+  for (const p of procs) {
+    if (process.platform === "win32") spawnSync("taskkill", ["/pid", String(p.pid), "/T", "/F"], { stdio: "ignore" });
+    else p.kill("SIGINT");
+  }
   const timer = setTimeout(() => procs.forEach((p) => p.exitCode === null && p.kill("SIGKILL")), 8000);
   await Promise.all(exited);
   clearTimeout(timer);
@@ -74,7 +80,7 @@ const waitFor = async (url) => { for (let i = 0; i < 60; i++) { try { await fetc
 test("two real services: one checkout is followed from orders into payments, and secrets stay out", { skip: !python && "python3 isn't installed", timeout: 30000 }, async () => {
   const runs = fs.mkdtempSync(path.join(os.tmpdir(), "untangle-runs-"));
   const pay = freePort(), ord = pay + 1;
-  const start = (svc, env) => spawn("python3", [path.join(root, "bin/flowtrace.py"), "--requests", "--runs", runs, "--service", svc, "app.py"],
+  const start = (svc, env) => spawn(PY3, [path.join(root, "bin/flowtrace.py"), "--requests", "--runs", runs, "--service", svc, "app.py"],
     { cwd: path.join(root, "examples/microservices", svc), env: { ...process.env, ...env, UNTANGLE_TEST_SECRET: "s3cr3t-value" }, stdio: ["ignore", "ignore", "pipe"] });
   const procs = [start("payments", { PORT: String(pay) }), start("orders", { PORT: String(ord), PAYMENTS_URL: `http://127.0.0.1:${pay}` })];
   try {
@@ -117,7 +123,7 @@ test("two real services: one checkout is followed from orders into payments, and
 
 /* FastAPI: asyncio, httpx, asyncio.gather and a sync endpoint in the thread pool. Needs fastapi, uvicorn and httpx
    in the Python used (CI installs them; locally: pip install fastapi uvicorn httpx, or set UNTANGLE_TEST_PYTHON). */
-const py = process.env.UNTANGLE_TEST_PYTHON || "python3";
+const py = process.env.UNTANGLE_TEST_PYTHON || PY3;
 const hdrOf = (list, name) => ((list || []).find((p) => p[0].toLowerCase() === name) || [])[1];
 const hasFastapi = spawnSync(py, ["-c", "import fastapi, uvicorn, httpx"]).status === 0;
 test("FastAPI: five concurrent checkouts stay separate, each linked to its own payment", { skip: !hasFastapi && "fastapi, uvicorn and httpx aren't installed", timeout: 60000 }, async () => {
@@ -208,8 +214,8 @@ for msg in KafkaConsumer("events", group_id="audit"):
     handle(msg)
 `);
   const env = { ...process.env, PYTHONPATH: standins, UNTANGLE_TEST_BROKER: path.join(dir, "broker.jsonl") };
-  const consumer = runPy("python3", ["--requests", "--runs", runs, "--service", "audit", "consume.py"], { cwd: path.join(dir, "audit"), env });
-  const producer = runPy("python3", ["--out", path.join(dir, "run.json"), "--runs", runs, "--service", "producer", "send.py"], { cwd: path.join(dir, "producer"), env });
+  const consumer = runPy(PY3, ["--requests", "--runs", runs, "--service", "audit", "consume.py"], { cwd: path.join(dir, "audit"), env });
+  const producer = runPy(PY3, ["--out", path.join(dir, "run.json"), "--runs", runs, "--service", "producer", "send.py"], { cwd: path.join(dir, "producer"), env });
   await new Promise((r) => producer.on("exit", r));
   try { await waitForFiles(runs, (f) => f.includes("-audit-"), 1); await new Promise((r) => setTimeout(r, 300)); }
   finally { await stopAll([consumer]); } // Ctrl+C ends the second message's recording too
@@ -605,7 +611,7 @@ test("Kafka with FastAPI: each order reaches both consumer groups (aiokafka and 
 });
 
 /* The stand-ins must keep matching the real clients, or the tests above prove nothing. */
-const realPy = process.env.UNTANGLE_TEST_PYTHON || "python3";
+const realPy = process.env.UNTANGLE_TEST_PYTHON || PY3;
 const hasRealKafka = spawnSync(realPy, ["-c", "import aiokafka, kafka, confluent_kafka"]).status === 0;
 test("the Kafka stand-ins match the real aiokafka, kafka-python and confluent-kafka", { skip: !hasRealKafka && "the real Kafka clients aren't installed", timeout: 30000 }, () => {
   const probe = `
@@ -629,7 +635,7 @@ def describe():
 print(json.dumps(describe()))
 `;
   const real = JSON.parse(spawnSync(realPy, ["-c", probe], { encoding: "utf8", env: { ...process.env, PYTHONPATH: "" } }).stdout);
-  const stand = JSON.parse(spawnSync(realPy, ["-c", probe.replace("import inspect, json, sys", "import inspect, json, sys, os\nos.environ['UNTANGLE_TEST_BROKER'] = '/dev/null'")], { encoding: "utf8", env: { ...process.env, PYTHONPATH: standins } }).stdout);
+  const stand = JSON.parse(spawnSync(realPy, ["-c", probe.replace("import inspect, json, sys", "import inspect, json, sys, os\nos.environ['UNTANGLE_TEST_BROKER'] = os.devnull")], { encoding: "utf8", env: { ...process.env, PYTHONPATH: standins } }).stdout);
   assert.deepEqual(stand, real);
 });
 
@@ -770,13 +776,14 @@ test("gRPC recordings are labelled by method and status, and a non-OK status cou
 });
 
 /* ---- Celery ----
-   The example shop's real tasks (examples/compose/app/tasks.py) on a real prefork worker, with a folder as the
-   queue (no Redis). Skipped when celery isn't installed in the Python used (CI installs it). */
+   The example shop's real tasks (examples/compose/app/tasks.py) on a real prefork worker (threads on Windows, where
+   prefork doesn't run), with a folder as the queue (no Redis). Skipped when celery isn't installed in the Python
+   used (CI installs it). */
 const hasCelery = spawnSync(py, ["-c", "import celery"]).status === 0;
 test("Celery: each task sent is followed into the worker process that ran it, failures included", { skip: !hasCelery && "celery isn't installed", timeout: 60000 }, async () => {
   const runs = fs.mkdtempSync(path.join(os.tmpdir(), "untangle-celery-"));
   const env = { ...process.env, CELERY_BROKER_URL: "filesystem://", CELERY_QUEUE_DIR: path.join(runs, "queue") };
-  const worker = runPy(py, ["--requests", "--runs", runs, "--service", "worker", "-m", "celery", "-A", "tasks", "worker", "-P", "prefork", "-c", "2", "--loglevel=info"],
+  const worker = runPy(py, ["--requests", "--runs", runs, "--service", "worker", "-m", "celery", "-A", "tasks", "worker", "-P", process.platform === "win32" ? "threads" : "prefork", "-c", "2", "--loglevel=info"],
     { cwd: path.join(root, "examples/compose/app"), env, stdio: ["ignore", "pipe", "pipe"] });
   let log = "";
   worker.stdout.on("data", (d) => { log += d; }); worker.stderr.on("data", (d) => { log += d; });

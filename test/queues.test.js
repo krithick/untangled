@@ -15,7 +15,7 @@ import { stitchRecordings } from "../public/js/trace.js";
 const root = path.join(import.meta.dirname, "..");
 const dir = path.join(root, "test/queues");
 const flowtrace = path.join(root, "bin/flowtrace.py");
-const py = process.env.UNTANGLE_TEST_PYTHON || "python3";
+const py = process.env.UNTANGLE_TEST_PYTHON || (process.platform === "win32" ? "python" : "python3");
 const canImport = (modules) => spawnSync(py, ["-c", `import ${modules}`]).status === 0;
 const listening = (port) => spawnSync(py, ["-c", `import socket; socket.create_connection(("127.0.0.1", ${port}), 1)`]).status === 0;
 const redisUp = listening(6379), rabbitUp = listening(5672), natsUp = listening(4222);
@@ -46,7 +46,8 @@ const exited = (p) => p.exitCode !== null || p.signalCode !== null;
 const stop = async (p) => {
   if (exited(p)) return;
   const done = new Promise((r) => p.on("exit", r));
-  p.kill("SIGINT");
+  if (process.platform === "win32") spawnSync("taskkill", ["/pid", String(p.pid), "/T", "/F"], { stdio: "ignore" }); // no Ctrl+C to send there
+  else p.kill("SIGINT");
   const timer = setTimeout(() => !exited(p) && p.kill("SIGKILL"), 8000);
   await done;
   clearTimeout(timer);

@@ -165,11 +165,12 @@ test("a recorded run goes through the same upload path as service traces", () =>
   assert.match(traceToMermaid(text).source, /app_py->>app_py: go\(\)/);
 });
 
-const python = spawnSync("python3", ["--version"]).status === 0;
+const PY3 = process.platform === "win32" ? "python" : "python3";
+const python = spawnSync(PY3, ["--version"]).status === 0;
 test("untangled run records the example shop: loops, caught exceptions and a retry", { skip: !python && "python3 isn't installed" }, () => {
   const out = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "untangle-run-")), "run.json");
   const root = path.join(import.meta.dirname, "..");
-  const r = spawnSync("python3", [path.join(root, "bin/flowtrace.py"), "--out", out, "--root", root, path.join(root, "examples/codeflow/shop.py")], { encoding: "utf8" });
+  const r = spawnSync(PY3, [path.join(root, "bin/flowtrace.py"), "--out", out, "--root", root, path.join(root, "examples/codeflow/shop.py")], { encoding: "utf8" });
   assert.equal(r.status, 0, r.stderr);
   assert.match(r.stdout, /order placed/, "the program ran normally");
   const doc = JSON.parse(fs.readFileSync(out, "utf8"));
@@ -189,7 +190,7 @@ test("untangled run -m: a module run (here unittest) records the code it calls i
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "untangle-m-"));
   fs.writeFileSync(path.join(dir, "calc.py"), "def total(xs):\n    return sum(price(x) for x in xs)\n\ndef price(x):\n    return x * 2\n");
   fs.writeFileSync(path.join(dir, "test_calc.py"), "import unittest\nfrom calc import total\n\nclass TestCalc(unittest.TestCase):\n    def test_total(self):\n        self.assertEqual(total([1, 2]), 6)\n");
-  const r = spawnSync("python3", [path.join(import.meta.dirname, "..", "bin/flowtrace.py"), "--out", "run.json", "-m", "unittest", "test_calc"], { cwd: dir, encoding: "utf8" });
+  const r = spawnSync(PY3, [path.join(import.meta.dirname, "..", "bin/flowtrace.py"), "--out", "run.json", "-m", "unittest", "test_calc"], { cwd: dir, encoding: "utf8" });
   assert.equal(r.status, 0, r.stderr);
   const { source } = codeFlowToMermaid(JSON.parse(fs.readFileSync(path.join(dir, "run.json"), "utf8")));
   assert.match(source, /participant unittest\n\s+participant TestCalc\n\s+participant calc/);

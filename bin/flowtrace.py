@@ -363,7 +363,7 @@ class Recorder:
         if modules is None:
             return None
         module = module_name(frame)
-        if module == "__main__":  # the script itself: named after its file (jobs.py: jobs)
+        if module in ("__main__", "__mp_main__"):  # the script itself (in a spawned child too): named after its file (jobs.py: jobs)
             module = os.path.splitext(os.path.basename(code.co_filename))[0] or module
         if None not in modules and module not in modules:
             return None
@@ -5253,10 +5253,13 @@ def follow_spawned(o):
     child. Once the program imports multiprocessing.spawn, the command line it gives a child (python -c "from
     multiprocessing.spawn import spawn_main; spawn_main(...)") gets a few statements in front, on the same line (a
     Windows command line), that load this file and call start_attached with o (the parent's folder, service and
-    options), before the child runs anything else. Children it starts are followed in turn."""
-    boot = ("import importlib.util as _u, sys as _s; _p = _u.spec_from_file_location('untangled_flowtrace', %r); "
+    options), before the child runs anything else. Children it starts are followed in turn. The path and o go in
+    as hex: Windows' spawn puts each argument in double quotes, so the statements must hold none, and repr() of a
+    path or option with a ' in it would."""
+    hexed = lambda text: "bytes.fromhex('%s').decode()" % text.encode("utf-8").hex()
+    boot = ("import importlib.util as _u, sys as _s, json as _j; _p = _u.spec_from_file_location('untangled_flowtrace', %s); "
             "_m = _u.module_from_spec(_p); _s.modules['untangled_flowtrace'] = _m; _p.loader.exec_module(_m); "
-            "_m.start_attached(%r); del _u, _s, _p, _m; " % (THIS, o))
+            "_m.start_attached(_j.loads(%s)); del _u, _s, _j, _p, _m; " % (hexed(THIS), hexed(json.dumps(o))))
 
     def hook():
         spawn = sys.modules["multiprocessing.spawn"]
@@ -5443,7 +5446,7 @@ def attach_one(what, pid, opts):
     else:
         call = "stop_attached"
     script = os.path.join(tmp, "untangled_attach.py")
-    with open(script, "w") as f:
+    with open(script, "w", encoding="utf-8") as f:
         f.write("import importlib.util, sys\n"
                 "m = sys.modules.get('untangled_flowtrace')\n"
                 "if m is None or (%r == 'start_attached' and getattr(m, 'ATTACHED', None) is None):  # this version of the recorder\n"
