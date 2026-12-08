@@ -154,6 +154,11 @@ _var_repr.maxstring, _var_repr.maxother, _var_repr.maxlist, _var_repr.maxdict, _
 MISSING = object()
 
 
+# "at 0x7f..." of a default repr; on Windows the address is upper case and 16 digits, long enough for reprlib to cut
+# the middle out ("<__main__.Inventor...0x0000029C7DB739B0>")
+DEFAULT_REPR = re.compile(r"(\bat |\.\.\.)0x[0-9a-fA-F]{4,}")
+
+
 def short(value):
     """A short, safe repr: objects with a broken __repr__ don't stop the recording, and the default
     "<module.Thing object at 0x7f...>" becomes just "<Thing>"."""
@@ -163,7 +168,7 @@ def short(value):
         text = _repr.repr(value)
     except Exception:
         text = "<%s>" % type(value).__name__
-    if re.search(r"\bat 0x[0-9a-f]{4,}", text):
+    if DEFAULT_REPR.search(text):
         text = "<%s>" % type(value).__name__
     return text if len(text) <= 60 else text[:57] + "..."
 
@@ -176,7 +181,7 @@ def var_text(value):
         text = _var_repr.repr(value)
     except Exception:
         text = "<%s>" % type(value).__name__
-    if re.search(r"\bat 0x[0-9a-f]{4,}", text):
+    if DEFAULT_REPR.search(text):
         text = "<%s>" % type(value).__name__
     return text if len(text) <= 300 else text[:297] + "..."
 

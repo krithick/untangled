@@ -16,7 +16,7 @@ async def sse():
     """Three events and the end of the stream."""
     async def events():
         for i in range(2):
-            await asyncio.sleep(0.01)
+            await asyncio.sleep(0.03)
             yield 'data: {"n": %d, "token": "%s"}\n\n' % (i, TOKEN)
         yield "event: done\ndata: [DONE]\n\n"
     return StreamingResponse(events(), media_type="text/event-stream")

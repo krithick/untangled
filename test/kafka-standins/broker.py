@@ -4,10 +4,15 @@ load these instead of the real clients. Messages (with their headers) go into a 
 UNTANGLE_TEST_BROKER, so a producer and its consumers can be separate processes, as with real Kafka.
 Each consumer group reads every message from the start, keeping its own offset."""
 import base64
-import fcntl
+import contextlib
 import json
 import os
 import time
+
+try:
+    import fcntl
+except ImportError:  # Windows
+    fcntl = None
 
 
 def _path():
@@ -27,15 +32,37 @@ def _dec(s):
 def append(topic, value, key, headers):
     """Writes one message; returns its offset."""
     pairs = list(headers.items()) if isinstance(headers, dict) else list(headers or [])
-    with open(_path(), "a+") as f:
-        fcntl.flock(f, fcntl.LOCK_EX)
+    with open(_path(), "a+") as f, _locked(f):
         f.seek(0)
         offset = sum(1 for line in f if json.loads(line)["topic"] == topic)
         f.write(json.dumps({"topic": topic, "offset": offset, "value": _enc(value), "key": _enc(key),
                             "headers": [[k, _enc(v)] for k, v in pairs], "ts": int(time.time() * 1000)}) + "\n")
         f.flush()
-        fcntl.flock(f, fcntl.LOCK_UN)
     return offset
+
+
+@contextlib.contextmanager
+def _locked(f):
+    """One writer at a time: flock, or on Windows (no fcntl, and its byte locks would stop readers too) a lock file."""
+    if fcntl is not None:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(f, fcntl.LOCK_UN)
+        return
+    lock = _path() + ".lock"
+    while True:
+        try:
+            fd = os.open(lock, os.O_CREAT | os.O_EXCL)
+            break
+        except FileExistsError:
+            time.sleep(0.005)
+    try:
+        yield
+    finally:
+        os.close(fd)
+        os.remove(lock)
 
 
 class Reader:

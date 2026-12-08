@@ -51,7 +51,7 @@ def aiohttp_main(port):
         await resp.prepare(request)
         i = 0
         while count is None or i < count:
-            await asyncio.sleep(0.01)
+            await asyncio.sleep(0.03)
             await resp.write(("data: %s\n\n" % json.dumps(tick(i))).encode())
             i += 1
         await resp.write_eof()
@@ -98,7 +98,7 @@ def tornado_main(port):
             self.set_header("Cache-Control", "no-cache")
             i = 0
             while self.count is None or i < self.count:
-                await asyncio.sleep(0.01)
+                await asyncio.sleep(0.03)
                 self.write("data: %s\n\n" % json.dumps(tick(i)))
                 await self.flush()
                 i += 1
@@ -143,7 +143,7 @@ def sanic_app():
         resp = await request.respond(content_type="text/event-stream", headers={"Cache-Control": "no-cache"})
         i = 0
         while count is None or i < count:
-            await asyncio.sleep(0.01)
+            await asyncio.sleep(0.03)
             await resp.send("data: %s\n\n" % json.dumps(tick(i)))
             i += 1
         await resp.eof()

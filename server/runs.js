@@ -75,8 +75,9 @@ function relFile(docs, served = null) {
   const roots = [...new Set(docs.map((d) => d.root).filter(Boolean))];
   const inServed = served && roots.every((r) => r === served || r.startsWith(served + path.sep));
   if (inServed) return (d, f) => (f && d.root ? [path.relative(served, d.root).split(path.sep).join("/"), f].filter(Boolean).join("/") : f);
-  let base = roots.length ? roots[0].split(path.sep) : [];
-  for (const r of roots.slice(1)) { const s = r.split(path.sep); let i = 0; while (i < base.length && base[i] === s[i]) i++; base = base.slice(0, i); }
+  const parts = (r) => r.split(path.sep === "\\" ? /[\\/]/ : "/"); // on Windows either: a recording made in a Linux container has / in its root
+  let base = roots.length ? parts(roots[0]) : [];
+  for (const r of roots.slice(1)) { const s = parts(r); let i = 0; while (i < base.length && base[i] === s[i]) i++; base = base.slice(0, i); }
   const baseDir = base.join(path.sep);
   return (d, f) => { if (!f || !d.root) return f; const pre = path.relative(baseDir, d.root).split(path.sep).join("/"); return pre ? `${pre}/${f}` : f; };
 }

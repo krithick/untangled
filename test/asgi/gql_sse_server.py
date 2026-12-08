@@ -32,7 +32,7 @@ def make_tick(i):
 @subscription.source("ticks")
 async def ticks(obj, info, count):
     for i in range(count):
-        await asyncio.sleep(0.01)
+        await asyncio.sleep(0.03)
         yield make_tick(i)
 
 

@@ -53,6 +53,13 @@ export function splitCommand(cmd) {
   return { tokens, env };
 }
 
+/** One argument for a Windows command line, quoted when it has to be (spaces, cmd.exe's special characters), with
+    quotes and the backslashes before them escaped as programs read them back. */
+export function winQuote(arg) {
+  if (arg !== "" && !/[\s"&|<>^()]/.test(arg)) return arg;
+  return `"${arg.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\+)$/, "$1$1")}"`;
+}
+
 /** A service's "run" command → the recorder's arguments (script.py args, or -m module args), with notes about
     what was changed: --reload is dropped (it restarts in a new process the recorder doesn't follow). */
 // Console scripts whose module has another name.
@@ -204,7 +211,10 @@ export function startServices(root, cfg, { runs, only, lines: recordLines = true
       python = tokens[0];
       st.recorded = false;
       st.notes = ["not recorded: started as it is"];
-      child = spawn(tokens[0], tokens.slice(1), { cwd: dir, env: { ...process.env, ...env, ...(s.env || {}) }, stdio: ["ignore", "pipe", "pipe"], shell: process.platform === "win32" });
+      const opts = { cwd: dir, env: { ...process.env, ...env, ...(s.env || {}) }, stdio: ["ignore", "pipe", "pipe"] };
+      // On Windows through cmd.exe (npm, yarn and the like are .cmd files), as one command line: given separately,
+      // the arguments would reach it unquoted, and a path with a space in it ("C:\Program Files\...") would break
+      child = process.platform === "win32" ? spawn(tokens.map(winQuote).join(" "), [], { ...opts, shell: true }) : spawn(tokens[0], tokens.slice(1), opts);
     }
     for (const n of st.notes) log(tag + "note: " + n);
     st.child = child;

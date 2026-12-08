@@ -35,7 +35,7 @@ class Subscription:
     @strawberry.subscription
     async def ticks(self, count: int) -> AsyncGenerator[Tick, None]:
         for i in range(count):
-            await asyncio.sleep(0.01)
+            await asyncio.sleep(0.03)
             yield make_tick(i)
 
     @strawberry.subscription

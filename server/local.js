@@ -13,6 +13,9 @@ import { createRequire } from "node:module";
 import { detectKind } from "./app.js";
 import { findMermaidBlocks, replaceBlock, blockHash, withPlaceholders } from "./markdown.js";
 import { listHits, listMethods, methodCalls, writeDiagram, loadRecordings } from "./runs.js";
+// On Windows the native one, which also turns 8.3 short names (C:\Users\RUNNER~1) into the long ones, as Python's
+// os.path.realpath does: recordings hold those, and are compared with the folders here.
+const realpath = process.platform === "win32" ? fs.realpathSync.native : fs.realpathSync;
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC = path.join(here, "..", "public");
@@ -80,7 +83,7 @@ export function listDiagramFiles(root, skip = []) {
 /* root: the folder. runs: the recordings folder (default <root>/untangled-runs), browsed on /runs.
    services: when started by `untangled up`, a function giving the services' status. */
 export function createLocalApp({ root, runs, services = null }) {
-  root = fs.realpathSync(path.resolve(root));
+  root = realpath(path.resolve(root));
   runs = path.resolve(root, runs || "untangled-runs");
   const app = express();
   app.disable("x-powered-by");
@@ -107,10 +110,10 @@ export function createLocalApp({ root, runs, services = null }) {
     // A link inside the folder must not lead outside it.
     let dir = path.dirname(full);
     while (!fs.existsSync(dir)) dir = path.dirname(dir);
-    const realDir = fs.realpathSync(dir);
+    const realDir = realpath(dir);
     if (realDir !== root && !realDir.startsWith(root + path.sep)) fail(400, "That file is outside this folder.");
     if (fs.existsSync(full)) {
-      const real = fs.realpathSync(full);
+      const real = realpath(full);
       if (!real.startsWith(root + path.sep)) fail(400, "That file is outside this folder.");
       if (!fs.statSync(real).isFile()) fail(400, "That isn't a file.");
     } else if (mustExist) fail(404, "That file doesn't exist any more. It may have been moved or deleted.");

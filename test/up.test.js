@@ -5,13 +5,21 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { spawn, spawnSync } from "node:child_process";
-import { splitCommand, recorderArgs, detectServices, readConfig } from "../server/up.js";
+import { splitCommand, recorderArgs, detectServices, readConfig, winQuote } from "../server/up.js";
 import { createLocalApp } from "../server/local.js";
 
 const root = path.join(import.meta.dirname, "..");
 const win = process.platform === "win32", PY3 = win ? "python" : "python3";
 const tmp = (name) => fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), `untangle-${name}-`)));
 const write = (dir, files) => { for (const [f, text] of Object.entries(files)) { fs.mkdirSync(path.dirname(path.join(dir, f)), { recursive: true }); fs.writeFileSync(path.join(dir, f), text); } };
+
+test("on Windows, a service that isn't Python gets one command line, each argument quoted as programs read it back", () => {
+  const line = (tokens) => tokens.map(winQuote).join(" ");
+  assert.equal(line(["C:\\Program Files\\nodejs\\node.exe", "-e", "setInterval(()=>{},1000);console.log('up')"]),
+    `"C:\\Program Files\\nodejs\\node.exe" -e "setInterval(()=>{},1000);console.log('up')"`);
+  assert.equal(line(["npm", "run", "dev"]), "npm run dev", "nothing to quote");
+  assert.equal(line(["echo", 'say "hi"', "", "a&b", "C:\\dir with space\\"]), 'echo "say \\"hi\\"" "" "a&b" "C:\\dir with space\\\\"');
+});
 
 test("a service's run command becomes the recorder's arguments", () => {
   assert.deepEqual(splitCommand(`PORT=8001 DEBUG="a b" python app.py --name 'x y'`), { tokens: ["python", "app.py", "--name", "x y"], env: { PORT: "8001", DEBUG: "a b" } });

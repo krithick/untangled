@@ -44,7 +44,7 @@ def process_batch(batch):
 
 
 async def poll_feed(page):
-    await asyncio.sleep(0.01)
+    await asyncio.sleep(0.05)  # (asyncio on Windows runs a timer up to 15.6 ms early)
     return page * 10
 
 

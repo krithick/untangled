@@ -12,7 +12,8 @@ import { stitchRecordings, codeFlowToMermaid, gqlLabels, gqlSse } from "../publi
 import { writeStitched } from "../server/runs.js";
 
 const root = path.join(import.meta.dirname, "..");
-const PY3 = process.platform === "win32" ? "python" : "python3"; // the system's Python, for the tests that need nothing installed
+const win = process.platform === "win32";
+const PY3 = win ? "python" : "python3"; // the system's Python, for the tests that need nothing installed
 const rec = (service, span, parentSpan, request, calls, hops = [], extra = {}) => ({
   format: "untangle-code-trace", version: 2, language: "python", service, root: `/repo/${service}`, command: ["app.py"],
   trace: "t".repeat(32), span, parentSpan, request, startedAt: 1000, duration: 20, hops, calls, ...extra });
@@ -397,7 +398,7 @@ test("Server-sent event clients: httpx, httpx-sse, requests, sseclient and aioht
     "every client: how many events it read, and whether the server ended the stream or the program stopped reading");
   for (const h of hops.filter((x) => x.path === "/sse")) {
     assert.deepEqual(h.events.map((e) => e.m), ['{"n": 0, "token": "<hidden>"}', '{"n": 1, "token": "<hidden>"}', '{"event": "done", "data": "[DONE]"}'], `line ${h.callLine}`);
-    assert.ok(h.events[1].t - h.events[0].t >= 5, "each when it was read (the server waits 10 ms between them)");
+    assert.ok(h.events[1].t - h.events[0].t >= 5, "each when it was read (the server waits 30 ms between them)");
     assert.ok(h.headersMs < h.end - h.at && h.end >= h.events[2].t, "the call lasts until the stream ended");
   }
   assert.deepEqual(hops[1].events.map((e) => e.m), [0, 1, 2].map((n) => `{"id": "${n}", "event": "tick", "data": {"n": ${n}}}`));
@@ -458,7 +459,7 @@ print(f.hide_secrets({"query": 'mutation { login(user: "ann", password: "pw1") {
 class C:
     def __repr__(self): return "C(n=1, token='x')"
 print(f.SafeRepr().repr(C()))`], { cwd: root, encoding: "utf8" });
-  assert.equal(unit.stdout, 'mutation { login(user: "ann", password: "<hidden>") { token } }\nC(n=1, token=\'<hidden>\')\n', unit.stderr);
+  assert.equal(unit.stdout.replace(/\r\n/g, "\n"), 'mutation { login(user: "ann", password: "<hidden>") { token } }\nC(n=1, token=\'<hidden>\')\n', unit.stderr);
 });
 
 const hasGqlSse = hasFastapi && spawnSync(py, ["-c", "import ariadne.contrib.sse, requests, httpx_sse, sseclient"]).status === 0;
@@ -483,7 +484,7 @@ test("GraphQL subscriptions over server-sent events: Ariadne served, read with h
   assert.deepEqual(docs.map((d) => d.request.eventCount).sort(), [2, 3, 4]);
   const ticks = served("OnTicks");
   assert.deepEqual(ticks.events.map((e) => JSON.parse(e.m).event), ["next", "next", "next", "complete"]);
-  assert.ok(ticks.events[1].t - ticks.events[0].t >= 5, "each when it went out (the resolver waits 10 ms between ticks)");
+  assert.ok(ticks.events[1].t - ticks.events[0].t >= 5, "each when it went out (the resolver waits 30 ms between ticks)");
   assert.equal(served("forever").disconnected, true, "the client stopped reading the endless one");
   // labels, for the client's events and the server's
   for (const h of app.hops) assert.ok(gqlSse(h.requestBody, h.events, h.path), `line ${h.callLine} is GraphQL`);
@@ -566,7 +567,7 @@ for chunk in (b'---\r\ncontent-type: application/json\r\n\r\n{"data":{"a":1},"ha
 print(json.dumps([hop["eventCount"], hop["multipart"], [e["m"] for e in hop["events"]]]))
 print(f.hide_in_text('{"x":{"token":"s"},"credentials":{"user":"u","p":[1,"}"]},"n":1}'))
 print(f._var_repr.repr(b'{"payload":{"token":"s"}}'), f._var_repr.repr(bytearray(b"a=1&password=s")))`], { cwd: root, encoding: "utf8" });
-  assert.equal(unit.stdout, '[2, true, ["{\\"data\\": {\\"a\\": 1}, \\"hasNext\\": true}", "{\\"incremental\\": [{\\"data\\": {\\"token\\": \\"<hidden>\\"}}], \\"hasNext\\": false}"]]\n'
+  assert.equal(unit.stdout.replace(/\r\n/g, "\n"), '[2, true, ["{\\"data\\": {\\"a\\": 1}, \\"hasNext\\": true}", "{\\"incremental\\": [{\\"data\\": {\\"token\\": \\"<hidden>\\"}}], \\"hasNext\\": false}"]]\n'
     + '{"x":{"token":"<hidden>"},"credentials":"<hidden>","n":1}\n'
     + "b'{\"payload\":{\"token\":\"<hidden>\"}}' bytearray(b'a=1&password=<hidden>')\n", unit.stderr);
 });
@@ -863,7 +864,8 @@ const wsgiServers = { // how each is started (after flowtrace.py's own arguments
     python: evPy, ready: "Listening at:", together: 4, green: true,
     args: (kind, port) => ["-m", "gunicorn", "-k", "eventlet", "-w", "2", "-b", `127.0.0.1:${port}`, "serve:application"] },
   // granian calls the app from threads Rust starts (followed from Python 3.12, sys.monitoring), and sends a streamed body from another
-  granian: { title: ", under granian", skip: !(hasGranian && py312) && "granian isn't installed, or Python is older than 3.12", ready: "Started worker-2", together: 4,
+  // (on Windows granian runs one worker, whatever --workers says)
+  granian: { title: ", under granian", skip: !(hasGranian && py312) && "granian isn't installed, or Python is older than 3.12", ready: win ? "Started worker-1" : "Started worker-2", together: 4,
     args: (kind, port) => ["-m", "granian", "--interface", "wsgi", "--workers", "2", "--host", "127.0.0.1", "--port", String(port), "serve:application"] },
   waitress: { title: ", under waitress", skip: !canImport(py, "waitress") && "waitress isn't installed", ready: "Serving on", together: 4,
     args: (kind, port) => ["-m", "waitress", "--listen", `127.0.0.1:${port}`, "serve:application"] },
@@ -931,7 +933,7 @@ const serverChecks = async (o) => {
     // server-sent events: each as it went out, among the code that made it; and a client that went away
     const ev = docs.find((x) => x.request.path === "/events").request, gone = docs.find((x) => x.request.path === "/events/forever").request;
     assert.deepEqual(ev.events.map((e) => e.m), [0, 1, 2].map((n) => `{"n": ${n}, "token": "<hidden>"}`), `${kind}: each event, the token hidden`);
-    assert.ok(ev.eventCount === 3 && ev.events[2].t - ev.events[0].t >= 10, `${kind}: with when it went out (10 ms apart)`);
+    assert.ok(ev.eventCount === 3 && ev.events[2].t - ev.events[0].t >= 10, `${kind}: with when it went out (30 ms apart)`);
     assert.equal(gone.disconnected, true, `${kind}: the client went away`);
     assert.ok(gone.eventCount >= 2 && gone.eventCount === gone.events.length, `${kind}: the events sent before it did (not the one whose write failed)`);
     assert.doesNotMatch(JSON.stringify(docs), /tk-909/);
@@ -971,7 +973,7 @@ const ownServers = [ // the service, how it's started, the line it prints once i
 ];
 for (const [kind, args, ready, app, needs, title = ""] of ownServers) {
   test(`${kind}${title}: the request's headers and body, the response's status, headers and body, server-sent events as they went out, and its calls out`,
-    { skip: !canImport(py, needs) && `${needs} isn't installed`, timeout: 30000 },
+    { skip: (kind === "sanic" && win && "Sanic 25.12's command line imports grp, which Windows doesn't have") || (!canImport(py, needs) && `${needs} isn't installed`), timeout: 30000 },
     () => serverChecks({ kind, python: py, cwd: path.join(root, "test/servers"), env: {}, args, ready, together: 4, green: true, app }));
 }
 
@@ -995,7 +997,7 @@ const asgiWorkers = [ // name, how it's started after flowtrace.py's arguments, 
   ["hypercorn --workers 2", (port) => ["-m", "hypercorn", "-b", `127.0.0.1:${port}`, "--workers", "2", "sse:app"], 2, "Running on", "hypercorn"],
   ["uvicorn --workers 2", (port) => ["-m", "uvicorn", "sse:app", "--host", "127.0.0.1", "--port", String(port), "--workers", "2"], 2, "Application startup complete", "uvicorn"],
   // the receive and send these two hand the app aren't Python functions (Rust; a functools.partial): the app gets Python ones around them
-  ["granian --workers 2", (port) => ["-m", "granian", "--interface", "asgi", "--workers", "2", "--host", "127.0.0.1", "--port", String(port), "sse:app"], 0, "Started worker-2", "granian"],
+  ["granian --workers 2", (port) => ["-m", "granian", "--interface", "asgi", "--workers", "2", "--host", "127.0.0.1", "--port", String(port), "sse:app"], 0, win ? "Started worker-1" : "Started worker-2", "granian"], // one on Windows
   ["daphne", (port) => ["-m", "daphne", "-b", "127.0.0.1", "-p", String(port), "sse:app"], 0, "Listening on TCP address", "daphne"],
   ["gunicorn's uvicorn worker", (port) => ["-m", "gunicorn", "-k", "uvicorn_worker.UvicornWorker", "-w", "2", "--graceful-timeout", "1", "-b", `127.0.0.1:${port}`, "sse:app"], 0, "Booting worker", "uvicorn_worker"],
 ];
@@ -1032,22 +1034,28 @@ test("ASGI reload (uvicorn --reload): the server the reloader starts again after
   const port = freePort(), base = `http://127.0.0.1:${port}`;
   const server = runPy(py, ["--requests", "--runs", runs, "--service", "feed", "-m", "uvicorn", "sse:app", "--host", "127.0.0.1", "--port", String(port), "--reload"],
     { cwd: dir, stdio: ["ignore", "pipe", "pipe"] });
+  let log = "";
+  server.stdout.on("data", (d) => { log += d; }); server.stderr.on("data", (d) => { log += d; });
+  const started = (n) => (log.match(/Application startup complete/g) || []).length >= n;
+  const until = async (ok, what) => { for (let i = 0; i < 200 && !ok(); i++) await new Promise((r) => setTimeout(r, 100)); if (!ok()) throw new Error(`${what}: ${log.slice(-400)}`); };
   try {
-    await waitForLine(server, "Application startup complete");
+    await until(() => started(1), "the server didn't start");
     const before = spawnedBy(server.pid);
     await (await fetch(`${base}/sse`)).text();
-    const reloading = waitForLine(server, "Reloading");
     fs.appendFileSync(path.join(dir, "sse.py"), "\n# edited\n");
-    await reloading;
+    await until(() => started(2), "the server wasn't started again"); // (on Windows, with the recorder in it, that takes a while)
     if (before) { // until the server it started again has replaced the first one
       for (let i = 0; i < 100; i++) {
         const now = spawnedBy(server.pid);
         if (now.length === 1 && now[0].pid !== before[0].pid) { assert.ok(now[0].recorded, "the new server process started the recorder"); break; }
         await new Promise((r) => setTimeout(r, 100));
       }
-    } else await new Promise((r) => setTimeout(r, 2000));
-    await waitForLine(server, "Application startup complete");
-    assert.match(await (await fetch(`${base}/sse`)).text(), /data: \[DONE\]/);
+    }
+    let text;
+    for (let i = 0; i < 30 && text === undefined; i++) { // the new server takes the listening socket over
+      try { text = await (await fetch(`${base}/sse`)).text(); } catch { await new Promise((r) => setTimeout(r, 100)); }
+    }
+    assert.match(text, /data: \[DONE\]/);
     await waitForFiles(runs, (f) => f.endsWith(".json"), 2);
   } finally { await stopAll([server]); }
   const docs = fs.readdirSync(runs).filter((f) => f.endsWith(".json")).map((f) => JSON.parse(fs.readFileSync(path.join(runs, f), "utf8")));

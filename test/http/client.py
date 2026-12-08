@@ -41,7 +41,7 @@ async def geocode(city):
 
 def offline():
     try:
-        requests.get("http://localhost:9/v1/down", timeout=2)
+        requests.get("http://localhost:9/v1/down", timeout=10)  # (Windows takes about 2 s per address to give up on a closed port)
     except requests.ConnectionError:
         return "down"
 

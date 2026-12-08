@@ -255,7 +255,7 @@ test("background work: each APScheduler job run, and each call of an --entry fun
     "the error of a call that raised, from inside a list comprehension");
   const feeds = byPath("jobs:poll_feed").sort((a, b) => a.startedAt - b.startedAt);
   assert.deepEqual(feeds.map((d) => d.calls[0].returns), ["10", "20"], "an async --entry function ends when it returns, not at its first await");
-  assert.ok(feeds.every((d) => d.duration >= 9), "its recording lasts through the await");
+  assert.ok(feeds.every((d) => d.duration >= 30), "its recording lasts through the await (of 50 ms)");
 
   const all = stitchRecordings(docs), src = (t) => all.find((x) => x.source.includes(`title ${t}`)).source;
   assert.match(src("Job sync_inventory"), /actor Scheduler[\s\S]*Scheduler->>jobs: run job sync_inventory \(date\)\n\s+jobs->>jobs__jobs_py: sync_inventory\(\)/);

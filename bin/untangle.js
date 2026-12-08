@@ -10,6 +10,9 @@ import fs from "node:fs";
 import path from "node:path";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
+// On Windows the native one, which also turns 8.3 short names (C:\Users\RUNNER~1) into the long ones, as Python's
+// os.path.realpath does: recordings hold those, and are compared with the folders here.
+const realpath = process.platform === "win32" ? fs.realpathSync.native : fs.realpathSync;
 
 const major = Number(process.versions.node.split(".")[0]);
 if (major < 20) { console.error(`Untangle needs Node.js 20 or newer. You have ${process.versions.node}.`); process.exit(1); }
@@ -96,7 +99,7 @@ Examples:
     process.exit(rest.length ? 0 : 1);
   }
   const cp = await import("node:child_process");
-  const root = fs.realpathSync(process.cwd());
+  const root = realpath(process.cwd());
   let file = rest[0];
   if (!/\.json$/i.test(file)) {
     await checkTarget("debug", rest);
@@ -156,7 +159,7 @@ Needs Python 3.14 or newer in the program (it uses sys.remote_exec). Run it as t
     process.exit(opts.pids.length || opts["--container"] ? 0 : 1);
   }
   const cp = await import("node:child_process");
-  const root = fs.realpathSync(process.cwd());
+  const root = realpath(process.cwd());
   const tracer = TRACER;
   const runs = path.resolve(opts["--runs"] || "untangled-runs");
   fs.mkdirSync(runs, { recursive: true });
@@ -350,7 +353,7 @@ To record or skip particular services: { "compose": { "record": ["name"], "skip"
   const { readConfig, detectServices, writeConfig, startServices, recorderArgs, findPython, CONFIG } = await import("../server/up.js");
   const dryRun = has("--dry-run"), noOpen2 = has("--no-open"), only = take("--only"), port = Number(take("--port")) || 4747;
   const composeFile = take("--compose-file");
-  const root = fs.realpathSync(path.resolve(rest[0] || "."));
+  const root = realpath(path.resolve(rest[0] || "."));
   const useCompose = has("--compose") || !!composeFile, useLocal = has("--local"), noLines = has("--no-lines");
   let cfg;
   try { cfg = readConfig(root); } catch (e) { console.error(e.message); process.exit(1); }
