@@ -69,7 +69,8 @@ const stopAll = async (procs) => {
   await new Promise((r) => setTimeout(r, 400));
   const exited = procs.map((p) => new Promise((r) => (p.exitCode !== null ? r() : p.on("exit", r))));
   for (const p of procs) {
-    if (process.platform === "win32") spawnSync("taskkill", ["/pid", String(p.pid), "/T", "/F"], { stdio: "ignore" });
+    if (p.exitCode !== null || p.signalCode !== null) continue; // (its pid may belong to another process by now)
+    if (win) spawnSync("taskkill", ["/pid", String(p.pid), "/T", "/F"], { stdio: "ignore" });
     else p.kill("SIGINT");
   }
   const timer = setTimeout(() => procs.forEach((p) => p.exitCode === null && p.kill("SIGKILL")), 8000);
@@ -1038,10 +1039,13 @@ test("ASGI reload (uvicorn --reload): the server the reloader starts again after
   server.stdout.on("data", (d) => { log += d; }); server.stderr.on("data", (d) => { log += d; });
   const started = (n) => (log.match(/Application startup complete/g) || []).length >= n;
   const until = async (ok, what) => { for (let i = 0; i < 200 && !ok(); i++) await new Promise((r) => setTimeout(r, 100)); if (!ok()) throw new Error(`${what}: ${log.slice(-400)}`); };
+  // uvicorn's server prints that it started before it listens on the socket the reloader made, and on a slow
+  // machine a request can come in between; the server started again takes the socket over too
+  const sse = async () => { for (let i = 0; ; i++) { try { return await (await fetch(`${base}/sse`)).text(); } catch (e) { if (i >= 30) throw e; await new Promise((r) => setTimeout(r, 100)); } } };
   try {
     await until(() => started(1), "the server didn't start");
     const before = spawnedBy(server.pid);
-    await (await fetch(`${base}/sse`)).text();
+    await sse();
     fs.appendFileSync(path.join(dir, "sse.py"), "\n# edited\n");
     await until(() => started(2), "the server wasn't started again"); // (on Windows, with the recorder in it, that takes a while)
     if (before) { // until the server it started again has replaced the first one
@@ -1051,11 +1055,7 @@ test("ASGI reload (uvicorn --reload): the server the reloader starts again after
         await new Promise((r) => setTimeout(r, 100));
       }
     }
-    let text;
-    for (let i = 0; i < 30 && text === undefined; i++) { // the new server takes the listening socket over
-      try { text = await (await fetch(`${base}/sse`)).text(); } catch { await new Promise((r) => setTimeout(r, 100)); }
-    }
-    assert.match(text, /data: \[DONE\]/);
+    assert.match(await sse(), /data: \[DONE\]/);
     await waitForFiles(runs, (f) => f.endsWith(".json"), 2);
   } finally { await stopAll([server]); }
   const docs = fs.readdirSync(runs).filter((f) => f.endsWith(".json")).map((f) => JSON.parse(fs.readFileSync(path.join(runs, f), "utf8")));

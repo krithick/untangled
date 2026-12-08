@@ -5304,6 +5304,30 @@ def follow_spawned(o):
     when_imported("multiprocessing.forkserver", forkserver_hook)
 
 
+def fix_uvicorn_reload_on_windows():
+    """uvicorn's reloader, on Windows, stops the server it restarts with a Ctrl+C event (os.kill(pid, CTRL_C_EVENT)),
+    which Windows sends to every process in the console: npx, untangled run, untangled up (which then stops every
+    service) and anything else started from the same terminal. Under the recorder it ends the server process instead,
+    as uvicorn does on Linux and macOS (on Windows that skips the old server's lifespan shutdown)."""
+    if sys.platform != "win32":
+        return
+
+    def hook():
+        module = sys.modules["uvicorn.supervisors.basereload"]
+        base = getattr(module, "BaseReload", None)
+        if base is None or not hasattr(module, "get_subprocess") or getattr(base.restart, "_untangle", False):
+            return
+
+        def restart(self):
+            self.process.terminate()
+            self.process.join()
+            self.process = module.get_subprocess(config=self.config, target=self.target, sockets=self.sockets)
+            self.process.start()
+        restart._untangle = True
+        base.restart = restart
+    when_imported("uvicorn.supervisors.basereload", hook)
+
+
 def watch_c_threads(rec, threads=None):
     """Threads started in C or Rust, which threading.settrace never reaches: uWSGI's --threads (started in each
     worker after the fork), granian's threads that call a WSGI app, any server's that calls Python from native
@@ -5622,6 +5646,7 @@ def main(argv):
     install_server_hooks(rec)
     install_queue_hooks(rec)
     install_job_hooks(rec)
+    fix_uvicorn_reload_on_windows()
     if opts.requests:
         follow_spawned({"runs": os.path.abspath(opts.runs), "service": service, "root": os.path.abspath(opts.root), "host_root": opts.host_root,
                         "lines": opts.lines, "max_steps": opts.max_steps, "max_calls": opts.max_calls, "log": True, "command": command,
