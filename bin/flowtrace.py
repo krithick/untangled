@@ -1210,9 +1210,10 @@ class Recorder:
         except Exception:
             CURRENT.set(None)
 
-    def message_sent(self, system, topic, key=None, value=None, headers=None, where=None, count=1):
-        """A message published (RabbitMQ, SQS, NATS): a "message" hop {system, topic, key, payload, headers}.
-        Returns the traceparent to send with it, or None outside a recording."""
+    def message_sent(self, system, topic, key=None, value=None, headers=None, where=None, count=1, hop_out=None):
+        """A message published (RabbitMQ, SQS, NATS, Redis Streams, Pub/Sub, Service Bus): a "message" hop {system,
+        topic, key, payload, headers}. Returns the traceparent to send with it, or None outside a recording; the hop
+        is appended to hop_out, for what is known once it's sent (a Redis stream entry's id)."""
         req = self.current()
         if req is None or req.done:
             return None
@@ -1227,6 +1228,8 @@ class Recorder:
             hop["key"] = key_text(key)
         traceparent = "00-%s-%s-01" % (req.trace_id(), span)
         message_details(hop, value, list(with_traceparent(headers, traceparent)) if HEADERS else None)
+        if hop_out is not None:
+            hop_out.append(hop)
         return traceparent
 
     def message_received(self, system, topic, traceparent, key=None, value=None, headers=None, count=1, extra=None):
@@ -4165,10 +4168,13 @@ def from_queue_library():
     return False
 
 
+STREAM_CALL = contextvars.ContextVar("untangle_stream_call", default=False)  # a Redis Streams command, recorded as a message
+
+
 def start_redis(rec, client, commands):
     """A Redis command (or a pipeline of them) about to run: a "redis" hop {kind, db, command, args}."""
     req = rec.current()
-    if req is None or req.done or from_queue_library():
+    if req is None or req.done or STREAM_CALL.get() or from_queue_library():
         return None
     if len(commands) == 1:
         cmd, args, secret = redis_command(commands[0])
@@ -5197,10 +5203,12 @@ def install_queue_hooks(rec):
         from nats.aio.client import Client
         from nats.aio.subscription import Subscription, _SubscriptionMessageIterator
 
-        def received(msg, group=None):
+        def received(msg, group=None, count=1):
             try:
+                if str(msg.subject).startswith(("_INBOX.", "$")):
+                    return None  # the reply to a request this program made (JetStream's API answers too), not a message
                 headers = msg.headers or {}
-                return rec.message_received("nats", msg.subject, headers.get("traceparent"), None, msg.data, headers,
+                return rec.message_received("nats", msg.subject, headers.get("traceparent"), None, msg.data, headers, count,
                                             extra={"group": group or None, "reply": True if msg.reply and not str(msg.reply).startswith("$JS.") else None})
             except Exception:
                 return None
@@ -5210,7 +5218,9 @@ def install_queue_hooks(rec):
         @functools.wraps(publish)
         async def nats_publish(self, subject, payload=b"", reply="", headers=None):
             try:
-                if not str(subject).startswith("_INBOX."):  # a reply to a request: part of the request, not a message of its own
+                # a reply to a request is part of the request, not a message of its own; $JS., $KV. and the like are
+                # JetStream's API, acks and key-value store, not messages
+                if not str(subject).startswith(("_INBOX.", "$")):
                     tp = rec.message_sent("nats", subject, None, payload, headers)
                     if tp:
                         headers = dict(headers or {}, traceparent=tp)
@@ -5236,6 +5246,8 @@ def install_queue_hooks(rec):
 
         @functools.wraps(next_msg)
         async def subscription_next(self, *args, **kwargs):
+            if getattr(self, "_untangle_pulled", False):  # how a JetStream fetch (below) gets its messages
+                return await next_msg(self, *args, **kwargs)
             poll_done(self)
             msg = await next_msg(self, *args, **kwargs)
             poll_start(self, received(msg, getattr(self, "_queue", None)))
@@ -5251,7 +5263,386 @@ def install_queue_hooks(rec):
             poll_start(self, received(msg, getattr(getattr(self, "_sub", None), "_queue", None)))
             return msg
         _SubscriptionMessageIterator.__anext__ = iterator_next
+
+        # JetStream: js.publish is a request through publish, above, and a push subscription's callback is
+        # subscribe's; a pull subscription's fetch returns a batch, processed until the next fetch
+        try:
+            from nats.js.client import JetStreamContext
+            pull = JetStreamContext.PullSubscription
+            fetch = pull.fetch
+
+            @functools.wraps(fetch)
+            async def pull_fetch(self, *args, **kwargs):
+                try:
+                    self._sub._untangle_pulled = True
+                except Exception:
+                    pass
+                poll_done(self)
+                msgs = await fetch(self, *args, **kwargs)
+                if msgs:
+                    poll_start(self, received(msgs[0], getattr(self, "_consumer", None), len(msgs)))
+                return msgs
+            pull.fetch = pull_fetch
+        except Exception:
+            pass
     when_imported("nats.aio.client", nats_hooks)
+
+    # ---- Google Pub/Sub (google-cloud-pubsub) ----
+    def pubsub_hooks():
+        """publish is a message to the topic, with a traceparent attribute; a streaming pull's callback (subscribe)
+        processes one message, and a synchronous pull's messages are processed until the next pull. The consumer
+        knows the subscription, not the topic: its recordings are named after the subscription."""
+        from google.cloud.pubsub_v1.publisher.client import Client as Publisher
+        from google.cloud.pubsub_v1.subscriber.client import Client as Subscriber
+        short = lambda path: str(path or "").rstrip("/").rsplit("/", 1)[-1] or "topic"
+
+        def received(message, subscription, count=1):
+            try:
+                inner = getattr(message, "_message", message)  # subscribe's Message wraps the PubsubMessage
+                attrs = dict(getattr(message, "attributes", None) or {})
+                return rec.message_received("pubsub", short(subscription), attrs.get("traceparent"), getattr(message, "ordering_key", None) or None,
+                                            message.data, attrs, count, extra={"messageId": getattr(inner, "message_id", None) or None, "where": "subscription"})
+            except Exception:
+                return None
+
+        publish = Publisher.publish
+        if getattr(publish, "_untangle", False):
+            return
+
+        @functools.wraps(publish)
+        def pubsub_publish(self, topic, data, ordering_key="", *args, **attrs):
+            try:
+                tp = rec.message_sent("pubsub", short(topic), ordering_key or None, data, dict(attrs) or None)
+                if tp and "traceparent" not in attrs:
+                    attrs["traceparent"] = tp
+            except Exception:
+                pass
+            return publish(self, topic, data, ordering_key, *args, **attrs)
+        pubsub_publish._untangle = True
+        Publisher.publish = pubsub_publish
+
+        subscribe = Subscriber.subscribe
+
+        @functools.wraps(subscribe)
+        def pubsub_subscribe(self, subscription, callback, *args, **kwargs):
+            if callback is not None and not getattr(callback, "_untangle", False):
+                user_cb = callback
+
+                def callback(message):
+                    return handled(received(message, subscription), user_cb, message)
+                callback._untangle = True
+            return subscribe(self, subscription, callback, *args, **kwargs)
+        Subscriber.subscribe = pubsub_subscribe
+
+        pull = Subscriber.pull
+
+        @functools.wraps(pull)
+        def pubsub_pull(self, request=None, *args, **kwargs):
+            poll_done(self)
+            response = pull(self, request, *args, **kwargs)
+            try:
+                got = list(getattr(response, "received_messages", None) or [])
+                if got:
+                    sub = kwargs.get("subscription") or (request.get("subscription") if isinstance(request, dict) else getattr(request, "subscription", None))
+                    poll_start(self, received(got[0].message, sub, len(got)))
+            except Exception:
+                pass
+            return response
+        Subscriber.pull = pubsub_pull
+    when_imported("google.cloud.pubsub_v1", pubsub_hooks)
+
+    # ---- Azure Service Bus (azure-servicebus, sync and asyncio) ----
+    def servicebus_hooks():
+        """send_messages is a message to the queue or topic (a list or a batch: one hop for them all), with a
+        traceparent application property on each; what receive_messages returns, or iterating the receiver gives,
+        is processed until the receiver receives again or is closed."""
+        import azure.servicebus as sb
+        try:
+            import azure.servicebus.aio as sb_aio
+        except Exception:
+            sb_aio = None
+
+        def text(v):
+            return bytes(v).decode("utf-8", "replace") if isinstance(v, (bytes, bytearray, memoryview)) else str(v)
+
+        def props(message):
+            raw = message.get("application_properties") if isinstance(message, dict) else getattr(message, "application_properties", None)
+            return {text(k): text(v) for k, v in dict(raw or {}).items()}
+
+        def body(message):
+            try:
+                return message.get("body") if isinstance(message, dict) else str(message)
+            except Exception:
+                return None
+
+        def stamped(message, tp):
+            """The message with a traceparent application property (a dict message: a copy)."""
+            try:
+                if isinstance(message, dict):
+                    return dict(message, application_properties=dict(message.get("application_properties") or {}, traceparent=tp))
+                current = message.application_properties
+                if current is None:
+                    message.application_properties = {"traceparent": tp}
+                elif "traceparent" not in current and b"traceparent" not in current:
+                    current["traceparent"] = tp
+            except Exception:
+                pass
+            return message
+
+        def place(handler):
+            return getattr(handler, "_untangle_where", None) or "queue"
+
+        def sending(handler, message):
+            """The message(s) to send instead, after noting the hop."""
+            if isinstance(message, sb.ServiceBusMessageBatch):
+                return message  # stamped as they were added (below)
+            many = isinstance(message, (list, tuple))
+            items = list(message) if many else [message]
+            if not items:
+                return message
+            try:
+                tp = rec.message_sent("servicebus", getattr(handler, "_entity_name", "queue"), getattr(items[0], "session_id", None), body(items[0]),
+                                      props(items[0]) or None, where=place(handler), count=len(items))
+            except Exception:
+                tp = None
+            if not tp:
+                return message
+            items = [stamped(m, tp) for m in items]
+            return items if many else items[0]
+
+        def received(receiver, msgs):
+            first = msgs[0]
+            p = props(first)
+            path = str(getattr(receiver, "_entity_path", "") or "")
+            name = path.rsplit("/", 1)[-1] if "/Subscriptions/" in path else getattr(receiver, "_entity_name", None) or "queue"
+            try:
+                return rec.message_received("servicebus", name, p.get("traceparent"), getattr(first, "session_id", None), body(first), p, len(msgs),
+                                            extra={"messageId": getattr(first, "message_id", None), "where": "subscription" if "/Subscriptions/" in path else "queue"})
+            except Exception:
+                return None
+
+        def marking(cls, method, where):
+            original = getattr(cls, method, None)
+            if original is None or getattr(original, "_untangle", False):
+                return
+
+            @functools.wraps(original)
+            def made(self, *args, **kwargs):
+                handler = original(self, *args, **kwargs)
+                try:
+                    handler._untangle_where = where
+                except Exception:
+                    pass
+                return handler
+            made._untangle = True
+            setattr(cls, method, made)
+
+        def patch(mod, is_async):
+            sender, receiver = mod.ServiceBusSender, mod.ServiceBusReceiver
+            if getattr(sender.send_messages, "_untangle", False):
+                return
+            for method, where in (("get_queue_sender", "queue"), ("get_topic_sender", "topic"), ("get_subscription_receiver", "subscription")):
+                marking(mod.ServiceBusClient, method, where)
+            send, receive, close, batch = sender.send_messages, receiver.receive_messages, receiver.close, sender.create_message_batch
+            step = "_inner_anext" if is_async else "_inner_next"  # under both next() and iterating the receiver
+            nxt = getattr(receiver, step)
+            if is_async:
+                @functools.wraps(send)
+                async def send_messages(self, message, *args, **kwargs):
+                    return await send(self, sending(self, message), *args, **kwargs)
+
+                @functools.wraps(receive)
+                async def receive_messages(self, *args, **kwargs):
+                    poll_done(self)
+                    msgs = await receive(self, *args, **kwargs)
+                    if msgs:
+                        poll_start(self, received(self, msgs))
+                    return msgs
+
+                @functools.wraps(nxt)
+                async def next_message(self, *args, **kwargs):
+                    poll_done(self)
+                    msg = await nxt(self, *args, **kwargs)
+                    poll_start(self, received(self, [msg]))
+                    return msg
+
+                @functools.wraps(close)
+                async def closed(self, *args, **kwargs):
+                    poll_done(self)
+                    return await close(self, *args, **kwargs)
+
+                @functools.wraps(batch)
+                async def create_message_batch(self, *args, **kwargs):
+                    made = await batch(self, *args, **kwargs)
+                    made._untangle_sender = self
+                    return made
+            else:
+                @functools.wraps(send)
+                def send_messages(self, message, *args, **kwargs):
+                    return send(self, sending(self, message), *args, **kwargs)
+
+                @functools.wraps(receive)
+                def receive_messages(self, *args, **kwargs):
+                    poll_done(self)
+                    msgs = receive(self, *args, **kwargs)
+                    if msgs:
+                        poll_start(self, received(self, msgs))
+                    return msgs
+
+                @functools.wraps(nxt)
+                def next_message(self, *args, **kwargs):
+                    poll_done(self)
+                    msg = nxt(self, *args, **kwargs)
+                    poll_start(self, received(self, [msg]))
+                    return msg
+
+                @functools.wraps(close)
+                def closed(self, *args, **kwargs):
+                    poll_done(self)
+                    return close(self, *args, **kwargs)
+
+                @functools.wraps(batch)
+                def create_message_batch(self, *args, **kwargs):
+                    made = batch(self, *args, **kwargs)
+                    made._untangle_sender = self
+                    return made
+            send_messages._untangle = True
+            sender.send_messages, sender.create_message_batch = send_messages, create_message_batch
+            receiver.receive_messages, receiver.close = receive_messages, closed
+            setattr(receiver, step, next_message)
+
+        add = sb.ServiceBusMessageBatch.add_message
+
+        @functools.wraps(add)
+        def add_message(self, message):
+            """A batch encodes each message as it's added: the hop is noted at the first, and each is stamped."""
+            try:
+                handler = getattr(self, "_untangle_sender", None)
+                if handler is not None:
+                    hop = getattr(self, "_untangle_hop", None)
+                    if hop is None:
+                        got = []
+                        tp = rec.message_sent("servicebus", getattr(handler, "_entity_name", "queue"), getattr(message, "session_id", None), body(message),
+                                              props(message) or None, where=place(handler), hop_out=got)
+                        if tp:
+                            self._untangle_hop, self._untangle_tp = got[0], tp
+                    else:
+                        hop["count"] = hop.get("count", 1) + 1
+                    if getattr(self, "_untangle_tp", None):
+                        message = stamped(message, self._untangle_tp)
+            except Exception:
+                pass
+            return add(self, message)
+        sb.ServiceBusMessageBatch.add_message = add_message
+        patch(sb, False)
+        if sb_aio is not None:
+            patch(sb_aio, True)
+    when_imported("azure.servicebus", servicebus_hooks)
+
+    # ---- Redis Streams (redis-py, sync and asyncio) ----
+    def redis_stream_hooks():
+        """XADD is a message published to the stream (instead of a Redis command), and the entries XREADGROUP or
+        XREAD return are processed until the same client reads again. A stream entry has no headers, and a field
+        added to it would change the program's data, so nothing is added: the entry's id links them (linkOutbox in
+        trace.js)."""
+        from redis.commands.core import StreamCommands
+
+        def text(v):
+            return bytes(v).decode("utf-8", "replace") if isinstance(v, (bytes, bytearray, memoryview)) else str(v)
+
+        def payload(fields):
+            try:
+                return json.dumps({text(k): text(v) for k, v in dict(fields or {}).items()}, ensure_ascii=False)
+            except Exception:
+                return None
+
+        def entries(reply):
+            """[(stream, id, fields)] from XREAD's reply: a list of [stream, entries] (RESP2) or a dict (RESP3)."""
+            pairs = list(reply.items()) if isinstance(reply, dict) else [s for s in reply or () if isinstance(s, (list, tuple)) and len(s) == 2]
+            out = []
+            for stream, items in pairs:
+                if isinstance(items, (list, tuple)) and len(items) == 1 and isinstance(items[0], (list, tuple)) and items[0] and isinstance(items[0][0], (list, tuple)):
+                    items = items[0]  # RESP3 with a list around the entries
+                for e in items or ():
+                    if isinstance(e, (list, tuple)) and len(e) == 2:
+                        out.append((text(stream), text(e[0]), e[1]))
+            return out
+
+        def piped(client):
+            return hasattr(client, "command_stack")  # a pipeline: queued now, sent at execute (a Redis command there)
+
+        def run(call, after):
+            """call() as one stream command: sync, or a coroutine (redis.asyncio) awaited with STREAM_CALL set."""
+            token = STREAM_CALL.set(True)
+            try:
+                result = call()
+            finally:
+                STREAM_CALL.reset(token)
+            if inspect.isawaitable(result):
+                async def awaited():
+                    token = STREAM_CALL.set(True)
+                    try:
+                        value = await result
+                    except BaseException as e:
+                        after(None, e)
+                        raise
+                    finally:
+                        STREAM_CALL.reset(token)
+                    after(value, None)
+                    return value
+                return awaited()
+            after(result, None)
+            return result
+
+        xadd, xreadgroup, xread = StreamCommands.xadd, StreamCommands.xreadgroup, StreamCommands.xread
+        if getattr(xadd, "_untangle", False):
+            return
+
+        @functools.wraps(xadd)
+        def stream_add(self, name, fields, *args, **kwargs):
+            if piped(self):
+                return xadd(self, name, fields, *args, **kwargs)
+            hop = []
+            try:
+                rec.message_sent("redis", text(name), None, payload(fields), None, hop_out=hop)
+            except Exception:
+                pass
+
+            def after(result, error):
+                if hop:
+                    if error is not None:
+                        hop[0]["error"] = describe_error(type(error), error)
+                    elif result is not None:
+                        hop[0]["messageId"] = text(result)
+            try:
+                return run(lambda: xadd(self, name, fields, *args, **kwargs), after)
+            except BaseException as e:
+                after(None, e)
+                raise
+
+        def reading(original, group_of):
+            @functools.wraps(original)
+            def stream_read(self, *args, **kwargs):
+                if piped(self):
+                    return original(self, *args, **kwargs)
+                poll_done(self)
+
+                def after(result, error):
+                    try:
+                        got = entries(result) if error is None else []
+                        if got:
+                            stream, entry_id, fields = got[0]
+                            poll_start(self, rec.message_received("redis", stream, None, None, payload(fields), None, len(got),
+                                                                  extra={"messageId": entry_id, "group": group_of(args, kwargs)}))
+                    except Exception:
+                        pass
+                return run(lambda: original(self, *args, **kwargs), after)
+            return stream_read
+        StreamCommands.xadd = stream_add
+        StreamCommands.xreadgroup = reading(xreadgroup, lambda a, k: text(a[0] if a else k.get("groupname")))
+        StreamCommands.xread = reading(xread, lambda a, k: None)
+        stream_add._untangle = True
+    when_imported("redis.commands.core", redis_stream_hooks)
 
     # ---- SQS: boto3 / botocore, aiobotocore ----
     def sqs_queue(params):
@@ -5456,8 +5847,11 @@ def install_grpc_hooks(rec):
             return [tuple(p) for p in (metadata or ()) if tuple(p)[0] != "traceparent"] + [("traceparent", value)]
 
         def begin(target, details, streaming):
-            """Records the hop; returns (handle for done, metadata to send instead, or None)."""
+            """Records the hop; returns (handle for done, metadata to send instead, or None). Google Pub/Sub's own
+            calls (pull, acknowledge...) are its protocol, not calls to draw: its messages are (install_queue_hooks)."""
             try:
+                if text(details.method).startswith("/google.pubsub.v1."):
+                    return None, None
                 sent = []
                 pending = rec.start_hop("GRPC", target, text(details.method), lambda k, v: sent.append(v), kind="grpc")
                 if not pending:

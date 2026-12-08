@@ -317,16 +317,21 @@ export const hopSpans = (h) => [h.span, ...((h.outbox && h.outbox.events) || [])
    the docs in place; returns them. */
 export function linkOutbox(docs) {
   const byId = new Map();
-  for (const d of docs) for (const h of d.hops || []) for (const e of (h.outbox && h.outbox.events) || []) if (e.id) byId.set(String(e.id), { d, e });
+  for (const d of docs) for (const h of d.hops || []) {
+    for (const e of (h.outbox && h.outbox.events) || []) if (e.id) byId.set(String(e.id), { d, e });
+    // a Redis stream entry carries no headers, so no traceparent: its id links it to who added it
+    if (h.kind === "message" && h.system === "redis" && h.messageId) byId.set(`redis|${h.topic}|${h.messageId}`, { d, e: { span: h.span }, entry: true });
+  }
   if (!byId.size) return docs;
   const spans = new Set(docs.flatMap((d) => (d.hops || []).flatMap(hopSpans)));
   for (const d of docs) {
-    const id = d.messaging && d.messaging.eventId, hit = id != null && byId.get(String(id));
+    const m = d.messaging || {}, id = m.system === "redis" && m.messageId ? `redis|${m.topic}|${m.messageId}` : m.eventId;
+    const hit = id != null && byId.get(String(id));
     if (!hit || hit.d === d) continue;
     if (d.parentSpan && spans.has(d.parentSpan) && d.parentSpan !== hit.e.span) continue; // already linked by its traceparent
     d.trace = hit.d.trace;
     d.parentSpan = hit.e.span;
-    d.viaOutbox = true;
+    if (!hit.entry) d.viaOutbox = true;
   }
   return docs;
 }
@@ -851,13 +856,14 @@ function httpNode(h, from, to, callAt, kids = []) {
 /* Task queues and message brokers, as diagrams name them. A hop is {kind: "celery"} or {kind: "kafka"}, or
    {kind: "task" | "message", system}. */
 export const TASK_SYSTEMS = { celery: "Celery", rq: "RQ", dramatiq: "Dramatiq", arq: "arq", pool: "Process pool" };
-export const MESSAGE_SYSTEMS = { kafka: "Kafka", rabbitmq: "RabbitMQ", sqs: "SQS", nats: "NATS" };
+export const MESSAGE_SYSTEMS = { kafka: "Kafka", rabbitmq: "RabbitMQ", sqs: "SQS", nats: "NATS", redis: "Redis Streams", pubsub: "Pub/Sub", servicebus: "Service Bus" };
 export const hopSystem = (h) => (h.kind === "celery" || h.kind === "kafka" ? h.kind : h.kind === "task" || h.kind === "message" ? h.system || null : null);
 const KEY_WORD = { rabbitmq: "routing key ", sqs: "group " };
-const placeWhere = (sys, where) => (sys === "rabbitmq" ? where || "queue" : "");
-/* Where a message goes: "RabbitMQ exchange", "RabbitMQ queue", "SQS queue", "NATS subject", "Kafka topic". */
-export const placeName = (sys, where) => (sys === "rabbitmq" ? `RabbitMQ ${placeWhere(sys, where)}` : sys === "nats" ? "NATS subject"
-  : sys === "sqs" ? "SQS queue" : `${MESSAGE_SYSTEMS[sys] || sys} topic`);
+const placeWhere = (sys, where) => (sys === "rabbitmq" || sys === "servicebus" ? where || "queue" : sys === "pubsub" ? where || "topic" : "");
+/* Where a message goes: "RabbitMQ exchange", "RabbitMQ queue", "SQS queue", "NATS subject", "Redis stream",
+   "Pub/Sub topic", "Service Bus queue" or "topic", "Kafka topic". */
+export const placeName = (sys, where) => (sys === "rabbitmq" ? `RabbitMQ ${placeWhere(sys, where)}` : sys === "servicebus" ? `Service Bus ${placeWhere(sys, where)}`
+  : sys === "pubsub" ? `Pub/Sub ${placeWhere(sys, where)}` : sys === "nats" ? "NATS subject" : sys === "sqs" ? "SQS queue" : sys === "redis" ? "Redis stream" : `${MESSAGE_SYSTEMS[sys] || sys} topic`);
 const taskName = (t) => String(t || "task").split(".").pop();
 /* A task's details for the editor: the task, its id, queue and arguments; where it ran, its result or error.
    Celery's are {k: "celery"}; other task queues' {k: "task", sys}. */

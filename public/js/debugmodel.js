@@ -156,7 +156,7 @@ export function hopText(h) {
   if (h.kind === "task" && h.system === "pool") return `submit ${String(h.task || "").split(".").pop()} to a process pool`;
   if (h.kind === "celery" || h.kind === "task") return `send task ${String(h.task || "").split(".").pop()} to ${h.queue || "the queue"}${h.kind === "task" ? ` (${TASK_NAMES[h.system] || h.system})` : ""}`;
   if (h.kind === "kafka") return `send to Kafka topic ${h.topic}`;
-  if (h.kind === "message") return `send to ${h.system === "rabbitmq" ? `RabbitMQ ${h.where || "queue"}` : h.system === "sqs" ? "SQS queue" : h.system === "nats" ? "NATS subject" : `${h.system} topic`} ${h.topic}${h.key != null ? ` (${h.system === "rabbitmq" ? "routing key" : h.system === "sqs" ? "group" : "key"} ${h.key})` : ""}`;
+  if (h.kind === "message") return `send to ${h.system === "rabbitmq" ? `RabbitMQ ${h.where || "queue"}` : h.system === "servicebus" ? `Service Bus ${h.where || "queue"}` : h.system === "sqs" ? "SQS queue" : h.system === "nats" ? "NATS subject" : h.system === "redis" ? "Redis stream" : h.system === "pubsub" ? "Pub/Sub topic" : `${h.system} topic`} ${h.topic}${h.key != null ? ` (${h.system === "rabbitmq" ? "routing key" : h.system === "sqs" ? "group" : "key"} ${h.key})` : ""}`;
   const end = h.error ? ` → ${h.error}` : h.status != null ? ` → ${h.status}${h.detail ? ` ${h.detail}` : ""}` : "";
   if (h.kind === "grpc") return `${String(h.path || "").replace(/^\//, "")} (gRPC)${end}`;
   if (h.kind === "ws") return `WebSocket ${h.scheme || "ws"}://${h.host || ""}${h.path || "/"}${h.error ? ` → ${h.error}` : h.close ? ` → closed ${h.close.code}${h.close.by ? ` by the ${h.close.by}` : ""}` : h.open ? " → still open" : ""}`;

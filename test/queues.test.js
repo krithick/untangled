@@ -18,7 +18,9 @@ const flowtrace = path.join(root, "bin/flowtrace.py");
 const py = process.env.UNTANGLE_TEST_PYTHON || (process.platform === "win32" ? "python" : "python3");
 const canImport = (modules) => spawnSync(py, ["-c", `import ${modules}`]).status === 0;
 const listening = (port) => spawnSync(py, ["-c", `import socket; socket.create_connection(("127.0.0.1", ${port}), 1)`]).status === 0;
-const redisUp = listening(6379), rabbitUp = listening(5672), natsUp = listening(4222);
+const redisUp = listening(6379), rabbitUp = listening(5672), natsUp = listening(4222), pubsubUp = listening(8085), sbUp = listening(5673);
+/* JetStream is on only when nats-server was started with -js. */
+const jetstreamUp = natsUp && canImport("nats") && spawnSync(py, ["-c", "import asyncio, nats\nasync def main():\n    nc = await nats.connect('nats://127.0.0.1:4222', connect_timeout=2, max_reconnect_attempts=0)\n    await nc.jetstream().account_info()\n    await nc.close()\nasyncio.run(main())"]).status === 0;
 const needs = (modules, up, broker) => (!canImport(modules) ? `${modules} isn't installed` : !up ? `${broker} isn't running here` : false);
 
 /* A fresh folder for the recordings, and queue names of their own (send.py and consume.py add $QUEUE_SUFFIX). */
@@ -195,6 +197,101 @@ test("NATS: subscribe callbacks (in a queue group), the messages iterator, and a
   assert.equal(got.find((d) => d.messaging.topic === `inventory.check${sfx}`).messaging.reply, true);
   const [r] = stitchRecordings(docs);
   assert.match(r.source, /api__send_py-\)orders_created_\w+__NATS_subject_: publish\n\s+orders_created_\w+__NATS_subject_-\)consumer: consume \(group billing\) · [\d.]+ m?s later/);
+});
+
+/* A consumer started first, then send.py: the recordings once the consumer has exited. */
+const sendAndConsume = async (system, what, extra = {}) => {
+  const s = setup(extra);
+  const consumer = start(s, "consumer", ["consume.py", system]);
+  try {
+    await until(() => consumer.log.includes("ready"), "the consumer didn't start", consumer);
+    send(s, system);
+    await until(() => exited(consumer), `the consumer didn't take ${what}`, consumer);
+  } finally {
+    await stop(consumer);
+  }
+  const docs = load(s.runs);
+  return { docs, sfx: s.env.QUEUE_SUFFIX, api: docs.find((d) => d.service === "api"), got: docs.filter((d) => d.service === "consumer") };
+};
+
+test("NATS JetStream: js.publish, and a pull consumer's fetch, each batch processed until the next fetch", { skip: needs("nats", jetstreamUp, "NATS with JetStream (nats-server -js)"), timeout: 60000 }, async () => {
+  const { docs, sfx, api, got } = await sendAndConsume("jetstream", "all three messages");
+  assert.deepEqual(api.hops.map((h) => [h.kind, h.system, h.topic, h.payload]), [1, 2, 3].map((n) => ["message", "nats", `shipments${sfx}.created`, `{"id": ${n}}`]),
+    "JetStream's API requests and acks ($JS.) aren't messages");
+  assert.equal(got.reduce((n, d) => n + d.messaging.count, 0), 3, "each message once, in batches of one or two (the fetch, not the subscription it reads)");
+  for (const d of got) {
+    const hop = api.hops.find((h) => h.span === d.parentSpan);
+    assert.ok(hop, "each batch continues the trace of the publish of its first message");
+    assert.deepEqual([d.request.method, d.messaging.topic, d.messaging.group, d.messaging.payload], ["CONSUME", hop.topic, "shipper", hop.payload]);
+    assert.deepEqual(d.hops, [], "acking isn't drawn as a message");
+    assert.ok(d.calls.some((c) => c.name === "charge"));
+  }
+  assert.ok(!docs.some((d) => d.service === "consumer" && String(d.request.path).startsWith("_INBOX.")), "the answers to the consumer's own requests aren't messages");
+  const [r] = stitchRecordings(docs.filter((d) => d.trace === api.trace));
+  assert.match(r.source, /api__send_py-\)shipments_\w+_created__NATS_subject_: publish\n\s+shipments_\w+_created__NATS_subject_-\)consumer: consume (\d messages )?\(group shipper\) · [\d.]+ m?s later/);
+});
+
+test("Redis Streams: XADD (sync and asyncio) and a consumer group's XREADGROUP (asyncio), linked by the entry's id", { skip: needs("redis", redisUp, "Redis"), timeout: 60000 }, async () => {
+  const { docs, sfx, api, got } = await sendAndConsume("redis_streams", "both entries");
+  assert.deepEqual(api.hops.map((h) => [h.kind, h.system, h.topic, h.payload]), [1, 2].map((n) => ["message", "redis", `orders${sfx}`, `{"id": "${n}", "card_token": "<hidden>"}`]),
+    "XADD is a message to the stream, not a Redis command, and its fields are its payload, secrets hidden");
+  assert.ok(api.hops.every((h) => /^\d+-\d+$/.test(h.messageId)), "with the id the server gave the entry");
+  assert.equal(got.length, 2);
+  for (const d of got) {
+    const hop = api.hops.find((h) => h.messageId === d.messaging.messageId);
+    assert.ok(hop, "each entry's processing names the entry it read");
+    assert.ok(!d.parentSpan, "no traceparent: a stream entry has no headers, and nothing is added to its fields");
+    assert.deepEqual([d.request.method, d.messaging.topic, d.messaging.group, d.messaging.payload], ["CONSUME", `orders${sfx}`, "billing", hop.payload]);
+    assert.deepEqual(d.hops.map((h) => [h.kind, h.command]), [["redis", "XACK"]], "XACK, a Redis command of the processing");
+  }
+  const results = stitchRecordings(docs);
+  assert.equal(results.length, 1, "the entries' processing joins the trace of the program that added them");
+  assert.match(results[0].source, /api__send_py-\)orders_\w+__Redis_stream_: publish\n\s+orders_\w+__Redis_stream_-\)consumer: consume \(group billing\) · [\d.]+ m?s later\n/, results[0].source);
+});
+
+test("Google Pub/Sub: publish, a streaming pull's callback and a synchronous pull, against the emulator", { skip: needs("google.cloud.pubsub_v1", pubsubUp, "The Pub/Sub emulator"), timeout: 90000 }, async () => {
+  const { docs, sfx, api, got } = await sendAndConsume("pubsub", "all four messages", { PUBSUB_EMULATOR_HOST: "127.0.0.1:8085" });
+  assert.deepEqual(api.hops.map((h) => [h.kind, h.system, h.topic, h.payload]), [1, 2].map((n) => ["message", "pubsub", `orders${sfx}`, `{"id": ${n}}`]),
+    "the client's own gRPC calls aren't drawn");
+  assert.deepEqual(api.hops[0].headers.map((p) => p[0]), ["source", "traceparent"], "a traceparent attribute goes with each message");
+  const billing = got.filter((d) => d.messaging.topic === `billing${sfx}`), audit = got.filter((d) => d.messaging.topic === `audit${sfx}`);
+  assert.equal(billing.length, 2, "each message the streaming pull calls back with");
+  assert.equal(audit.reduce((n, d) => n + d.messaging.count, 0), 2, "the pulled messages, in batches of one or two");
+  for (const d of got) {
+    const hop = api.hops.find((h) => h.span === d.parentSpan);
+    assert.ok(hop, "each continues the trace of the publish of its (first) message");
+    assert.deepEqual([d.request.method, d.messaging.where, d.messaging.payload], ["CONSUME", "subscription", hop.payload]);
+    assert.ok(d.messaging.messageId);
+    assert.deepEqual(d.hops, [], "acknowledging is the subscription's protocol, not a call to draw");
+  }
+  assert.deepEqual(billing.map((d) => d.request.error ?? null).sort(), ["RuntimeError: card declined for order 2", null]);
+  assert.ok(audit.every((d) => d.calls.some((c) => c.qualname === "Audit.record")));
+  const [r] = stitchRecordings(docs.filter((d) => d.trace === api.trace));
+  assert.match(r.source, /api__send_py-\)orders_\w+__Pub_Sub_topic_: publish\n\s+orders_\w+__Pub_Sub_topic_-\)consumer: consume from (billing|audit)-[\d-]+ (2 messages )?· [\d.]+ m?s later/, r.source);
+});
+
+test("Azure Service Bus: a message, a batch and a list sent; received in batches and by iterating, against the emulator", { skip: needs("azure.servicebus", sbUp, "The Service Bus emulator, its AMQP port on 5673 (see .github/workflows/ci.yml)"), timeout: 120000 }, async () => {
+  const { docs, api, got: all } = await sendAndConsume("servicebus", "every message");
+  assert.deepEqual(api.hops.map((h) => [h.kind, h.system, h.topic, h.where, h.count ?? 1, h.payload]), [
+    ["message", "servicebus", "shipments", "queue", 1, '{"id": 1}'],
+    ["message", "servicebus", "shipments", "queue", 2, '{"id": 2}'],
+    ["message", "servicebus", "orders", "topic", 2, '{"id": 4}'],
+  ], "a batch is one hop, at its first message");
+  assert.deepEqual(api.hops[0].headers.map((p) => p[0]), ["run", "traceparent"], "a traceparent application property goes with each message");
+  const got = all.filter((d) => api.hops.some((h) => h.span === d.parentSpan)), queue = got.filter((d) => d.messaging.topic === "shipments");
+  const billing = got.filter((d) => d.messaging.topic === "billing");
+  assert.ok(queue.length >= 1 && queue.every((d) => d.messaging.where === "queue"));
+  assert.deepEqual(billing.map((d) => [d.messaging.where, d.messaging.count, d.parentSpan]), [1, 2].map(() => ["subscription", 1, api.hops[2].span]),
+    "each message the subscription's receiver iterates to");
+  for (const d of got) {
+    assert.equal(d.request.method, "CONSUME");
+    assert.ok(d.messaging.messageId && d.messaging.payload);
+    assert.deepEqual(d.hops, [], "completing a message is the queue's protocol, not a call to draw");
+    assert.ok(d.calls.some((c) => c.qualname === "charge"));
+  }
+  const [r] = stitchRecordings(docs.filter((d) => d.trace === api.trace));
+  assert.match(r.source, /api__send_py-\)shipments__Service_Bus_queue_: publish\n\s+shipments__Service_Bus_queue_-\)consumer: consume (2 messages )?· [\d.]+ m?s later/, r.source);
+  assert.match(r.source, /api__send_py-\)orders__Service_Bus_topic_: publish 2 messages\n\s+orders__Service_Bus_topic_-\)consumer: consume from billing · [\d.]+ m?s later/, r.source);
 });
 
 /* SQS: moto's server, on a port of its own for this test. */

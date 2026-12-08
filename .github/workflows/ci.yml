@@ -12,9 +12,6 @@ jobs:
         image: rabbitmq:3.13
         ports: ["5672:5672"]
         options: --health-cmd "rabbitmq-diagnostics -q ping" --health-interval 5s --health-timeout 10s --health-retries 20
-      nats:
-        image: nats:2.10
-        ports: ["4222:4222"]
       postgres:
         image: postgres:16
         env:
@@ -27,6 +24,13 @@ jobs:
         options: --health-cmd "mongosh --quiet --eval 1" --health-interval 3s --health-timeout 5s --health-retries 20
     steps:
       - uses: actions/checkout@v4
+      - name: Brokers that take arguments, or emulators (NATS with JetStream, the Pub/Sub and Service Bus emulators); they start while the rest installs
+        run: |
+          docker run -d --name nats -p 4222:4222 nats:2.10 -js
+          docker run -d --name pubsub -p 8085:8085 gcr.io/google.com/cloudsdktool/google-cloud-cli:emulators gcloud beta emulators pubsub start --host-port=0.0.0.0:8085 --project=untangle-test
+          docker network create servicebus
+          docker run -d --name sbsql --network servicebus -e ACCEPT_EULA=Y -e MSSQL_SA_PASSWORD=Untangle_Test1 mcr.microsoft.com/azure-sql-edge:latest
+          docker run -d --name sbemu --network servicebus -p 5673:5672 -p 5300:5300 -v "$GITHUB_WORKSPACE/test/queues/servicebus.json:/ServiceBus_Emulator/ConfigFiles/Config.json" -e SQL_SERVER=sbsql -e MSSQL_SA_PASSWORD=Untangle_Test1 -e ACCEPT_EULA=Y mcr.microsoft.com/azure-messaging/servicebus-emulator:latest
       - uses: actions/setup-node@v4
         with:
           node-version: 22
@@ -36,7 +40,7 @@ jobs:
         with:
           python-version: "3.12"
       - name: Python packages for the FastAPI, Kafka, gRPC, WSGI, task queue, message broker, background job and database driver recording tests
-        run: pip install fastapi==0.115.6 uvicorn==0.56.0 httpx==0.28.1 aiokafka==0.12.0 kafka-python==2.3.3 confluent-kafka==2.6.1 grpcio==1.68.1 celery==5.4.0 kombu==5.4.2 sqlalchemy==2.0.36 aiosqlite==0.20.0 greenlet==3.5.6 redis==5.2.1 fakeredis==2.26.2 requests==2.32.3 aiohttp==3.14.5 protobuf==5.29.1 flask==3.1.0 django==5.1.4 websockets==15.0.1 websocket-client==1.8.0 httpx-sse==0.4.0 sseclient-py==1.8.0 "gql[websockets]==4.0.0" strawberry-graphql==0.327.7 graphql-core==3.2.14 ariadne==1.1.1 uwsgi==2.0.31 gunicorn==27.0.1 gevent==26.9.0 hypercorn==0.18.0 granian==2.8.10 daphne==4.2.3 uvicorn-worker==0.4.0 waitress==3.0.2 cheroot==11.1.2 tornado==6.6.2 sanic==25.12.1 rq==3.0.1 "dramatiq[redis]==2.2.1" arq==0.28.0 pika==1.5.1 aio-pika==10.2.3 nats-py==2.17.0 boto3==1.43.117 aiobotocore==3.10.0 "moto[server]==5.2.7" APScheduler==3.11.3 psycopg2-binary==2.9.13 "psycopg[binary]==3.2.3" asyncpg==0.30.0 pymongo==4.20.2 motor==3.7.1
+        run: pip install fastapi==0.115.6 uvicorn==0.56.0 httpx==0.28.1 aiokafka==0.12.0 kafka-python==2.3.3 confluent-kafka==2.6.1 grpcio==1.68.1 celery==5.4.0 kombu==5.4.2 sqlalchemy==2.0.36 aiosqlite==0.20.0 greenlet==3.5.6 redis==5.2.1 fakeredis==2.26.2 requests==2.32.3 aiohttp==3.14.5 protobuf==5.29.1 flask==3.1.0 django==5.1.4 websockets==15.0.1 websocket-client==1.8.0 httpx-sse==0.4.0 sseclient-py==1.8.0 "gql[websockets]==4.0.0" strawberry-graphql==0.327.7 graphql-core==3.2.14 ariadne==1.1.1 uwsgi==2.0.31 gunicorn==27.0.1 gevent==26.9.0 hypercorn==0.18.0 granian==2.8.10 daphne==4.2.3 uvicorn-worker==0.4.0 waitress==3.0.2 cheroot==11.1.2 tornado==6.6.2 sanic==25.12.1 rq==3.0.1 "dramatiq[redis]==2.2.1" arq==0.28.0 pika==1.5.1 aio-pika==10.2.3 nats-py==2.17.0 boto3==1.43.117 aiobotocore==3.10.0 "moto[server]==5.2.7" APScheduler==3.11.3 psycopg2-binary==2.9.13 "psycopg[binary]==3.2.3" asyncpg==0.30.0 pymongo==4.20.2 motor==3.7.1 google-cloud-pubsub==2.39.0 azure-servicebus==7.15.0
       - name: gunicorn 25 and eventlet for the eventlet worker test (gunicorn 26 dropped that worker)
         id: eventlet
         run: |
@@ -51,6 +55,10 @@ jobs:
           update-environment: false
       - name: Allow attaching to a running process (the attach test)
         run: sudo sysctl -w kernel.yama.ptrace_scope=0
+      - name: Wait for the emulators (their tests are skipped if one isn't up)
+        run: |
+          for i in $(seq 90); do curl -sf localhost:5300/health >/dev/null && curl -sf localhost:8085 >/dev/null && break; sleep 2; done
+          curl -s localhost:5300/health || docker logs sbemu | tail -20
       - run: npm test
         env:
           UNTANGLE_TEST_PY314: ${{ steps.py314.outputs.python-path }}

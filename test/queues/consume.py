@@ -1,11 +1,12 @@
-"""Consumes what send.py sent: python consume.py SYSTEM (pika, aio_pika, nats or sqs). Prints "ready" once it
+"""Consumes what send.py sent: python consume.py SYSTEM (pika, aio_pika, nats, jetstream, redis_streams, pubsub or sqs). Prints "ready" once it
 listens, and exits once it has processed what the test sends. Used by test/runs.test.js."""
 import asyncio
 import json
 import os
 import sys
+import threading
 
-from send import AMQP, NATS, SQS, SUFFIX, declare_rabbit
+from send import AMQP, NATS, PUBSUB_PROJECT, REDIS, SERVICEBUS, SQS, SUFFIX, declare_rabbit, stream_name
 
 
 class Audit:
@@ -107,6 +108,141 @@ async def nats():
     await asyncio.wait_for(finished.wait(), 20)
     await asyncio.sleep(0.5)  # the request's reply
     await nc.drain()
+
+
+async def jetstream():
+    """A JetStream pull consumer: each fetch's batch is processed until the next fetch."""
+    import nats
+    from nats.errors import TimeoutError as NatsTimeout
+    nc = await nats.connect(NATS)
+    js = nc.jetstream()
+    await js.add_stream(name=stream_name(), subjects=["shipments" + SUFFIX + ".>"])
+    pull = await js.pull_subscribe("shipments" + SUFFIX + ".>", durable="shipper")
+    print("ready", flush=True)
+    seen = 0
+    while seen < 3:
+        try:
+            msgs = await pull.fetch(2, timeout=2)
+        except NatsTimeout:
+            continue
+        for m in msgs:
+            seen += 1
+            await m.ack()
+            try:
+                charge(json.loads(m.data))
+            except RuntimeError:
+                pass
+    try:
+        await pull.fetch(1, timeout=0.2)  # ends the last batch's recording
+    except NatsTimeout:
+        pass
+    await js.delete_stream(stream_name())
+    await nc.close()  # (drain waits for the pull subscription until it times out, recorded or not)
+
+
+async def redis_streams():
+    """A consumer group reading a Redis stream with XREADGROUP (redis.asyncio), one entry at a time."""
+    from redis.asyncio import Redis
+    r = Redis.from_url(REDIS)
+    stream = "orders" + SUFFIX
+    await r.xgroup_create(stream, "billing", id="0", mkstream=True)
+    print("ready", flush=True)
+    seen = 0
+    while seen < 2:
+        for _, entries in await r.xreadgroup("billing", "worker-1", {stream: ">"}, count=1, block=2000) or []:
+            for entry_id, fields in entries:
+                seen += 1
+                await r.xack(stream, "billing", entry_id)
+                try:
+                    charge({"id": int(fields[b"id"])})
+                except RuntimeError:
+                    pass
+    await r.xreadgroup("billing", "worker-1", {stream: ">"}, count=1, block=100)  # ends the last entry's recording
+    await r.delete(stream)
+    await r.aclose()
+
+
+def pubsub():
+    """Two subscriptions to the orders topic: billing's streaming pull calls back for each message; audit is pulled."""
+    from google.api_core.exceptions import DeadlineExceeded
+    from google.cloud import pubsub_v1
+    publisher, subscriber = pubsub_v1.PublisherClient(), pubsub_v1.SubscriberClient()
+    topic = publisher.topic_path(PUBSUB_PROJECT, "orders" + SUFFIX)
+    billing = subscriber.subscription_path(PUBSUB_PROJECT, "billing" + SUFFIX)
+    audit = subscriber.subscription_path(PUBSUB_PROJECT, "audit" + SUFFIX)
+    publisher.create_topic(name=topic)
+    for name in (billing, audit):
+        subscriber.create_subscription(name=name, topic=topic)
+    orders, finished = [], threading.Event()
+
+    def on_order(message):
+        message.ack()
+        orders.append(message)
+        try:
+            charge(json.loads(message.data))
+        finally:
+            if len(orders) == 2:
+                finished.set()
+    streaming = subscriber.subscribe(billing, on_order)
+    print("ready", flush=True)
+    seen = 0
+    while seen < 2:
+        try:
+            got = subscriber.pull(subscription=audit, max_messages=2, timeout=5).received_messages
+        except DeadlineExceeded:
+            continue
+        for m in got:
+            seen += 1
+            Audit().record(m.message.data)
+        if got:
+            subscriber.acknowledge(subscription=audit, ack_ids=[m.ack_id for m in got])
+    subscriber.pull(subscription=audit, max_messages=1, return_immediately=True, timeout=5)  # ends the last batch's recording
+    finished.wait(20)
+    streaming.cancel()
+    for name in (billing, audit):
+        subscriber.delete_subscription(subscription=name)
+    publisher.delete_topic(topic=topic)
+
+
+def servicebus():
+    """The shipments queue, received in batches; the orders topic's billing subscription, iterated (asyncio). Messages
+    left from another run are completed and passed over."""
+    from azure.servicebus import ServiceBusClient
+    from azure.servicebus.aio import ServiceBusClient as AsyncServiceBusClient
+
+    def ours(message):
+        text = lambda v: v.decode() if isinstance(v, bytes) else v
+        return {text(k): text(v) for k, v in (message.application_properties or {}).items()}.get("run") == SUFFIX
+
+    with ServiceBusClient.from_connection_string(SERVICEBUS) as client, client.get_queue_receiver("shipments") as receiver:
+        for stale in receiver.receive_messages(max_message_count=50, max_wait_time=1):
+            receiver.complete_message(stale)
+
+        async def billing():
+            async with AsyncServiceBusClient.from_connection_string(SERVICEBUS) as aclient, \
+                    aclient.get_subscription_receiver("orders", "billing", max_wait_time=15) as subscription:
+                seen = 0
+                async for message in subscription:
+                    await subscription.complete_message(message)
+                    if ours(message):
+                        seen += 1
+                        charge(json.loads(str(message)))
+                    if seen == 2:
+                        break
+        topic = threading.Thread(target=asyncio.run, args=(billing(),))
+        topic.start()
+        print("ready", flush=True)
+        seen = 0
+        while seen < 3:
+            for message in receiver.receive_messages(max_message_count=2, max_wait_time=5):
+                receiver.complete_message(message)
+                if ours(message):
+                    seen += 1
+                    try:
+                        charge(json.loads(str(message)))
+                    except RuntimeError:
+                        pass
+        topic.join(30)
 
 
 def sqs():
