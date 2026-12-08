@@ -7,7 +7,7 @@ import os from "node:os";
 import http from "node:http";
 import path from "node:path";
 import { spawn, spawnSync } from "node:child_process";
-import { stitchRecordings, codeFlowToMermaid, gqlLabels } from "../public/js/trace.js";
+import { stitchRecordings, codeFlowToMermaid, gqlLabels, gqlSse } from "../public/js/trace.js";
 import { writeStitched } from "../server/runs.js";
 
 const root = path.join(import.meta.dirname, "..");
@@ -260,6 +260,11 @@ test("FastAPI streaming: generators, server-sent events, gzip, and a client that
   const gz = by("/sync").find((q) => hdrOf(q.responseHeaders, "content-encoding") === "gzip");
   assert.equal(gz.responseBody, "line 0\nline 1\nline 2\n", "a gzipped stream is undone");
   assert.equal(by("/sse")[0].responseBody, '[{"n": 0, "token": "<hidden>"}, {"n": 1, "token": "<hidden>"}, {"event": "done", "data": "[DONE]"}] (3 events)', "server-sent events as a list, secrets hidden");
+  const sse = by("/sse")[0];
+  assert.deepEqual(sse.events.map((e) => e.m), ['{"n": 0, "token": "<hidden>"}', '{"n": 1, "token": "<hidden>"}', '{"event": "done", "data": "[DONE]"}'], "and each as it went out");
+  assert.ok(sse.eventCount === 3 && sse.events.every((e, i) => e.t > 0 && (i === 0 || e.t >= sse.events[i - 1].t)), "with when");
+  const sseHit = stitchRecordings(docs.filter((d) => d.request.path === "/sse"))[0].source;
+  assert.match(sseHit, /--\)Client: event \{"n": 0, "token": "‹hidden›"\}[\s\S]*--\)Client: event \{"event": "done"[\s\S]*streams-->>Client: reply 200, event stream · 3 events · /, "drawn among the code that sent them");
   const f = by("/forever")[0];
   assert.equal(f.disconnected, true, "the client went away");
   assert.ok(f.responseParts >= 2);
@@ -447,6 +452,57 @@ class C:
     def __repr__(self): return "C(n=1, token='x')"
 print(f.SafeRepr().repr(C()))`], { cwd: root, encoding: "utf8" });
   assert.equal(unit.stdout, 'mutation { login(user: "ann", password: "<hidden>") { token } }\nC(n=1, token=\'<hidden>\')\n', unit.stderr);
+});
+
+const hasGqlSse = hasFastapi && spawnSync(py, ["-c", "import ariadne.contrib.sse, requests, httpx_sse, sseclient"]).status === 0;
+test("GraphQL subscriptions over server-sent events: Ariadne served, read with httpx-sse and sseclient, each event read as GraphQL on both sides", { skip: !hasGqlSse && "ariadne, httpx-sse and sseclient-py aren't installed", timeout: 60000 }, async () => {
+  const runs = fs.mkdtempSync(path.join(os.tmpdir(), "untangle-gql-sse-"));
+  const port = freePort(), cwd = path.join(root, "test/asgi");
+  const server = runPy(py, ["--requests", "--runs", runs, "--service", "api", "gql_sse_server.py", String(port)], { cwd, stdio: ["ignore", "pipe", "pipe"] });
+  let ran;
+  try {
+    await waitForLine(server, "listening");
+    await waitFor(`http://127.0.0.1:${port}/docs`);
+    ran = await runToEnd(runPy(py, ["--out", path.join(runs, "app.json"), "--service", "app", "gql_sse_client.py", String(port)], { cwd, stdio: ["ignore", "pipe", "pipe"] }));
+    await waitForFiles(runs, (f) => f.endsWith(".json") && f !== "app.json", 4); // three subscriptions and /docs
+  } finally { await stopAll([server]); }
+  assert.equal(ran.code, 0, "the client program works as before");
+  const app = JSON.parse(fs.readFileSync(path.join(runs, "app.json"), "utf8"));
+  const docs = fs.readdirSync(runs).filter((f) => f.endsWith(".json") && f !== "app.json").map((f) => JSON.parse(fs.readFileSync(path.join(runs, f), "utf8")))
+    .filter((d) => d.request.path === "/graphql/");
+  assert.doesNotMatch(JSON.stringify([app, docs]), /tk-808|k-4242/, "the token in each result and the key in the Authorization header are hidden");
+  // the server keeps each event as it sent it, with when
+  const served = (name) => docs.find((d) => d.request.requestBody.includes(name)).request;
+  assert.deepEqual(docs.map((d) => d.request.eventCount).sort(), [2, 3, 4]);
+  const ticks = served("OnTicks");
+  assert.deepEqual(ticks.events.map((e) => JSON.parse(e.m).event), ["next", "next", "next", "complete"]);
+  assert.ok(ticks.events[1].t - ticks.events[0].t >= 5, "each when it went out (the resolver waits 10 ms between ticks)");
+  assert.equal(served("forever").disconnected, true, "the client stopped reading the endless one");
+  // labels, for the client's events and the server's
+  for (const h of app.hops) assert.ok(gqlSse(h.requestBody, h.events, h.path), `line ${h.callLine} is GraphQL`);
+  assert.deepEqual(gqlSse(served("Broken").requestBody, served("Broken").events).labels.map((l) => l.label + (l.error ? " (error)" : "")),
+    ['next Broken {"broken":1}', "errors in Broken: the feed went away (error)", "complete Broken"]);
+  // joined: the client's call is the subscription; its events among the code that read them; no second client
+  const [r] = stitchRecordings([app, ...docs]);
+  assert.match(r.source, /app__gql_sse_client_py->>api: GraphQL over SSE \/graphql\/: subscribe OnTicks\(count: 3\)\n\s+api->>api__gql_sse_server_py: ticks\(/);
+  assert.match(r.source, /api--\)app__gql_sse_client_py: next OnTicks \{"ticks":\{"n":0,"token":"‹hidden›"\}\}\n\s+app__gql_sse_client_py->>app__gql_sse_client_py: handle\(/);
+  assert.match(r.source, /api--\)app__gql_sse_client_py: complete OnTicks\n\s+api--\)app__gql_sse_client_py: stream ended · 4 events/);
+  assert.match(r.source, /api--\)app__gql_sse_client_py: errors in Broken: the feed went away/);
+  assert.match(r.source, /GraphQL over SSE \/graphql\/: subscription \{ forever \}[\s\S]*app__gql_sse_client_py-\)api: stopped reading · 2 events/);
+  assert.doesNotMatch(r.source, /actor Client/, "the server's events aren't drawn twice");
+  assert.match(r.source, /%% sql: \d+ \{"k":"sse",[^\n]*"g":"next OnTicks/, "the editor's box gets the label");
+  // the server alone (a browser subscribed): each event goes out right after the code that made it
+  const alone = stitchRecordings(docs).map((x) => x.source).join("\n");
+  assert.match(alone, /title GraphQL over SSE \/graphql\/: subscribe OnTicks\(count: 3\)/);
+  assert.match(alone, /returns \{'n': 0, 'token': '‹hidden›'\}\n\s+api__gql_sse_server_py--\)Client: next OnTicks \{"ticks":\{"n":0/);
+  assert.match(alone, /api--\)Client: complete OnTicks\n\s+api-->>Client: reply 200, event stream · 4 events · /);
+  assert.match(alone, /api-->>Client: reply 200, event stream · 2 events · .* · client went away/);
+  assert.match(alone, /rect rgba\(220,38,38,0\.08\)\n\s+api->>api__gql_sse_server_py: broken\(/);
+  // other shapes: a GET with ?query=, and servers that send bare results
+  const get = gqlSse(null, [{ m: '{"data": {"ticks": {"n": 0}}}' }, { m: '{"errors": [{"message": "no"}]}' }], "/graphql?query=subscription%20S%20%7B%20ticks%20%7B%20n%20%7D%20%7D");
+  assert.equal(get.op, "subscribe S");
+  assert.deepEqual(get.labels.map((l) => l.label), ['next S {"ticks":{"n":0}}', "errors in S: no"]);
+  assert.equal(gqlSse('{"n": 1}', [{ m: "{}" }]), null, "not GraphQL");
 });
 
 test("Kafka with FastAPI: each order reaches both consumer groups (aiokafka and confluent-kafka)", { skip: !hasFastapi && "fastapi, uvicorn and httpx aren't installed", timeout: 60000 }, async () => {

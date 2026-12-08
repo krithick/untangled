@@ -1,0 +1,593 @@
+{
+ "format": "untangle-code-trace",
+ "version": 2,
+ "language": "python",
+ "python": "3.13.18",
+ "service": "app",
+ "root": "/srv/app",
+ "command": [
+  "gql_sse_client.py",
+  "18777"
+ ],
+ "trace": "35c90680261dce7a6e2399f69961279b",
+ "span": "ee38030ea22856a4",
+ "parentSpan": null,
+ "request": null,
+ "startedAt": 1796719711849.318,
+ "duration": 586.879,
+ "truncated": false,
+ "messaging": null,
+ "hops": [
+  {
+   "span": "923ab6373d8d339e",
+   "method": "POST",
+   "host": "127.0.0.1:18777",
+   "path": "/graphql/",
+   "scheme": "http",
+   "caller": 2,
+   "at": 445.447,
+   "callFile": "gql_sse_client.py",
+   "callLine": 24,
+   "callCode": "with httpx.Client() as client, connect_sse(client, \"POST\", URL, headers=HEADERS,",
+   "requestHeaders": [
+    [
+     "host",
+     "127.0.0.1:18777"
+    ],
+    [
+     "accept-encoding",
+     "gzip, deflate"
+    ],
+    [
+     "connection",
+     "keep-alive"
+    ],
+    [
+     "user-agent",
+     "python-httpx/0.28.1"
+    ],
+    [
+     "accept",
+     "text/event-stream"
+    ],
+    [
+     "authorization",
+     "Bearer <hidden>"
+    ],
+    [
+     "cache-control",
+     "no-store"
+    ],
+    [
+     "content-length",
+     "107"
+    ],
+    [
+     "content-type",
+     "application/json"
+    ],
+    [
+     "traceparent",
+     "00-35c90680261dce7a6e2399f69961279b-923ab6373d8d339e-01"
+    ]
+   ],
+   "status": 200,
+   "responseHeaders": [
+    [
+     "date",
+     "Tue, 08 Dec 2026 08:48:31 GMT"
+    ],
+    [
+     "server",
+     "uvicorn"
+    ],
+    [
+     "cache-control",
+     "no-cache"
+    ],
+    [
+     "connection",
+     "keep-alive"
+    ],
+    [
+     "x-accel-buffering",
+     "no"
+    ],
+    [
+     "content-type",
+     "text/event-stream; charset=utf-8"
+    ],
+    [
+     "transfer-encoding",
+     "chunked"
+    ]
+   ],
+   "headersMs": 24.928,
+   "events": [
+    {
+     "t": 486.007,
+     "m": "{\"event\": \"next\", \"data\": {\"data\": {\"ticks\": {\"n\": 0, \"token\": \"<hidden>\"}}}}"
+    },
+    {
+     "t": 497.487,
+     "m": "{\"event\": \"next\", \"data\": {\"data\": {\"ticks\": {\"n\": 1, \"token\": \"<hidden>\"}}}}"
+    },
+    {
+     "t": 508.608,
+     "m": "{\"event\": \"next\", \"data\": {\"data\": {\"ticks\": {\"n\": 2, \"token\": \"<hidden>\"}}}}"
+    },
+    {
+     "t": 509.062,
+     "m": "{\"event\": \"complete\", \"data\": \"\"}"
+    }
+   ],
+   "eventCount": 4,
+   "ended": "server",
+   "end": 509.205,
+   "requestBody": "{\"query\": \"subscription OnTicks($count: Int!) { ticks(count: $count) { n token } }\", \"variables\": {\"count\": 3}}",
+   "responseBody": "[{\"event\": \"next\", \"data\": {\"data\": {\"ticks\": {\"n\": 0, \"token\": \"<hidden>\"}}}}, {\"event\": \"next\", \"data\": {\"data\": {\"ticks\": {\"n\": 1, \"token\": \"<hidden>\"}}}}, {\"event\": \"next\", \"data\": {\"data\": {\"ticks\": {\"n\": 2, \"token\": \"<hidden>\"}}}}, {\"event\": \"complete\", \"data\": \"\"}] (4 events)"
+  },
+  {
+   "span": "cae6e516ab5bfe1a",
+   "method": "POST",
+   "host": "127.0.0.1:18777",
+   "path": "/graphql/",
+   "scheme": "http",
+   "caller": 6,
+   "at": 523.399,
+   "callFile": "gql_sse_client.py",
+   "callLine": 32,
+   "callCode": "async with httpx.AsyncClient() as client, aconnect_sse(client, \"POST\", URL, headers=HEADERS,",
+   "requestHeaders": [
+    [
+     "host",
+     "127.0.0.1:18777"
+    ],
+    [
+     "accept-encoding",
+     "gzip, deflate"
+    ],
+    [
+     "connection",
+     "keep-alive"
+    ],
+    [
+     "user-agent",
+     "python-httpx/0.28.1"
+    ],
+    [
+     "accept",
+     "text/event-stream"
+    ],
+    [
+     "authorization",
+     "Bearer <hidden>"
+    ],
+    [
+     "cache-control",
+     "no-store"
+    ],
+    [
+     "content-length",
+     "42"
+    ],
+    [
+     "content-type",
+     "application/json"
+    ],
+    [
+     "traceparent",
+     "00-35c90680261dce7a6e2399f69961279b-cae6e516ab5bfe1a-01"
+    ]
+   ],
+   "status": 200,
+   "responseHeaders": [
+    [
+     "date",
+     "Tue, 08 Dec 2026 08:48:31 GMT"
+    ],
+    [
+     "server",
+     "uvicorn"
+    ],
+    [
+     "cache-control",
+     "no-cache"
+    ],
+    [
+     "connection",
+     "keep-alive"
+    ],
+    [
+     "x-accel-buffering",
+     "no"
+    ],
+    [
+     "content-type",
+     "text/event-stream; charset=utf-8"
+    ],
+    [
+     "transfer-encoding",
+     "chunked"
+    ]
+   ],
+   "headersMs": 27.864,
+   "events": [
+    {
+     "t": 553.639,
+     "m": "{\"event\": \"next\", \"data\": {\"data\": {\"broken\": 1}}}"
+    },
+    {
+     "t": 556.505,
+     "m": "{\"event\": \"next\", \"data\": {\"errors\": [{\"message\": \"the feed went away\"}]}}"
+    },
+    {
+     "t": 556.897,
+     "m": "{\"event\": \"complete\", \"data\": \"\"}"
+    }
+   ],
+   "eventCount": 3,
+   "ended": "server",
+   "end": 557.0,
+   "requestBody": "{\"query\": \"subscription Broken { broken }\"}",
+   "responseBody": "[{\"event\": \"next\", \"data\": {\"data\": {\"broken\": 1}}}, {\"event\": \"next\", \"data\": {\"errors\": [{\"message\": \"the feed went away\"}]}}, {\"event\": \"complete\", \"data\": \"\"}] (3 events)"
+  },
+  {
+   "span": "4ca50b249c9e79ad",
+   "method": "POST",
+   "host": "127.0.0.1:18777",
+   "path": "/graphql/",
+   "scheme": "http",
+   "caller": 9,
+   "at": 560.113,
+   "callFile": "gql_sse_client.py",
+   "callLine": 40,
+   "callCode": "r = requests.post(URL, headers=HEADERS, json={\"query\": \"subscription { forever }\"}, stream=True)",
+   "requestHeaders": [
+    [
+     "Host",
+     "127.0.0.1:18777"
+    ],
+    [
+     "traceparent",
+     "00-35c90680261dce7a6e2399f69961279b-4ca50b249c9e79ad-01"
+    ],
+    [
+     "User-Agent",
+     "python-requests/2.32.3"
+    ],
+    [
+     "Accept-Encoding",
+     "gzip, deflate"
+    ],
+    [
+     "Accept",
+     "text/event-stream"
+    ],
+    [
+     "Connection",
+     "keep-alive"
+    ],
+    [
+     "Authorization",
+     "Bearer <hidden>"
+    ],
+    [
+     "Cache-Control",
+     "no-store"
+    ],
+    [
+     "Content-Length",
+     "37"
+    ],
+    [
+     "Content-Type",
+     "application/json"
+    ]
+   ],
+   "status": 200,
+   "responseHeaders": [
+    [
+     "date",
+     "Tue, 08 Dec 2026 08:48:31 GMT"
+    ],
+    [
+     "server",
+     "uvicorn"
+    ],
+    [
+     "cache-control",
+     "no-cache"
+    ],
+    [
+     "connection",
+     "keep-alive"
+    ],
+    [
+     "x-accel-buffering",
+     "no"
+    ],
+    [
+     "content-type",
+     "text/event-stream; charset=utf-8"
+    ],
+    [
+     "Transfer-Encoding",
+     "chunked"
+    ]
+   ],
+   "headersMs": 2.506,
+   "events": [
+    {
+     "t": 575.038,
+     "m": "{\"event\": \"next\", \"data\": {\"data\": {\"forever\": 0}}}"
+    },
+    {
+     "t": 585.846,
+     "m": "{\"event\": \"next\", \"data\": {\"data\": {\"forever\": 1}}}"
+    }
+   ],
+   "eventCount": 2,
+   "ended": "client",
+   "end": 586.075,
+   "requestBody": "{\"query\": \"subscription { forever }\"}",
+   "responseBody": "[{\"event\": \"next\", \"data\": {\"data\": {\"forever\": 0}}}, {\"event\": \"next\", \"data\": {\"data\": {\"forever\": 1}}}] (2 events)"
+  }
+ ],
+ "calls": [
+  {
+   "id": 1,
+   "parent": null,
+   "module": "__main__",
+   "cls": null,
+   "name": "<script>",
+   "qualname": "<module>",
+   "file": "gql_sse_client.py",
+   "line": 1,
+   "args": [],
+   "start": 348.78,
+   "defCode": "\"\"\"Test fixture: subscribes to gql_sse_server.py over server-sent events, the way a Python service does it without a",
+   "end": 586.316,
+   "returnLine": 50,
+   "returnCode": "forever()"
+  },
+  {
+   "id": 2,
+   "parent": 1,
+   "module": "__main__",
+   "cls": null,
+   "name": "ticks",
+   "qualname": "ticks",
+   "file": "gql_sse_client.py",
+   "line": 23,
+   "args": [],
+   "start": 406.107,
+   "callFile": "gql_sse_client.py",
+   "callLine": 48,
+   "callCode": "ticks()",
+   "defCode": "def ticks():",
+   "end": 509.508,
+   "returnLine": 24,
+   "returnCode": "with httpx.Client() as client, connect_sse(client, \"POST\", URL, headers=HEADERS,",
+   "returns": "None"
+  },
+  {
+   "id": 3,
+   "parent": 2,
+   "module": "__main__",
+   "cls": null,
+   "name": "handle",
+   "qualname": "handle",
+   "file": "gql_sse_client.py",
+   "line": 19,
+   "args": [
+    [
+     "data",
+     "'{\"data\": {\"ticks\"...en\": \"<hidden>\"}}}'"
+    ]
+   ],
+   "start": 486.406,
+   "callFile": "gql_sse_client.py",
+   "callLine": 28,
+   "callCode": "handle(event.data)",
+   "defCode": "def handle(data):",
+   "end": 486.442,
+   "returnLine": 20,
+   "returnCode": "return json.loads(data).get(\"data\")",
+   "returns": "{'ticks': {'n': 0, 'token': '<hidden>'}}"
+  },
+  {
+   "id": 4,
+   "parent": 2,
+   "module": "__main__",
+   "cls": null,
+   "name": "handle",
+   "qualname": "handle",
+   "file": "gql_sse_client.py",
+   "line": 19,
+   "args": [
+    [
+     "data",
+     "'{\"data\": {\"ticks\"...en\": \"<hidden>\"}}}'"
+    ]
+   ],
+   "start": 497.722,
+   "callFile": "gql_sse_client.py",
+   "callLine": 28,
+   "callCode": "handle(event.data)",
+   "defCode": "def handle(data):",
+   "end": 497.765,
+   "returnLine": 20,
+   "returnCode": "return json.loads(data).get(\"data\")",
+   "returns": "{'ticks': {'n': 1, 'token': '<hidden>'}}"
+  },
+  {
+   "id": 5,
+   "parent": 2,
+   "module": "__main__",
+   "cls": null,
+   "name": "handle",
+   "qualname": "handle",
+   "file": "gql_sse_client.py",
+   "line": 19,
+   "args": [
+    [
+     "data",
+     "'{\"data\": {\"ticks\"...en\": \"<hidden>\"}}}'"
+    ]
+   ],
+   "start": 508.88,
+   "callFile": "gql_sse_client.py",
+   "callLine": 28,
+   "callCode": "handle(event.data)",
+   "defCode": "def handle(data):",
+   "end": 508.916,
+   "returnLine": 20,
+   "returnCode": "return json.loads(data).get(\"data\")",
+   "returns": "{'ticks': {'n': 2, 'token': '<hidden>'}}"
+  },
+  {
+   "id": 6,
+   "parent": 1,
+   "module": "__main__",
+   "cls": null,
+   "name": "broken",
+   "qualname": "broken",
+   "file": "gql_sse_client.py",
+   "line": 31,
+   "args": [],
+   "start": 511.042,
+   "async": true,
+   "callFile": "gql_sse_client.py",
+   "callLine": 49,
+   "callCode": "asyncio.run(broken())",
+   "defCode": "async def broken():",
+   "end": 557.942,
+   "returnLine": 32,
+   "returnCode": "async with httpx.AsyncClient() as client, aconnect_sse(client, \"POST\", URL, headers=HEADERS,",
+   "returns": "None"
+  },
+  {
+   "id": 7,
+   "parent": 6,
+   "module": "__main__",
+   "cls": null,
+   "name": "handle",
+   "qualname": "handle",
+   "file": "gql_sse_client.py",
+   "line": 19,
+   "args": [
+    [
+     "data",
+     "'{\"data\": {\"broken\": 1}}'"
+    ]
+   ],
+   "start": 553.831,
+   "callFile": "gql_sse_client.py",
+   "callLine": 36,
+   "callCode": "handle(event.data)",
+   "defCode": "def handle(data):",
+   "end": 553.864,
+   "returnLine": 20,
+   "returnCode": "return json.loads(data).get(\"data\")",
+   "returns": "{'broken': 1}"
+  },
+  {
+   "id": 8,
+   "parent": 6,
+   "module": "__main__",
+   "cls": null,
+   "name": "handle",
+   "qualname": "handle",
+   "file": "gql_sse_client.py",
+   "line": 19,
+   "args": [
+    [
+     "data",
+     "'{\"errors\": [{\"mes...feed went away\"}]}'"
+    ]
+   ],
+   "start": 556.639,
+   "callFile": "gql_sse_client.py",
+   "callLine": 36,
+   "callCode": "handle(event.data)",
+   "defCode": "def handle(data):",
+   "end": 556.664,
+   "returnLine": 20,
+   "returnCode": "return json.loads(data).get(\"data\")",
+   "returns": "None"
+  },
+  {
+   "id": 9,
+   "parent": 1,
+   "module": "__main__",
+   "cls": null,
+   "name": "forever",
+   "qualname": "forever",
+   "file": "gql_sse_client.py",
+   "line": 39,
+   "args": [],
+   "start": 558.261,
+   "callFile": "gql_sse_client.py",
+   "callLine": 50,
+   "callCode": "forever()",
+   "defCode": "def forever():",
+   "end": 586.238,
+   "returnLine": 45,
+   "returnCode": "r.close()",
+   "returns": "None"
+  },
+  {
+   "id": 10,
+   "parent": 9,
+   "module": "__main__",
+   "cls": null,
+   "name": "handle",
+   "qualname": "handle",
+   "file": "gql_sse_client.py",
+   "line": 19,
+   "args": [
+    [
+     "data",
+     "'{\"data\": {\"forever\": 0}}'"
+    ]
+   ],
+   "start": 575.204,
+   "callFile": "gql_sse_client.py",
+   "callLine": 42,
+   "callCode": "handle(event.data)",
+   "defCode": "def handle(data):",
+   "end": 575.228,
+   "returnLine": 20,
+   "returnCode": "return json.loads(data).get(\"data\")",
+   "returns": "{'forever': 0}"
+  },
+  {
+   "id": 11,
+   "parent": 9,
+   "module": "__main__",
+   "cls": null,
+   "name": "handle",
+   "qualname": "handle",
+   "file": "gql_sse_client.py",
+   "line": 19,
+   "args": [
+    [
+     "data",
+     "'{\"data\": {\"forever\": 1}}'"
+    ]
+   ],
+   "start": 586.0,
+   "callFile": "gql_sse_client.py",
+   "callLine": 42,
+   "callCode": "handle(event.data)",
+   "defCode": "def handle(data):",
+   "end": 586.024,
+   "returnLine": 20,
+   "returnCode": "return json.loads(data).get(\"data\")",
+   "returns": "{'forever': 1}"
+  }
+ ],
+ "exitCode": 0,
+ "failure": null
+}

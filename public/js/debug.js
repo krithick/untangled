@@ -4,7 +4,7 @@
    The model (steps, stepping, variables) is in debugmodel.js. Source files come from GET /api/source; when a
    file isn't in this folder, the lines the recording kept are shown instead. */
 import { api, esc } from "/js/api.js";
-import { gqlLabels, hitTitle, hopSpans } from "/js/trace.js";
+import { gqlLabels, gqlSse, hitTitle, hopSpans } from "/js/trace.js";
 import * as D from "/js/debugmodel.js";
 
 const $ = (id) => document.getElementById(id);
@@ -170,9 +170,10 @@ const wsHtml = (h, gq = h.method === "WS" && gqlLabels(h.messages, h.protocol)) 
   + (h.messages || []).map((m, i) => `<pre class="body${gq && gq[i] && gq[i].error ? " err" : ""}">${m.d === "in" ? "→ received" : "← sent"} at ${esc(Math.round(m.t))} ms${gq && gq[i] ? ` · ${esc(gq[i].label)}` : ""}\n${esc(pretty(m.m))}</pre>`).join("")
   + (h.close ? `<small>Closed ${esc(h.close.code)}${h.close.by ? ` by the ${esc(h.close.by)}` : " (the connection was lost)"}${h.close.reason ? `: ${esc(h.close.reason)}` : ""}</small>` : "")
   + (h.open ? `<small>Still open when the recording ended.</small>` : ""));
-/* Server-sent events an outgoing call read, each with when, and how the stream ended. */
-const eventsHtml = (h) => (!Array.isArray(h.events) ? "" : `<small>Events (${h.eventCount ?? h.events.length}${h.events.length < (h.eventCount || 0) ? `, the first ${h.events.length} kept` : ""})</small>`
-  + h.events.map((e) => `<pre class="body">→ event at ${esc(Math.round(e.t))} ms\n${esc(pretty(e.m))}</pre>`).join("")
+/* Server-sent events an outgoing call read (or a request sent: no kind), each with when, read as GraphQL when they
+   answer a GraphQL operation, and how the stream ended. */
+const eventsHtml = (h, gs = Array.isArray(h.events) && gqlSse(h.requestBody, h.events, h.path)) => (!Array.isArray(h.events) ? "" : `<small>${gs ? `GraphQL events · ${esc(gs.op)}` : "Events"} (${h.eventCount ?? h.events.length}${h.events.length < (h.eventCount || 0) ? `, the first ${h.events.length} kept` : ""})</small>`
+  + h.events.map((e, i) => { const g = gs && gs.labels[i]; return `<pre class="body${g && g.error ? " err" : ""}">${h.at != null ? "→ event" : "← event sent"} at ${esc(Math.round(e.t))} ms${g ? ` · ${esc(g.label)}` : ""}\n${esc(pretty(e.m))}</pre>`; }).join("")
   + (h.ended ? `<small>${h.ended === "server" ? "The server ended the stream" : "This program stopped reading"}${h.end != null && h.at != null ? ` after ${esc(took(h))}` : ""}.</small>` : h.open ? `<small>Still being read when the recording ended.</small>` : ""));
 /* A streamed response: " · streamed in 8 parts, the first after 12 ms". */
 const streamText = (h) => (h.responseParts > 1 ? ` · streamed in ${h.responseParts} parts${h.firstPartMs != null ? `, the first after ${h.firstPartMs < 1000 ? `${h.firstPartMs} ms` : `${(h.firstPartMs / 1000).toFixed(2)} s`}` : ""}` : "");

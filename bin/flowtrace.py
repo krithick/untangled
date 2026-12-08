@@ -219,6 +219,7 @@ class Request:
         self.ws_count = 0                 # all its messages, kept or not
         self.close = None                 # how it closed: {code, by: "client" | "server", reason?}
         self.protocol = None              # its subprotocol, as accepted ("graphql-transport-ws")
+        self.sse = None                   # asgi: answered with server-sent events: {events: [{t, m}], eventCount}
 
     def ws_message(self, direction, msg):
         """A WebSocket message received (websocket.receive) or sent (websocket.send)."""
@@ -548,7 +549,11 @@ class Recorder:
                         req.headers[1] = header_pairs(msg.get("headers") or [])
                     if req.bodies is not None:
                         h = {bytes(k).decode("latin-1").lower(): bytes(v).decode("latin-1") for k, v in msg.get("headers") or []}
-                        req.bodies[1] = BodyTap(h.get("content-type", ""), h.get("content-encoding"))
+                        if is_event_stream(h.get("content-type")):  # each event as it goes out (EventTap)
+                            req.sse = {}
+                            req.bodies[1] = EventTap((req, req.sse), h.get("content-type", ""), h.get("content-encoding"))
+                        else:
+                            req.bodies[1] = BodyTap(h.get("content-type", ""), h.get("content-encoding"))
                 elif kind == "websocket.send" and req.ws is not None:
                     req.ws_message("out", msg)
                 elif kind == "websocket.accept" and req.ws is not None:
@@ -958,6 +963,9 @@ class Recorder:
             doc["firstPartMs"] = round(req.first_part * 1000, 1)
         if req.disconnected:
             doc["disconnected"] = True
+        if req.sse is not None:  # server-sent events: each as it was sent
+            doc["events"] = req.sse.get("events", [])
+            doc["eventCount"] = req.sse.get("eventCount", 0)
         if req.ws is not None:  # a WebSocket connection: its messages, how many there were, and how it closed
             doc["messages"] = req.ws
             doc["messageCount"] = req.ws_count

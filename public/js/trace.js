@@ -345,6 +345,7 @@ function stitchTrace(group, opts) {
   const reached = new Map(); // span of an outgoing call → the recordings it reached (HTTP: one; Kafka: one per consumer)
   for (const d of group) if (d.parentSpan) { if (!reached.has(d.parentSpan)) reached.set(d.parentSpan, []); reached.get(d.parentSpan).push(d); }
   for (const list of reached.values()) list.sort((a, b) => (a.startedAt || 0) - (b.startedAt || 0));
+  const readBy = new Set(group.flatMap((d) => (d.hops || []).filter((h) => Array.isArray(h.events)).map((h) => h.span))); // calls whose events the caller recorded
   const allSpans = new Set(group.flatMap((d) => (d.hops || []).flatMap(hopSpans)));
   const roots = group.filter((d) => !d.parentSpan || !allSpans.has(d.parentSpan)).sort((a, b) => (a.startedAt || 0) - (b.startedAt || 0));
   // Relative to opts.base (the folder local mode serves) when every service is in it, else to their common folder.
@@ -372,6 +373,10 @@ function stitchTrace(group, opts) {
     const q = d.request, client = () => peer || name("client", "Client", true), events = [];
     const gq = (q && q.method === "WS" && gqlLabels(q.messages, q.protocol)) || [];
     (q && q.method === "WS" && q.messages || []).slice(0, MAX_WS_DRAWN).forEach((m, i) => events.push({ t: m.t, make: (here) => wsMessageNode(m, client(), here, false, gq[i]) }));
+    if (q && Array.isArray(q.events) && !peer && !readBy.has(d.parentSpan)) { // server-sent events this request sent, to a client nobody recorded (else drawn as it read them)
+      const gs = (gqlSse(q.requestBody, q.events, q.path) || {}).labels || [];
+      q.events.slice(0, MAX_WS_DRAWN).forEach((e, i) => events.push({ t: e.t, make: (here) => sseEventNode(e, client(), here, gs[i], true) }));
+    }
     for (const h of d.hops || []) { // server-sent events come from the recorded service, if it was, or the host
       if (h.kind === "ws" && wsTarget(h)) continue;
       const target = h.kind !== "ws" && (reached.get(h.span) || [])[0];
@@ -470,9 +475,10 @@ function stitchTrace(group, opts) {
       const entry = name(svcKey(r.service || "service"), r.service || "service");
       const client = name("client", "Client", true);
       first.push(client);
-      const q = r.request, grpc = q.method === "GRPC", failed = grpc && !!q.status && q.status !== "OK";
-      const n = { from: client, to: entry, label: grpc ? `${rpcName(q.path)} (gRPC)` : `${q.method || "?"} ${q.path || ""}`,
-        reply: grpc ? `${q.status || "OK"}${failed && q.error ? `: ${q.error}` : ""} · ${ms(r.duration || 0)}` : `reply${typeof q.status === "number" ? ` ${q.status}` : ""}${q.responseParts > 1 ? `, streamed in ${q.responseParts} parts` : ""} · ${ms(r.duration || 0)}${q.disconnected ? " · client went away" : ""}`,
+      const q = r.request, grpc = q.method === "GRPC", failed = grpc && !!q.status && q.status !== "OK", gs = gqlSse(q.requestBody, q.events, q.path);
+      const parts = Array.isArray(q.events) ? `, event stream · ${countOf(q.eventCount ?? q.events.length, "event")}` : q.responseParts > 1 ? `, streamed in ${q.responseParts} parts` : "";
+      const n = { from: client, to: entry, label: grpc ? `${rpcName(q.path)} (gRPC)` : gs ? gqlSseLabel(q.path, gs) : `${q.method || "?"} ${q.path || ""}`,
+        reply: grpc ? `${q.status || "OK"}${failed && q.error ? `: ${q.error}` : ""} · ${ms(r.duration || 0)}` : `reply${typeof q.status === "number" ? ` ${q.status}` : ""}${parts} · ${ms(r.duration || 0)}${q.disconnected ? " · client went away" : ""}`,
         error: failed || (typeof q.status === "number" && q.status >= 500), callAt: null, retAt: null, quiet: false, kids: nodesOf(r, entry) };
       if (q.requestBody || q.responseBody || q.requestHeaders || q.responseHeaders) n.sql = { k: grpc ? "grpc" : "http", q: grpc ? String(q.path || "") : `${q.method || "?"} ${q.path || ""}`,
         ...(typeof q.status === "number" || grpc && q.status ? { s: q.status } : {}), ...(grpc && q.error ? { e: q.error } : {}),
@@ -542,8 +548,8 @@ export function gqlLabels(messages, protocol) {
       case "subscribe": case "start": {
         const name = gqlOperation(p);
         ops.set(String(v.id), name);
-        const vars = p && p.variables && typeof p.variables === "object" ? Object.entries(p.variables).map(([k, x]) => `${k}: ${JSON.stringify(x)}`).join(", ") : "";
-        return { label: `subscribe ${name}${vars ? `(${squash(vars, 40)})` : ""}`, error: false, op: name };
+        const vars = gqlVars(p);
+        return { label: `${name.includes("{") ? "" : "subscribe "}${name}${vars ? `(${squash(vars, 40)})` : ""}`, error: false, op: name };
       }
       case "next": case "data": {
         const errs = p && Array.isArray(p.errors) && p.errors.length ? p.errors : null;
@@ -560,6 +566,47 @@ export function gqlLabels(messages, protocol) {
     }
   });
 }
+/* GraphQL over server-sent events (the graphql-sse protocol's "next" and "complete" events, or events of bare results
+   as some servers send them): a call whose request carries a GraphQL document (a JSON body, or ?query= for GET) and is
+   answered with events. gqlSse(body, events, path) gives { op: "subscribe OnTicks(count: 3)", labels: per event
+   { label, error } or null }, or null when it isn't GraphQL. */
+function gqlRequest(body, path) {
+  const v = typeof body === "string" ? gqlJson(body) : body && typeof body === "object" ? body : null;
+  if (v && typeof v.query === "string") return v;
+  const qs = String(path || "").split("?")[1];
+  if (!qs) return null;
+  const p = new URLSearchParams(qs), query = p.get("query");
+  if (!query) return null;
+  let variables = null;
+  try { variables = p.get("variables") ? JSON.parse(p.get("variables")) : null; } catch { variables = null; }
+  return { query, operationName: p.get("operationName") || undefined, variables };
+}
+const gqlVars = (p) => (p && p.variables && typeof p.variables === "object" ? Object.entries(p.variables).map(([k, x]) => `${k}: ${JSON.stringify(x)}`).join(", ") : "");
+export function gqlSse(body, events, path) {
+  const p = gqlRequest(body, path);
+  if (!p || !Array.isArray(events)) return null;
+  const name = gqlOperation(p), vars = gqlVars(p), kind = (String(p.query).match(/^\s*(query|mutation|subscription)\b/) || [, "query"])[1];
+  const result = (r) => {
+    const errs = r && Array.isArray(r.errors) && r.errors.length ? r.errors : null;
+    if (errs) return { label: `errors in ${name}: ${squash(errs.map((e) => (e && e.message) || "?").join("; "), 50)}`, error: true };
+    return { label: `next ${name} ${squash(JSON.stringify(r && r.data !== undefined ? r.data : r), 50)}`, error: false };
+  };
+  return {
+    op: `${name.includes("{") ? "" : `${kind === "subscription" ? "subscribe" : kind} `}${name}${vars ? `(${squash(vars, 40)})` : ""}`,
+    labels: events.map((e) => {
+      const v = gqlJson(e.m);
+      if (!v) return null;
+      if (typeof v.event === "string" && "data" in v) {
+        if (v.event === "complete") return { label: `complete ${name}`, error: false };
+        if (v.event === "next") return result(v.data && typeof v.data === "object" ? v.data : null);
+        return { label: v.event, error: false };
+      }
+      return "data" in v || Array.isArray(v.errors) ? result(v) : null; // a bare result
+    }),
+  };
+}
+/* "GraphQL over SSE /graphql: subscribe OnTicks(count: 3)" */
+const gqlSseLabel = (path, gs) => `GraphQL over SSE ${shortPath(String(path || "").split("?")[0])}: ${gs.op}`;
 /* A connection's protocol, for its label: "GraphQL over WebSocket /graphql (graphql-transport-ws)". */
 const wsLabel = (path, protocol, messages) => (gqlLabels(messages, protocol) ? `GraphQL over WebSocket ${shortPath(path)}${protocol ? ` (${protocol})` : ""}`
   : `WebSocket ${shortPath(path)}${protocol ? ` (${protocol})` : ""}`);
@@ -612,10 +659,11 @@ function wsHopEvents(h, peer) {
    read it, and how the stream ended: "stream ended · 3 events · 1.2 s" from the server, or "stopped reading · ..." when
    this program let go first. */
 const countOf = (n, what) => `${n} ${what}${n === 1 ? "" : "s"}`;
-function sseEventNode(e, peer, here) {
+function sseEventNode(e, peer, here, gq = null, sent = false) {
   const text = String(e.m || "").replace(/\s+/g, " ");
-  const n = { from: peer, to: here, arrow: "--)", label: `event ${text.length > 60 ? text.slice(0, 59) + "…" : text}`, quiet: true, error: false,
-    callAt: null, retAt: null, kids: [], sql: { k: "sse", m: e.m, t: ms(e.t || 0) } };
+  const n = { from: sent ? here : peer, to: sent ? peer : here, arrow: "--)", label: gq ? gq.label : `event ${text.length > 60 ? text.slice(0, 59) + "…" : text}`,
+    quiet: true, error: !!(gq && gq.error), callAt: null, retAt: null, kids: [],
+    sql: { k: "sse", m: e.m, t: ms(e.t || 0), ...(sent ? { d: "sent" } : {}), ...(gq ? { g: gq.label } : {}) } };
   n.sig = `sse:${e.m}`;
   return n;
 }
@@ -627,7 +675,8 @@ function sseEndNode(h, here, peer) {
   return n;
 }
 function sseHopEvents(h, peer) {
-  const out = (h.events || []).slice(0, MAX_WS_DRAWN).map((e) => ({ t: e.t, make: (here) => sseEventNode(e, peer(), here) }));
+  const gq = (gqlSse(h.requestBody, h.events, h.path) || {}).labels || [];
+  const out = (h.events || []).slice(0, MAX_WS_DRAWN).map((e, i) => ({ t: e.t, make: (here) => sseEventNode(e, peer(), here, gq[i]) }));
   if (h.ended && h.end != null) out.push({ t: h.end, make: (here) => sseEndNode(h, here, peer()) });
   return out;
 }
@@ -654,6 +703,8 @@ export function hitTitle(d) {
   if (d.messaging) return `Message on ${d.messaging.topic}`;
   if (!d.request) return `Run of ${scriptName(d)}`;
   if (d.request.method === "WS") return `${gqlLabels(d.request.messages, d.request.protocol) ? "GraphQL over WebSocket" : "WebSocket"} ${d.request.path}`;
+  const gs = gqlSse(d.request.requestBody, d.request.events, d.request.path);
+  if (gs) return gqlSseLabel(d.request.path, gs);
   return d.request.method === "GRPC" ? `gRPC ${String(d.request.path || "").replace(/^\//, "")}` : `${d.request.method} ${d.request.path}`;
 }
 
@@ -742,8 +793,8 @@ function httpNode(h, from, to, callAt, kids = []) {
   const took = h.end != null && h.at != null ? ` · ${ms(h.end - h.at)}` : "";
   const grpc = h.kind === "grpc"; // status is a gRPC code name ("OK", "NOT_FOUND"), not an HTTP number
   const failed = !!h.error || (grpc ? !!h.status && h.status !== "OK" : h.status >= 500);
-  const label = grpc ? `${rpcName(h.path)} (gRPC${h.streaming ? `, ${h.streaming}` : ""})` : `${h.method} ${shortPath(h.path)}`;
-  const sse = Array.isArray(h.events) && !h.error;
+  const sse = Array.isArray(h.events) && !h.error, gs = sse && gqlSse(h.requestBody, h.events, h.path);
+  const label = grpc ? `${rpcName(h.path)} (gRPC${h.streaming ? `, ${h.streaming}` : ""})` : gs ? gqlSseLabel(h.path, gs) : `${h.method} ${shortPath(h.path)}`;
   const reply = h.error ? `failed: ${h.error}` : grpc && h.status ? `${h.status}${h.detail && h.status !== "OK" ? `: ${h.detail}` : ""}${took}`
     : sse ? `reply ${h.status}, event stream${h.headersMs != null ? ` · ${ms(h.headersMs)}` : ""}${h.open ? ` · still being read when the recording ended (${countOf(h.eventCount || 0, "event")})` : ""}`
     : h.status ? `reply ${h.status}${took}` : `no reply${took}`;
