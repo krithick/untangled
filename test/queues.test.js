@@ -264,3 +264,14 @@ test("background work: each APScheduler job run, and each call of an --entry fun
   assert.match(src("Job sync_inventory"), /%% sql: 0 \{"k":"job","q":"sync_inventory","id":"inventory","tr":"date\[/);
   assert.match(src("Call of jobs.poll_feed"), /actor Background[\s\S]*Background->>jobs: call poll_feed\n\s+jobs->>jobs__jobs_py: poll_feed\(page=1\)/);
 });
+
+test("background work in a process pool: --entry functions run in workers the forkserver forked, or spawned, are recorded", { timeout: 60000 }, () => {
+  const s = setup(), methods = process.platform === "win32" ? ["spawn"] : ["forkserver", "spawn"];
+  const r = spawnSync(py, [flowtrace, "--requests", "--runs", s.runs, "--service", "pool", "--entry", "pool:square", "--entry", "crunch", "pool.py", ...methods],
+    { cwd: dir, env: s.env, encoding: "utf8" });
+  assert.equal(r.status, 0, r.stderr);
+  const docs = load(s.runs), of = (p) => docs.filter((d) => d.request.path === p);
+  assert.deepEqual(of("pool:crunch").map((d) => d.calls[0].returns), methods.map(() => "13"));
+  assert.deepEqual(of("pool:square").map((d) => d.calls[0].returns).sort(), methods.flatMap(() => ["4", "9"]).sort(),
+    "each call in a worker process, though there the script runs as __mp_main__");
+});

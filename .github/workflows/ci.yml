@@ -70,3 +70,7 @@ jobs:
       - run: npm test
         env:
           UNTANGLE_TEST_PYTHON: ${{ steps.py.outputs.python-path }}
+          # the runner's own TEMP is a short 8.3 path (C:\Users\RUNNER~1\...); recordings hold real paths, which
+          # the tests compare with the folders they made there
+          TEMP: ${{ runner.temp }}
+          TMP: ${{ runner.temp }}

@@ -5250,7 +5250,7 @@ def start_attached(o):
 def follow_spawned(o):
     """Processes started with multiprocessing's spawn are new interpreters, which the recorder isn't in: hypercorn's
     workers (even its default one), uvicorn's --workers and --reload, and on Windows and macOS any multiprocessing
-    child. Once the program imports multiprocessing.spawn, the command line it gives a child (python -c "from
+    child (and the forkserver, below). Once the program imports multiprocessing.spawn, the command line it gives a child (python -c "from
     multiprocessing.spawn import spawn_main; spawn_main(...)") gets a few statements in front, on the same line (a
     Windows command line), that load this file and call start_attached with o (the parent's folder, service and
     options), before the child runs anything else. Children it starts are followed in turn. The path and o go in
@@ -5276,6 +5276,27 @@ def follow_spawned(o):
         get_command_line._untangle = True
         spawn.get_command_line = get_command_line
     when_imported("multiprocessing.spawn", hook)
+
+    def forkserver_hook():
+        # The forkserver (the default start method on Linux from Python 3.14: ProcessPoolExecutor, multiprocessing's
+        # Pool) is started the same way, through util.spawnv_passfds, and forks each child from itself: with the
+        # recorder started in it, every child it forks has it too, as gunicorn's forked workers do.
+        util = sys.modules.get("multiprocessing.util")
+        original = getattr(util, "spawnv_passfds", None)
+        if original is None or getattr(original, "_untangle", False):
+            return
+
+        @functools.wraps(original)
+        def spawnv_passfds(path, args, passfds):
+            args = list(args)
+            if "-c" in args[:-1]:
+                i = args.index("-c") + 1
+                if "multiprocessing.forkserver import main" in args[i]:  # not the resource tracker, also started here
+                    args[i] = boot + args[i]
+            return original(path, args, passfds)
+        spawnv_passfds._untangle = True
+        util.spawnv_passfds = spawnv_passfds
+    when_imported("multiprocessing.forkserver", forkserver_hook)
 
 
 def watch_c_threads(rec, threads=None):
