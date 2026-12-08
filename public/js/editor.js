@@ -117,35 +117,40 @@ const SVG_CSS=`
 .a-name{font:400 12.5px ${SYS};fill:var(--ink);pointer-events:none}
 .a-key{font:600 10.5px ${MONO};pointer-events:none}
 .k-PK{fill:var(--pk)}.k-FK{fill:var(--fk)}.k-UK{fill:var(--uk)}
-.fn-shape{fill:var(--panel);stroke:var(--node-line);stroke-width:1.4}
+.fn-shape{fill:var(--panel);stroke:var(--svc,var(--node-line));stroke-width:1.4}
 .fn-shape.diamond{fill:var(--head)}
 .fn-shape.stadium,.fn-shape.circle{fill:var(--accent-soft);stroke:var(--accent)}
 .fn-sub{stroke:var(--node-line);stroke-width:1.2}
 .fn-text{font:500 13px ${SYS};fill:var(--ink);pointer-events:none}
 .note-dot{fill:var(--accent);pointer-events:none}
 .edge-hit{fill:none;stroke:rgba(0,0,0,0);stroke-width:16}
-.edge-line{fill:none;stroke:var(--edge);stroke-width:1.5;pointer-events:none}
+.edge-line{fill:none;stroke:var(--svc,var(--edge));stroke-width:1.5;pointer-events:none}
 .edge.dashed .edge-line{stroke-dasharray:6 5}
 .edge.dotted .edge-line{stroke-dasharray:2 5;stroke-linecap:round;stroke-width:1.8}
 .edge.thick .edge-line{stroke-width:3.2}
-.mk{fill:none;stroke:var(--edge);stroke-width:1.5;pointer-events:none}
+.mk{fill:none;stroke:var(--svc,var(--edge));stroke-width:1.5;pointer-events:none}
 .mk-c{fill:var(--canvas);stroke:var(--edge);stroke-width:1.5;pointer-events:none}
-.arrow{fill:var(--edge);pointer-events:none}
+.arrow{fill:var(--svc,var(--edge));pointer-events:none}
 .lbl rect{fill:var(--panel);stroke:var(--line);stroke-width:1}
 .lbl text{font:400 11.5px ${SYS};fill:var(--muted);pointer-events:none}
 .knob{fill:var(--panel);stroke:var(--edge);stroke-width:1.2;opacity:0}
-.lifeline{stroke:var(--node-line);stroke-width:1.2;stroke-dasharray:4 4}
+.lifeline{stroke:var(--svc,var(--node-line));stroke-width:1.2;stroke-dasharray:4 4}
 .actor-s{fill:none;stroke:var(--ink);stroke-width:1.6}
 .lbl-seq{font:400 11.5px ${SYS};fill:var(--ink);pointer-events:none}
 .note-box{fill:var(--accent-soft);stroke:var(--accent);stroke-width:1}
 .note-t{font:400 11.5px ${SYS};fill:var(--ink);pointer-events:none}
 .seqnum circle{fill:var(--ink)}.seqnum text{font:600 10px ${SYS};fill:var(--panel)}
 .end-knob{fill:var(--panel);stroke:var(--accent);stroke-width:1.5;opacity:0}
-.seq-frame{fill:none;stroke:var(--node-line);stroke-width:1.2;pointer-events:none}
-.seq-tab{fill:var(--head);stroke:var(--node-line);stroke-width:1.2}
+.seq-frame{fill:none;stroke:var(--blk,var(--node-line));stroke-width:1.2;pointer-events:none}
+.seq-tab{fill:var(--blk-soft,var(--head));stroke:var(--blk,var(--node-line));stroke-width:1.2}
+.seq-rect{pointer-events:none}
+.seq-box-t{font:600 12px ${SYS};fill:var(--ink);pointer-events:none}
+.seq-box-dot{fill:var(--svc,var(--muted));pointer-events:none}
+.seq-box-hit{fill:transparent;cursor:pointer}
+.svc-bar{pointer-events:none}
 .seq-tab-t{font:600 11px ${SYS};fill:var(--ink);pointer-events:none}
 .seq-cond{font:500 11px ${SYS};fill:var(--muted);pointer-events:none}
-.seq-mid{stroke:var(--node-line);stroke-width:1.2;stroke-dasharray:5 4;pointer-events:none}
+.seq-mid{stroke:var(--blk,var(--node-line));stroke-width:1.2;stroke-dasharray:5 4;pointer-events:none}
 .act-bar{fill:var(--head);stroke:var(--node-line);stroke-width:1.2;pointer-events:none}
 .act-mark{fill:var(--panel);stroke:var(--node-line);stroke-width:1.2}
 .act-t{font:700 11px ${SYS};fill:var(--muted);pointer-events:none}
@@ -207,7 +212,7 @@ let seq=0;const nid=()=>"n"+(++seq);
 const V={tx:0,ty:0,k:1};
 /* Tool and selection state. sel = {type:"node", id} | {type:"edge", i} | null. src = first box picked by Connect.
    focusId = the node Focus is locked on. mview = showing Mermaid's own drawing of an editable diagram. */
-const S={sel:null,connect:false,src:null,snap:true,focus:false,focusId:null};
+const S={sel:null,connect:false,src:null,snap:true,focus:false,focusId:null,focusBox:null};
 /* Walkthrough state. Flowcharts and state diagrams: trail = visited node ids, etrail = edge indexes taken.
    Sequence diagrams: si = index of the current row in M.edges. */
 const W={on:false,trail:[],etrail:[]};
@@ -497,12 +502,12 @@ function buildModel(src,keepPositions){
   src=stripFront(src);
   if(kind==="seq"){const P=parseSeq(src);
     if(P.unsupported)return {model:{kind:"view",type:"sequenceDiagram",src:src.trim(),why:`It uses "${P.unsupported.word}" on line ${P.unsupported.line}, which can't be edited yet.`,dir:"TD",nodes:[],edges:[]},errors:[]};
-    const nodes=P.parts.map(p=>({id:nid(),key:p.key,text:p.text,shape:p.shape,attrs:[],note:P.meta.notes[p.key]||"",x:0,y:0}));
+    const nodes=P.parts.map(p=>({id:nid(),key:p.key,text:p.text,shape:p.shape,attrs:[],note:P.meta.notes[p.key]||"",box:p.box,x:0,y:0}));
     const ids=new Map(nodes.map(n=>[n.key,n.id]));
     const edges=P.items.map(it=>({t:it.t,a:it.a?ids.get(it.a):null,b:it.b?ids.get(it.b):null,label:it.label||"",arrow:it.arrow||"->>",act:it.act||"",pos:it.pos||"",kind:it.kind||"",on:!!it.on,bend:null}));
     if(P.meta.code){let k=0;edges.forEach(e=>{if(e.t==="msg"){const c=P.meta.code[k++];if(c)e.code=c}})} // the code a recorded message came from
     if(P.meta.sql){let k=0;edges.forEach(e=>{if(e.t==="msg"){const q=P.meta.sql[k++];if(q)e.sql=q}})} // the SQL a recorded query message ran
-    return {model:{kind:"seq",dir:"TD",title:P.title,auto:P.auto,nodes,edges},errors:P.errors}}
+    return {model:{kind:"seq",dir:"TD",title:P.title,auto:P.auto,nodes,edges,boxes:P.boxes.map(b=>({color:b.color,label:b.label}))},errors:P.errors}}
   const P=kind==="er"?parseER(src):kind==="state"?parseState(src):kind==="class"?parseClass(src):parseFlow(src);
   if(P.unsupported)return {model:{kind:"view",type:firstWord(src),src:src.trim(),why:`It uses "${P.unsupported.word}" on line ${P.unsupported.line}, which can't be edited yet.`,dir:"TD",nodes:[],edges:[]},errors:[]};
   const mk=P.kind;
@@ -561,7 +566,7 @@ function toMermaidBody(){
 }
 
 /* Serialises M for undo. Add any NEW model field here, or undo will silently lose it. */
-const snapshot=()=>JSON.stringify({kind:M.kind,flavor:M.flavor,dir:M.dir,lineStyle:M.lineStyle,pre:M.pre,acc:M.acc,type:M.type,src:M.src,why:M.why,title:M.title,auto:M.auto,nodes:M.nodes.map(({id,key,text,shape,attrs,note,x,y,g,desc,members,stereo,generic})=>({id,key,text,shape,attrs,note,x,y,g,desc,members,stereo,generic})),edges:M.edges});
+const snapshot=()=>JSON.stringify({kind:M.kind,flavor:M.flavor,dir:M.dir,lineStyle:M.lineStyle,pre:M.pre,acc:M.acc,type:M.type,src:M.src,why:M.why,title:M.title,auto:M.auto,boxes:M.boxes,nodes:M.nodes.map(({id,key,text,shape,attrs,note,x,y,g,desc,members,stereo,generic,box})=>({id,key,text,shape,attrs,note,x,y,g,desc,members,stereo,generic,box})),edges:M.edges});
 /* Records an undo step if the model really changed since `snap`. */
 function pushHistory(snap){if(snap&&snap!==snapshot()){history.push(snap);if(history.length>100)history.shift()}$("t-undo").disabled=!history.length}
 /* Wrap every model change in mutate(): it records an undo step, then redraws, updates the code tab,
@@ -744,6 +749,8 @@ function arrowHead(p,u){const n={x:-u.y,y:u.x},b={x:p.x+u.x*11,y:p.y+u.y*11};ret
 function litSets(){
   if(M.kind==="seq"){
     if(W.on){const e=M.edges[W.si];return {mode:"seqwalk",si:W.si,nodes:new Set(e?[e.a,e.b].filter(Boolean):[])}}
+    if(S.focusBox!=null&&(M.boxes||[])[S.focusBox]){const nodes=new Set(M.nodes.filter(n=>n.box===S.focusBox).map(n=>n.id)),edges=new Set();
+      M.edges.forEach((e,i)=>{if(nodes.has(e.a)||nodes.has(e.b))edges.add(i)});return {mode:"focus",nodes,edges}}
     if(!S.focus||!S.focusId||!byId(S.focusId))return null;const nodes=new Set([S.focusId]),edges=new Set();
     M.edges.forEach((e,i)=>{if(e.a===S.focusId||e.b===S.focusId){edges.add(i);if(e.a)nodes.add(e.a);if(e.b)nodes.add(e.b)}});
     return {mode:"focus",nodes,edges}}
@@ -1028,6 +1035,7 @@ svg.addEventListener("pointerdown",ev=>{
     if(dbl&&M.kind==="view"&&!READONLY){const t=ev.target.closest&&ev.target.closest("#mview text");if(t){ev.preventDefault();viewTextEdit(t);return}}
     svg.setPointerCapture(ev.pointerId);drag={mode:"pan",sx:ev.clientX,sy:ev.clientY,tx:V.tx,ty:V.ty};svg.classList.add("panning");return}
   if(READONLY){svg.setPointerCapture(ev.pointerId);
+    if(M.kind==="seq"&&kind==="box"&&!W.on){boxFocus(+a);drag={mode:"pan",sx:ev.clientX,sy:ev.clientY,tx:V.tx,ty:V.ty};return}
     if(W.on){if(M.kind==="seq"&&(kind==="rel"||kind==="end")){walkTo(+a);return}
       if(M.kind==="flow"&&kind==="node"){const cur=W.trail[W.trail.length-1];const ei=M.edges.findIndex(e=>e.a===cur&&e.b===a);if(ei>=0){walkStep(ei);return}}}
     else{S.sel=(kind==="node"||kind==="title"||kind==="attr"||kind==="mem")?{type:"node",id:a}:(kind==="rel"||kind==="label"||kind==="end")?{type:"edge",i:+a}:null;draw();inspector()}
@@ -1152,15 +1160,17 @@ const SEQ_BLOCK=/^(loop|alt|else|opt|par|and|critical|option|break|rect|end|box|
 /* sequenceDiagram text → participants plus an ORDERED list of rows:
    msg, note, open (loop/alt/opt/par/critical/break/rect), mid (else/and/option), close (end), act (activate/deactivate). */
 function parseSeq(src){
-  const parts=new Map(),items=[],meta={layout:{},bends:[],notes:{}};let auto=false,title="",unsupported=null,depth=0;const errors=[];
-  const ensure=(k,type,label)=>{if(!parts.has(k))parts.set(k,{key:k,text:label||k,shape:type||"participant"});else{const p=parts.get(k);if(type)p.shape=type;if(label)p.text=label}return k};
+  const parts=new Map(),items=[],meta={layout:{},bends:[],notes:{}},boxes=[];let auto=false,title="",unsupported=null,depth=0,box=null;const errors=[];
+  const ensure=(k,type,label)=>{if(!parts.has(k))parts.set(k,{key:k,text:label||k,shape:type||"participant",box:null});else{const p=parts.get(k);if(type)p.shape=type;if(label)p.text=label}return k};
   src.split(/\r?\n/).forEach((raw,i)=>{
     const t=raw.trim().replace(/;\s*$/,"");if(!t)return;
     if(t.startsWith("%%")){parseMeta(t,meta);return}
     if(/^sequenceDiagram\b/.test(t))return;
     if(/^autonumber\b/.test(t)){auto=true;return}
     let m=t.match(/^title\s*:?\s*(.*)$/i);if(m){title=m[1].trim();return}
-    m=t.match(/^(participant|actor)\s+(\S+?)(?:\s+as\s+(.+))?$/);if(m){ensure(m[2],m[1],m[3]&&m[3].trim());return}
+    m=t.match(/^(participant|actor)\s+(\S+?)(?:\s+as\s+(.+))?$/);if(m){ensure(m[2],m[1],m[3]&&m[3].trim());if(box&&parts.get(m[2]).box===null)parts.get(m[2]).box=boxes.length-1;return}
+    m=t.match(/^box\b\s*(.*)$/i);if(m&&!box&&!depth){box=boxSpec(m[1]);boxes.push(box);return}
+    if(/^end$/.test(t)&&box&&!depth){box=null;return}
     m=t.match(/^note\s+(left of|right of|over)\s+([^\s,:]+)(?:\s*,\s*([^\s:]+))?\s*:\s*(.*)$/i);
     if(m){ensure(m[2]);if(m[3])ensure(m[3]);items.push({t:"note",pos:m[1].toLowerCase(),a:m[2],b:m[3]||null,label:m[4]});return}
     m=t.match(/^([^\s:<>+\-]+?)\s*(-->>|->>|-->|->|--x|-x|--\)|-\))\s*([+-]?)\s*([^\s:<>+\-]+?)\s*:\s*(.*)$/);
@@ -1172,12 +1182,40 @@ function parseSeq(src){
     if(SEQ_BLOCK.test(t)){if(!unsupported)unsupported={word:t.split(/\s+/)[0].toLowerCase(),line:i+1};return}
     errors.push(i+1);
   });
-  return {parts:[...parts.values()],items,auto,title,meta,errors,unsupported};
+  return {parts:[...parts.values()],items,auto,title,meta,errors,unsupported,boxes};
 }
+/* "box rgba(59,111,224,0.08) orders" → {color, label}. Mermaid takes the first word as the colour when it is one. */
+function boxSpec(s){s=String(s||"").trim();
+  let m=s.match(/^(rgba?\([^)]*\)|hsla?\([^)]*\)|#[0-9a-fA-F]{3,8}\b|transparent\b)\s*(.*)$/);
+  if(!m){const w=s.split(/\s+/)[0];if(/^[a-zA-Z]+$/.test(w)&&isColorWord(w))m=[s,w,s.slice(w.length).trim()]}
+  return m?{color:m[1],label:m[2]}:{color:"",label:s}}
+const isColorWord=w=>{try{return typeof CSS!=="undefined"&&CSS.supports?CSS.supports("color",w):/^(aqua|blue|green|red|purple|orange|pink|gray|grey|teal|yellow|olive|navy|maroon|lime|silver|white|black|cyan|magenta|gold|violet|indigo|brown|tan|salmon|coral|khaki|lavender|beige|ivory|azure|crimson|plum|orchid)$/i.test(w)}catch{return false}};
+/* A colour as [r,g,b,a] (any CSS colour, read back through a canvas), or null. */
+const RGB=new Map();
+function rgbOf(c){if(!c||c==="transparent")return null;if(RGB.has(c))return RGB.get(c);let v=null;
+  const m=String(c).match(/^rgba?\(\s*(\d+)[\s,]+(\d+)[\s,]+(\d+)(?:[\s,/]+([\d.]+%?))?\s*\)$/);
+  if(m)v=[+m[1],+m[2],+m[3],m[4]===undefined?1:m[4].endsWith("%")?parseFloat(m[4])/100:+m[4]];
+  else{try{const x=(rgbOf.ctx||(rgbOf.ctx=document.createElement("canvas").getContext("2d")));x.fillStyle="#000";x.fillStyle=c;const f=x.fillStyle;
+    const h=f.match(/^#([0-9a-f]{2})([0-9a-f]{2})([0-9a-f]{2})$/i);if(h)v=[parseInt(h[1],16),parseInt(h[2],16),parseInt(h[3],16),1];
+    else{const r=f.match(/^rgba?\((\d+),\s*(\d+),\s*(\d+)(?:,\s*([\d.]+))?\)$/);if(r)v=[+r[1],+r[2],+r[3],r[4]===undefined?1:+r[4]]}}catch{}}
+  RGB.set(c,v);return v}
+/* For a participant box's colour: the band's fill, and a stronger version for its heads, lifelines and messages.
+   A very light colour (Mermaid's "Aqua") is darkened so lines in it stay readable. */
+function svcColors(c){const v=rgbOf(c);if(!v)return null;let [r,g,b]=v;const lum=(0.299*r+0.587*g+0.114*b)/255;
+  if(lum>0.62){const k=0.62/lum;r=Math.round(r*k);g=Math.round(g*k);b=Math.round(b*k)}
+  return {line:`rgb(${r},${g},${b})`,fill:`rgb(${v[0]},${v[1]},${v[2]})`,alpha:v[3]<1?Math.max(0.06,Math.min(0.3,v[3])):0.12}}
+/* Each kind of block has its colour, so loops, alternatives and parallel parts can be told apart at a glance. */
+const BOX_RGB=["59,111,224","15,148,136","139,92,246","219,39,119","22,163,74","8,145,178","234,88,12","79,70,229","202,138,4","100,116,139"];
+const hexOf=c=>{const v=rgbOf(c)||[100,116,139];return "#"+v.slice(0,3).map(x=>x.toString(16).padStart(2,"0")).join("")};
+const BLOCK_RGB={loop:"59,111,224",alt:"202,138,4",opt:"15,148,136",par:"139,92,246",critical:"220,38,38",break:"219,39,119"};
 /* Sequence model → Mermaid text. Skips activations that would be invalid (ending one that never started). */
 function seqToMermaid(){
   const k=id=>byId(id).key;const L=["sequenceDiagram"];if(M.title)L.push(`    title ${M.title}`);if(M.auto)L.push("    autonumber");
-  M.nodes.forEach(n=>L.push(`    ${n.shape==="actor"?"actor":"participant"} ${n.key}${n.text&&n.text!==n.key?` as ${n.text}`:""}`));
+  const boxes=M.boxes||[];let inBox=null;
+  M.nodes.forEach(n=>{const bx=n.box!=null&&boxes[n.box]?n.box:null;
+    if(bx!==inBox){if(inBox!==null)L.push("    end");if(bx!==null){const b=boxes[bx];L.push(`    box${b.color?" "+b.color:""}${b.label?" "+b.label:""}`)}inBox=bx}
+    L.push(`${inBox!==null?"        ":"    "}${n.shape==="actor"?"actor":"participant"} ${n.key}${n.text&&n.text!==n.key?` as ${n.text}`:""}`)});
+  if(inBox!==null)L.push("    end");
   const stack=[],active=new Map(),ind=()=>"    ".repeat(stack.length+1),MID={alt:"else",par:"and",critical:"option"};
   const on=id=>active.set(id,(active.get(id)||0)+1),off=id=>{const c=active.get(id)||0;if(!c)return false;active.set(id,c-1);return true};
   M.edges.forEach(e=>{
@@ -1204,7 +1242,8 @@ function noteBox(e,cx){const xa=cx.get(e.a);let x0,x1;const tl=Math.min(240,tw(e
    Sequence diagrams save no layout: node order is column order and edge order is row order. */
 function seqLayout(){
   const N=M.nodes;N.forEach(n=>{n.w=Math.ceil(Math.max(96,tw(n.text,"node")+30));n.h=n.shape==="actor"?66:42});
-  const head=N.length?Math.max(42,...N.map(n=>n.h)):42;
+  const boxed=N.some(n=>n.box!=null&&(M.boxes||[])[n.box]);
+  const head=(N.length?Math.max(42,...N.map(n=>n.h)):42)+(boxed?30:0); // room above the heads for the boxes' names
   const idx=new Map(N.map((n,i)=>[n.id,i]));
   const gaps=N.map((n,i)=>i<N.length-1?Math.max(150,(n.w+N[i+1].w)/2+50):0);
   M.edges.forEach(e=>{if(e.t!=="msg")return;const i=idx.get(e.a),j=idx.get(e.b);if(i===undefined||j===undefined)return;
@@ -1227,22 +1266,34 @@ function openHead(p,u){const n={x:-u.y,y:u.x},b={x:p.x+u.x*10,y:p.y+u.y*10};retu
 /* SVG for a sequence diagram: lifelines, block frames, activation bars, messages, notes, participant heads. */
 function renderSeq(plain){
   seqLayout();const {cx,rows,head,bottom}=M._seq;const L=plain?null:litSets();let out="",heads="";
-  M.nodes.forEach(n=>{const x=cx.get(n.id);let cls="node";
+  /* participant boxes (Mermaid's box ... end): a coloured band per service behind its participants, named at the top;
+     its colour also marks the participants' heads and lifelines and the messages they send */
+  const boxes=M.boxes||[],colOf=new Map(),runs=[];
+  M.nodes.forEach((n,i)=>{const bx=n.box!=null&&boxes[n.box]?n.box:null;if(bx===null)return;const c=svcColors(boxes[bx].color);if(c)colOf.set(n.id,c);
+    const r=runs[runs.length-1];if(r&&r.bx===bx&&r.j===i-1){r.j=i;r.nodes.push(n)}else runs.push({bx,j:i,nodes:[n]})});
+  runs.forEach(r=>{const b=boxes[r.bx],c=svcColors(b.color),x0=Math.min(...r.nodes.map(n=>n.x))-14,x1=Math.max(...r.nodes.map(n=>n.x+n.w))+14;
+    const dim=L&&!r.nodes.some(n=>L.nodes.has(n.id))?" dim":"",lw=b.label?Math.min(x1-x0-16,tw(b.label,"lbl")+20):0;
+    out+=`<g class="seq-box${dim}"${c?` style="--svc:${c.line}"`:""}><rect x="${x0}" y="2" width="${x1-x0}" height="${bottom-4}" rx="10" fill="${c?c.fill:"var(--head)"}" fill-opacity="${c?c.alpha:0.6}" stroke="${c?c.line:"var(--line)"}" stroke-opacity=".35"/>`
+      +(b.label?`<circle class="seq-box-dot" cx="${x0+13}" cy="17" r="4"/>`+T("seq-box-t",x0+22,21,b.label,"lbl"):"")+(plain?"":`<rect class="seq-box-hit" data-hit="box:${r.bx}" x="${x0}" y="2" width="${Math.max(40,lw+20)}" height="28"><title>Click to focus on ${esc(b.label||"this box")}</title></rect>`)+`</g>`});
+  M.nodes.forEach(n=>{const x=cx.get(n.id);let cls="node";const sc=colOf.get(n.id),st=sc?` style="--svc:${sc.line}"`:"";
     if(!plain){if(S.sel&&S.sel.type==="node"&&S.sel.id===n.id)cls+=" sel";if(S.src===n.id)cls+=" src";if(L&&!L.nodes.has(n.id))cls+=" dim"}
-    out+=`<line class="lifeline${cls.includes(" dim")?" dim":""}" x1="${x}" x2="${x}" y1="${head}" y2="${bottom}"/>`;
+    out+=`<line class="lifeline${cls.includes(" dim")?" dim":""}"${st} x1="${x}" x2="${x}" y1="${head}" y2="${bottom}"/>`;
     const noteDot=n.note&&n.note.trim()?`<circle class="note-dot" cx="${n.w-7}" cy="${n.shape==="actor"?7:7}" r="4"/>`:"";
     const shape=n.shape==="actor"
       ?`<rect class="row-hit" data-hit="node:${n.id}" width="${n.w}" height="${n.h}"/><g transform="translate(${n.w/2},3)"><circle class="actor-s" cx="0" cy="8" r="8"/><path class="actor-s" d="M0 16V32M-12 22H12M0 32L-10 44M0 32L10 44"/></g>${T("fn-text",n.w/2,n.h-5,n.text,"node","middle")}`
-      :`<rect class="fn-shape" data-hit="node:${n.id}" width="${n.w}" height="${n.h}" rx="6"/>${T("fn-text",n.w/2,n.h/2+4.5,n.text,"node","middle")}`;
-    heads+=`<g class="${cls}" transform="translate(${n.x},${n.y})">${shape}${noteDot}</g>`});
+      :`<rect class="fn-shape" data-hit="node:${n.id}" width="${n.w}" height="${n.h}" rx="6"/>${sc?`<rect class="svc-bar" width="${n.w}" height="${n.h}" rx="6" fill="${sc.fill}" fill-opacity="${Math.min(0.22,sc.alpha+0.06)}"/>`:""}${T("fn-text",n.w/2,n.h/2+4.5,n.text,"node","middle")}`;
+    heads+=`<g class="${cls}"${st} transform="translate(${n.x},${n.y})">${shape}${noteDot}</g>`});
   let num=0;
   const ecls=i=>{let c="edge";if(!plain){if(S.sel&&S.sel.type==="edge"&&S.sel.i===i)c+=" sel";
     if(L){if(L.mode==="seqwalk")c+=i<L.si?" walked":i===L.si?" walked cur":" dim";else if(!L.edges.has(i))c+=" dim"}}return c};
   /* frames for loop/alt/opt/... and activation bars */
-  const xs=[...cx.values()],fx0=Math.min(...xs,0)-80,fx1=Math.max(...xs,0)+80;let frames="",bars="";const stack=[],act=new Map();
+  const xs=[...cx.values()],fx0=(xs.length?Math.min(...xs):0)-80,fx1=(xs.length?Math.max(...xs):0)+80;let frames="",bars="";const stack=[],act=new Map();
   const closeFrame=(f,y1,ci)=>{const x0=fx0+f.depth*10,x1=fx1-f.depth*10,tw0=Math.max(46,tw(f.kind,"lbl")+22);
-    const lab=f.label?`[${f.label}]`:"";
-    frames+=`<g class="${ecls(f.i)}"><rect class="seq-frame" x="${x0}" y="${f.y}" width="${x1-x0}" height="${y1-f.y}"/>
+    if(f.kind==="rect"){const c=rgbOf(f.label)?f.label:"rgba(128,128,128,0.1)"; // Mermaid's rect: a coloured background behind its messages
+      frames+=`<g class="${ecls(f.i)}"><rect class="seq-rect" x="${x0}" y="${f.y}" width="${x1-x0}" height="${y1-f.y}" rx="6" fill="${esc(c)}"/>${plain?"":`<rect class="row-hit" data-hit="rel:${f.i}" x="${x0}" y="${f.y}" width="${x1-x0}" height="10"/>`}
+        ${ci!==null&&!plain?`<g data-hit="rel:${ci}" class="${ecls(ci)}"><rect class="row-hit frame-end" x="${x0}" y="${y1-6}" width="${x1-x0}" height="12"/></g>`:""}</g>`;return}
+    const lab=f.label?`[${f.label}]`:"",rgb=BLOCK_RGB[f.kind];
+    frames+=`<g class="${ecls(f.i)}"${rgb?` style="--blk:rgb(${rgb});--blk-soft:rgba(${rgb},.16)"`:""}><rect class="seq-frame" x="${x0}" y="${f.y}" width="${x1-x0}" height="${y1-f.y}"/>
       <g data-hit="rel:${f.i}" class="frame-tab"><rect class="row-hit" x="${x0}" y="${f.y}" width="${tw0+(lab?tw(lab,"lbl")+24:0)}" height="24"/><path class="seq-tab" d="M${x0} ${f.y}H${x0+tw0}V${f.y+14}L${x0+tw0-8} ${f.y+22}H${x0}Z"/>${T("seq-tab-t",x0+8,f.y+15,f.kind,"lbl")}${lab?T("seq-cond",x0+tw0+10,f.y+16,lab,"lbl"):""}</g>
       ${f.mids.map(m=>`<g class="${ecls(m.i)}" data-hit="rel:${m.i}"><rect class="row-hit" x="${x0}" y="${m.y-8}" width="${x1-x0}" height="22"/><line class="seq-mid" x1="${x0}" x2="${x1}" y1="${m.y}" y2="${m.y}"/>${T("seq-cond",x0+10,m.y+14,m.label?`[${m.label}]`:"[else]","lbl")}</g>`).join("")}
       ${ci!==null&&!plain?`<g data-hit="rel:${ci}" class="${ecls(ci)}"><rect class="row-hit frame-end" x="${x0}" y="${y1-6}" width="${x1-x0}" height="12"/></g>`:""}</g>`};
@@ -1278,7 +1329,8 @@ function renderSeq(plain){
     const hit=self?`<rect class="row-hit" data-hit="rel:${i}" x="${xa}" y="${y-34}" width="${Math.max(70,lw+64)}" height="48"/>`
       :`<rect class="row-hit" data-hit="rel:${i}" x="${Math.min(xa,xb)}" y="${y-26}" width="${Math.max(20,Math.abs(xb-xa))}" height="36"/>`;
     const ends=plain||self?"":`<circle class="end-knob" data-hit="end:${i}:a" cx="${xa}" cy="${y}" r="7"/><circle class="end-knob" data-hit="end:${i}:b" cx="${xb}" cy="${y}" r="7"/>`;
-    out+=`<g class="${cls}${dashed?" dashed":""}">${plain?"":hit}<path class="edge-line" d="${path}"/>${marks}${T("lbl-seq",tx,ty,e.label,"lbl",self?"start":"middle","up")}${numB}${ends}</g>`;
+    const ec=colOf.get(e.a);
+    out+=`<g class="${cls}${dashed?" dashed":""}"${ec?` style="--svc:${ec.line}"`:""}>${plain?"":hit}<path class="edge-line" d="${path}"/>${marks}${T("lbl-seq",tx,ty,e.label,"lbl",self?"start":"middle","up")}${numB}${ends}</g>`;
   });
   return out+heads;
 }
@@ -1290,8 +1342,10 @@ function seqBBox(){seqLayout();const {cx,bottom}=M._seq;let x0=1e9,x1=-1e9;
 function nearestLifeline(x,max){let best=null,d=max||1e9;M.nodes.forEach(n=>{const dd=Math.abs(M._seq.cx.get(n.id)-x);if(dd<d){d=dd;best=n}});return best}
 /* Pointer handling for sequence diagrams: drag a participant sideways (seqcol), a row up or down (seqrow),
    or a message end onto another lifeline (seqend). */
+function boxFocus(i){const b=(M.boxes||[])[i];S.focusBox=S.focusBox===i||!b?null:i;draw();if(S.focusBox!==null)toast(`Showing the messages of ${b.label||"this box"}. Click its name again to show everything.`)}
 function seqDown(ev,kind,a,b,w){
   svg.setPointerCapture(ev.pointerId);
+  if(kind==="box"&&!W.on){boxFocus(+a);drag={mode:"pan",sx:ev.clientX,sy:ev.clientY,tx:V.tx,ty:V.ty};return}
   if(W.on){if(kind==="rel"||kind==="end")walkTo(+a);else drag={mode:"pan",sx:ev.clientX,sy:ev.clientY,tx:V.tx,ty:V.ty};return}
   if(S.connect&&(kind==="node"||kind==="bg"||kind==="rel")){const n=kind==="node"?byId(a):nearestLifeline(w.x,40);if(n){seqConnect(n);return}}
   if(kind==="node"){if(S.focus&&!S.focusId)S.focusId=a;if(!(S.sel&&S.sel.type==="node"&&S.sel.id===a)){S.sel={type:"node",id:a};draw();inspector()}
@@ -1303,12 +1357,16 @@ function seqDown(ev,kind,a,b,w){
 }
 function seqMove(w){
   if(drag.mode==="seqcol"){const others=M.nodes.filter(x=>x!==drag.n);const k=others.filter(x=>M._seq.cx.get(x.id)<w.x).length;const cur=M.nodes.indexOf(drag.n);
-    if(k!==cur){M.nodes.splice(cur,1);M.nodes.splice(k,0,drag.n);drag.moved=true;draw()}}
+    if(k!==cur){M.nodes.splice(cur,1);M.nodes.splice(k,0,drag.n);drag.moved=true;
+      const l=M.nodes[k-1],r=M.nodes[k+1],n=drag.n,bl=l?l.box??null:null,br=r?r.box??null:null; // dropped inside a group's band: it joins it
+      if(bl!==null&&bl===br)n.box=bl;else if(n.box!=null&&n.box!==bl&&n.box!==br&&M.nodes.some(x=>x!==n&&x.box===n.box))n.box=null; // left its group (a group of one moves with it)
+      draw()}}
   else if(drag.mode==="seqrow"){const ys=M._seq.rows.map(r=>r.y);const it=M.edges[drag.i];const k=M.edges.map((_,j)=>j).filter(j=>j!==drag.i&&ys[j]<w.y).length;
     if(k!==drag.i){M.edges.splice(drag.i,1);M.edges.splice(k,0,it);drag.i=k;S.sel={type:"edge",i:k};drag.moved=true;draw()}}
   else if(drag.mode==="seqend"){const n=nearestLifeline(w.x);const e=M.edges[drag.i];if(n&&e[drag.end]!==n.id){e[drag.end]=n.id;drag.moved=true;draw()}}
 }
 function seqDouble(kind,a,b,w){
+  if(kind==="box"){boxFocus(+a);return} // a quick second click on a band's name toggles back
   if(kind==="node"){const n=byId(a);edit(`node:${a}`,n.text,v=>{if(v.trim()&&v.trim()!==n.text)mutate(()=>{n.text=v.trim()})})}
   else if(kind==="rel"||kind==="end"){const e=M.edges[+a];if(e.t==="close"||e.t==="act")return;edit(`rel:${a}`,e.label,v=>{if(v.trim()!==e.label)mutate(()=>{e.label=v.trim()||"…"})},w)}
   else if(kind==="bg")seqAddPart();
@@ -1424,10 +1482,22 @@ function seqInspector(){
     const codeList=LOCAL&&where.size?`<p class="eyebrow">Its code</p><div class="codefiles">${[...where].slice(0,8).map(([f,l])=>`<button class="btn code-open" type="button" data-file="${esc(f)}" data-line="${l}" data-class="${esc(String(n.text).split(": ").pop())}" title="Open ${esc(f)}">${esc(f)}<small>:${l}</small></button>`).join("")}</div>`:"";
     pane.innerHTML=`<p class="eyebrow">Participant · id <code>${esc(n.key)}</code></p>${codeList}${field("i-text","Name",n.text)}
       <div class="field"><label for="i-type">Drawn as</label><select class="in" id="i-type"><option value="participant"${n.shape!=="actor"?" selected":""}>Box (system)</option><option value="actor"${n.shape==="actor"?" selected":""}>Stick figure (person)</option></select></div>
+      <div class="field"><label for="i-box">Group (a coloured band, Mermaid's box)</label><select class="in" id="i-box"><option value="">(none)</option>${(M.boxes||[]).map((b,k)=>`<option value="${k}"${n.box===k?" selected":""}>${esc(b.label||`Group ${k+1}`)}</option>`).join("")}<option value="new">New group…</option></select></div>
+      ${n.box!=null&&(M.boxes||[])[n.box]?`<div class="field"><label for="i-boxc">Group colour</label><input class="in" type="color" id="i-boxc" value="${hexOf(M.boxes[n.box].color)}"></div>`:""}
       ${field("i-note","Notes (shown in Walkthrough)",n.note,true)}
       <div class="btns"><button class="btn" id="i-conn">Message from here</button><button class="btn" id="i-addnote">Add note</button><button class="btn danger" id="i-del">Delete participant</button></div>`;
     live($("i-text"),v=>{n.text=v.trim()||n.key});live($("i-note"),v=>{n.note=v});
     $("i-type").onchange=e=>mutate(()=>{n.shape=e.target.value});
+    $("i-box").onchange=e=>{const v=e.target.value;
+      if(v==="new"){const label=(prompt("Name of the new group",String(n.text).split(": ")[0])||"").trim();if(!label){inspector();return}
+        mutate(()=>{M.boxes=M.boxes||[];const used=new Set(M.boxes.map(b=>(rgbOf(b.color)||[]).slice(0,3).join(",")));
+          const rgb=BOX_RGB.find(c=>!used.has(c))||BOX_RGB[M.boxes.length%BOX_RGB.length];M.boxes.push({color:`rgba(${rgb},0.08)`,label});n.box=M.boxes.length-1})}
+      else mutate(()=>{n.box=v===""?null:+v;if(n.box!==null){ // next to the group's other participants, so they share one band
+        const i=M.nodes.indexOf(n);M.nodes.splice(i,1);let last=-1;M.nodes.forEach((x,k)=>{if(x.box===n.box)last=k});M.nodes.splice(last<0?i:last+1,0,n)}})};
+    if($("i-boxc")){let snap=null;const set=e=>{const b=M.boxes[n.box],h=e.target.value,a=(rgbOf(b.color)||[0,0,0,0.08])[3];
+        const rgb=[1,3,5].map(k=>parseInt(h.slice(k,k+2),16)).join(",");b.color=`rgba(${rgb},${a<1?a:0.08})`};
+      $("i-boxc").oninput=e=>{if(!snap)snap=snapshot();set(e);draw();syncCode();save()}; // live while picking, one undo step
+      $("i-boxc").onchange=e=>{set(e);if(snap)pushHistory(snap);snap=null;changed()}}
     $("i-conn").onclick=()=>setConnect(true,n.id);
     $("i-addnote").onclick=()=>{const at=M.edges.length;mutate(()=>{M.edges.push({t:"note",pos:"right of",a:n.id,b:null,label:"Note",act:"",arrow:"",bend:null});S.sel={type:"edge",i:at}})};
     $("i-del").onclick=deleteSelection;return}
@@ -1900,7 +1970,32 @@ code.addEventListener("click",()=>{clearTimeout(codeFT);codeFT=setTimeout(focusF
 code.addEventListener("keyup",e=>{if(/^(Arrow|Page)|^(Home|End)$/.test(e.key)){clearTimeout(codeFT);codeFT=setTimeout(focusFromCode,150)}});
 
 /* Copies the model into the code tab, unless the user has unsaved typing there. */
-function syncCode(){if(!codeDirty)code.value=toMermaid()}
+function syncCode(){if(!codeDirty)code.value=toMermaid();paintCode()}
+/* Colours for the Mermaid code: a <pre> under the textarea (whose own text is transparent) shows the same text
+   highlighted: keywords, the diagram type, arrows, labels, strings, comments, PK / FK / UK like the ER badges, and
+   colours underlined in their own colour. */
+const HL_TYPES=/^(sequenceDiagram|flowchart|graph|classDiagram|erDiagram|stateDiagram(?:-v2)?|gantt|pie|mindmap|timeline|gitGraph|journey|quadrantChart|requirementDiagram|C4\w+|[\w-]+-beta|kanban|radar|treemap|zenuml)\b/;
+const HL_KW=/^(participant|actor|box|end|loop|alt|else|opt|par|and|critical|option|break|rect|Note|note|title|autonumber|activate|deactivate|create|destroy|subgraph|direction|class|classDef|style|linkStyle|click|state|section|accTitle|accDescr)\b/;
+const HL_TOK=/("[^"\n]*")|(\b(?:PK|FK|UK)\b)|(rgba?\([^)\n]*\)|hsla?\([^)\n]*\)|#[0-9a-fA-F]{6}\b)|(\bas\b)|((?:[|}][|o]|<{1,2})?(?:--|==|-\.|\.\.)[-.=]*(?:>>|[>x)]|o?[|{]{1,2}|o(?![\w]))?|-(?:>>|[>x)]))|(:\s.*$|:$)/g;
+function hlLine(l){const esc1=t=>t.replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;");
+  const t=l.trimStart(),ind=l.slice(0,l.length-t.length);
+  if(t.startsWith("%%"))return ind+`<span class="${/^%%\s*(code|sql|layout|bend|note|pos)\b/.test(t)?"hl-meta":"hl-com"}">${esc1(t)}</span>`;
+  let head="",rest=t,m=t.match(HL_TYPES)||t.match(HL_KW);
+  if(m){head=`<span class="${t.match(HL_TYPES)?"hl-type":"hl-kw"}">${esc1(m[0])}</span>`;rest=t.slice(m[0].length);
+    if(/^(title|accTitle|accDescr)$/.test(m[0]))return ind+head+`<span class="hl-lbl">${esc1(rest)}</span>`}
+  let out="",i=0;HL_TOK.lastIndex=0;let x;
+  while((x=HL_TOK.exec(rest))){if(!x[0]){HL_TOK.lastIndex++;continue}out+=esc1(rest.slice(i,x.index));const v=esc1(x[0]);
+    if(x[1])out+=`<span class="hl-str">${v}</span>`;else if(x[2])out+=`<span class="hl-${x[2].toLowerCase()}">${v}</span>`;
+    else if(x[3]){const c=rgbOf(x[3]);out+=`<span style="box-shadow:inset 0 -3px 0 ${c?`rgb(${c[0]},${c[1]},${c[2]})`:"transparent"}">${v}</span>`}
+    else if(x[4])out+=`<span class="hl-kw">${v}</span>`;else if(x[5])out+=`<span class="hl-arrow">${v}</span>`;
+    else out+=`<span class="hl-arrow">:</span><span class="hl-lbl">${v.slice(1)}</span>`;i=x.index+x[0].length}
+  return ind+head+out+esc1(rest.slice(i))}
+const codeHL=$("code-hl"),codeWrap=$("code-wrap");
+function paintCode(){if(!codeHL||!codeWrap)return;const t=code.value;if(t.length>400000){codeWrap.classList.remove("hl-on");return}
+  try{codeHL.innerHTML=t.split("\n").map(hlLine).join("\n")+"\n";codeWrap.classList.add("hl-on");codeHL.scrollTop=code.scrollTop;codeHL.scrollLeft=code.scrollLeft}
+  catch{codeWrap.classList.remove("hl-on")}}
+code.addEventListener("scroll",()=>{if(codeHL){codeHL.scrollTop=code.scrollTop;codeHL.scrollLeft=code.scrollLeft}});
+code.addEventListener("input",paintCode);
 let codeT=0,codeSnap=null;
 code.addEventListener("input",()=>{codeDirty=true;$("c-msg").textContent="";
   if(M.kind!=="view"||READONLY)return;clearTimeout(codeT);codeT=setTimeout(()=>{const t=code.value;if(detectKind(t)!=="view")return;
@@ -1923,7 +2018,7 @@ function applySource(src,keep){
   const {model,errors}=build(src,keep);const m=$("c-msg");
   if(!model||(model.kind!=="view"&&!model.nodes.length)){m.className="msg err";m.textContent=errors[0]||"Nothing to draw. Check that the code starts with erDiagram or flowchart.";tab("code");return false}
   const snap=snapshot();const kindChanged=model.kind!==M.kind;
-  if(W.on)walkStop();M=model;S.sel=null;S.mview=false;MV=null;pushHistory(snap);codeDirty=false;kindUI();changed();
+  if(W.on)walkStop();M=model;S.sel=null;S.focusBox=null;S.mview=false;MV=null;pushHistory(snap);codeDirty=false;kindUI();changed();
   if(errors.length){m.className="msg err";m.textContent=`Loaded, but skipped line${errors.length>1?"s":""} ${errors.join(", ")} that couldn't be read.`}
   else if(M.kind==="view"){m.className="msg ok";m.textContent=`Opened a ${typeName(M.type).toLowerCase()}. It's view only${M.why?" because "+M.why.charAt(0).toLowerCase()+M.why.slice(1):" for now: pan, zoom and export it."}`}
   else{const W2={er:["tables","relationships"],class:["classes","relationships"],seq:["participants","messages"]}[M.kind]||(M.flavor==="state"?["states","transitions"]:["steps","connections"]);

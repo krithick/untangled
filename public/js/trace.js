@@ -282,6 +282,7 @@ export function codeFlowToMermaid(doc, opts = {}) {
   if (!top.length) throw new Error("The program ran, but none of its own functions were called.");
   const notes = doc.failure ? [`The program stopped with ${doc.failure}`] : [];
   const out = emitSequence(top, { names, first: ["__main__"], title: opts.title || `Run of ${script}`, notes, max: opts.maxCalls,
+    groupOf: (k) => (k.includes("|") ? groupOfKey(k) : script),
     comment: `%% Recorded by Untangle: ${clean(doc.language || "python")} ${clean((doc.command || []).join(" "))}, ${calls.length} calls${doc.truncated ? " (recording stopped early)" : ""}.` });
   return { source: out.source, stats: { kind: "code", calls: calls.length, shown: out.shown, participants: out.participants, errors: out.errors, truncated: out.truncated || !!doc.truncated, traces: 1 } };
 }
@@ -455,7 +456,7 @@ function stitchTrace(group, opts) {
   const root = roots[0] || group[0];
   const what = focusCall ? `${focusCall.qualname || focusCall.name} in ${hitTitle(focus)}` : hitTitle(root);
   const calls = group.reduce((t, d) => t + (d.calls || []).length, 0);
-  const res = emitSequence(top, { names, first, title: opts.title || what, max: opts.maxCalls,
+  const res = emitSequence(top, { names, first, title: opts.title || what, max: opts.maxCalls, groupOf: (k) => groupOfKey(k, services),
     comment: `%% Recorded by Untangle across ${services.size} service${services.size === 1 ? "" : "s"} (${[...services].map(clean).join(", ")}): trace ${clean(root.trace)}, ${calls} calls.` });
   const slug = (focusCall ? String(focusCall.qualname || focusCall.name) : root.request ? `${root.request.method}-${root.request.path}` : scriptName(root)).replace(/\?.*$/, "").replace(/[^\w]+/g, "-").replace(/^-|-$/g, "").slice(0, 60) || "run";
   return { source: res.source, slug, startedAt: root.startedAt || 0,
@@ -611,7 +612,46 @@ function callNode(c, from, to, kids) {
   n.sig = `${from}>${to}:${n.label}:${n.reply}(${kids.map((k) => k.sig).join(",")})`;
   return n;
 }
-/* Writes a tree of messages as a Mermaid sequence diagram with "%% code:" locations. names: key → { name, actor }. */
+/* Colours for participant boxes: one per service (picked from its name, so a service keeps its colour from one
+   diagram to the next), and fixed ones for data stores, messaging and outside services. Mid tones, used at low
+   opacity, so they read on light and dark backgrounds alike. */
+const SERVICE_RGB = ["59,111,224", "15,148,136", "139,92,246", "219,39,119", "22,163,74", "8,145,178", "234,88,12", "79,70,229"];
+const KIND_RGB = { "#stores": "202,138,4", "#messaging": "192,38,211", "#outside": "100,116,139" };
+const KIND_LABEL = { "#stores": "Data stores", "#messaging": "Messaging", "#outside": "Outside services" };
+const hashOf = (t) => [...String(t)].reduce((h, ch) => (h * 31 + ch.charCodeAt(0)) >>> 0, 7);
+/* What a participant key belongs to: a service's name, "#stores", "#messaging", "#outside", or null (the client). */
+function groupOfKey(k, services) {
+  const [pre, rest] = [k.split("|")[0], k.slice(k.indexOf("|") + 1)];
+  if (!k.includes("|")) return null;
+  if (pre === "svc") return rest;
+  if (pre === "db" || pre === "redis" || pre === "outbox") return "#stores";
+  if (pre === "topic" || pre === "queue") return "#messaging";
+  if (pre === "ext") return "#outside";
+  return services && services.has(pre) ? pre : null;
+}
+/* The participant lines, in Mermaid boxes ("box rgba(...) orders" ... "end") when there are two groups or more:
+   members of a group next to each other, groups in the order they first appear. */
+function participantLines(order, decl, groupOf) {
+  const groups = new Map();
+  for (const k of order) { const g = groupOf(k); if (!groups.has(g)) groups.set(g, []); groups.get(g).push(k); }
+  if ([...groups.keys()].filter((g) => g !== null).length < 2) return order.map((k) => `    ${decl(k)}`);
+  const used = new Set(), colour = new Map();
+  for (const g of groups.keys()) {
+    if (g === null || KIND_RGB[g]) continue;
+    let i = hashOf(g) % SERVICE_RGB.length;
+    for (let n = 0; n < SERVICE_RGB.length && used.has(i); n++) i = (i + 1) % SERVICE_RGB.length;
+    used.add(i); colour.set(g, SERVICE_RGB[i]);
+  }
+  const out = [];
+  for (const [g, keys] of groups) {
+    if (g === null) { out.push(...keys.map((k) => `    ${decl(k)}`)); continue; }
+    out.push(`    box rgba(${KIND_RGB[g] || colour.get(g)},0.08) ${clean(KIND_LABEL[g] || g)}`, ...keys.map((k) => `        ${decl(k)}`), "    end");
+  }
+  return out;
+}
+/* Writes a tree of messages as a Mermaid sequence diagram with "%% code:" locations. names: key → { name, actor }.
+   o.groupOf(key) puts participants in coloured boxes; a call that failed where the error started (none of the
+   calls under it failed) is drawn on a red background. */
 function emitSequence(top, o) {
   const order = [], ids = new Map(), used = new Set();
   const see = (k) => {
@@ -627,17 +667,21 @@ function emitSequence(top, o) {
     if (shown >= max) { truncated = true; return; }
     shown++;
     const a = see(n.from), b = see(n.to);
-    L.push(`${ind(d)}${a}${n.arrow || "->>"}${b}: ${lbl(n.label)}`);
+    const origin = n.error && !n.quiet && !(n.kids || []).some((k) => k.error);
+    if (origin) L.push(`${ind(d)}rect rgba(220,38,38,0.08)`);
+    const dd = origin ? d + 1 : d;
+    L.push(`${ind(dd)}${a}${n.arrow || "->>"}${b}: ${lbl(n.label)}`);
     if (n.callAt) code.push(`%% code: ${msgs} ${n.callAt}`);
     if (n.sql) code.push(`%% sql: ${msgs} ${JSON.stringify(n.sql)}`);
     msgs++;
-    list(n.kids, d);
+    list(n.kids, dd);
     if (n.error) errors++;
     if (!n.quiet) {
-      L.push(`${ind(d)}${b}${n.error ? "--x" : "-->>"}${a}: ${lbl(n.reply)}`);
+      L.push(`${ind(dd)}${b}${n.error ? "--x" : "-->>"}${a}: ${lbl(n.reply)}`);
       if (n.retAt) code.push(`%% code: ${msgs} ${n.retAt}`);
       msgs++;
     }
+    if (origin) L.push(`${ind(d)}end`);
   }
   function list(nodes, d) {
     for (let i = 0; i < nodes.length; i++) {
@@ -651,8 +695,8 @@ function emitSequence(top, o) {
   const firstId = ids.get(order[0]);
   if (truncated) L.push(`    Note over ${firstId}: Only the first ${max} calls are shown.`);
   for (const t of o.notes || []) L.push(`    Note over ${firstId}: ${clean(t)}`);
-  const head = [o.comment, "sequenceDiagram", `    title ${clean(o.title)}`,
-    ...order.map((k) => { const v = o.names.get(k) || { name: k }; return `    ${v.actor ? "actor" : "participant"} ${ids.get(k)}${ids.get(k) !== v.name ? ` as ${clean(v.name)}` : ""}`; })];
+  const decl = (k) => { const v = o.names.get(k) || { name: k }; return `${v.actor ? "actor" : "participant"} ${ids.get(k)}${ids.get(k) !== v.name ? ` as ${clean(v.name)}` : ""}`; };
+  const head = [o.comment, "sequenceDiagram", `    title ${clean(o.title)}`, ...(o.groupOf ? participantLines(order, decl, o.groupOf) : order.map((k) => `    ${decl(k)}`))];
   const tail = code.length ? ["%% Code locations, shown while stepping through. Mermaid ignores these lines.", ...code] : [];
   return { source: head.concat(L, tail).join("\n") + "\n", shown, errors, truncated, participants: order.length };
 }

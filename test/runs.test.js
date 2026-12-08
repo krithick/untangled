@@ -29,7 +29,11 @@ test("recordings of one trace are joined: each service's code sits under the HTT
   const [r] = stitchRecordings([payments, orders]);
   assert.equal(r.name, "001-POST-checkout");
   const body = r.source.split("\n").filter((l) => l.startsWith("    ") && !l.trim().startsWith("participant") && !l.trim().startsWith("actor") && !l.trim().startsWith("title")).map((l) => l.trim());
-  assert.deepEqual(body, [
+  assert.deepEqual(body.slice(0, 6), ["box rgba(22,163,74,0.08) orders", "end", "box rgba(8,145,178,0.08) payments", "end", "box rgba(100,116,139,0.08) Outside services", "end"],
+    "each service in a box of its own colour (picked from its name), outside hosts in one more");
+  assert.match(r.source, /box rgba\(22,163,74,0\.08\) orders\n\s+participant orders\n\s+participant orders__Orders as orders: Orders\n\s+participant orders__Payments as orders: Payments\n\s+end/,
+    "a service's participants side by side in its box");
+  assert.deepEqual(body.slice(6), [
     "Client->>orders: POST /checkout",
     "orders->>orders__Orders: checkout()",
     "orders__Orders->>orders__Payments: pay()",
@@ -38,11 +42,13 @@ test("recordings of one trace are joined: each service's code sits under the HTT
     "payments__Charges-->>payments: returns 'paid'",
     "payments-->>orders__Payments: reply 200 · 2.0 ms",
     "orders__Payments-->>orders__Orders: returns 'paid'",
+    "rect rgba(220,38,38,0.08)",
     "orders__Orders->>api_example_com: GET /rates",
     "api_example_com--xorders__Orders: reply 503 · 4.0 ms",
+    "end",
     "orders__Orders-->>orders: returns 'ok'",
     "orders-->>Client: reply · 20 ms",
-  ], "the hop to an unrecorded host goes to a participant named after it, and a 503 counts as failed");
+  ], "the hop to an unrecorded host goes to a participant named after it, and a 503 counts as failed, on a red background");
   assert.match(r.source, /participant orders__Orders as orders: Orders/);
   assert.match(r.source, /%% code: 2 orders\/app\.py:7 self\.payments\.pay\(240\)/, "paths are relative to the services' common folder");
   assert.match(r.source, /%% code: 3 orders\/app\.py:12 urlopen\(req\)/, "the hop points at the line that made the HTTP call");
@@ -488,9 +494,16 @@ for (const kind of ["plain", "flask", "django"]) {
         body: JSON.stringify({ user: "ana", password: "pw" }) });
       assert.equal(res.status, 201);
       assert.deepEqual(await res.json(), { user: "ana", token: "tok_ana", ok: true }, "the app works as before");
-      await waitForFiles(runs, (f) => f.endsWith(".json"), 1);
+      const streamed = await fetch(`http://127.0.0.1:${port}/stream`);
+      assert.equal(await streamed.text(), "line 0\nline 1\nline 2\n", "a streamed body arrives as before");
+      await waitForFiles(runs, (f) => f.endsWith(".json"), 2);
     } finally { await stopAll([server]); }
-    const [d] = fs.readdirSync(runs).filter((f) => f.endsWith(".json")).map((f) => JSON.parse(fs.readFileSync(path.join(runs, f), "utf8")));
+    const docs = fs.readdirSync(runs).filter((f) => f.endsWith(".json")).map((f) => JSON.parse(fs.readFileSync(path.join(runs, f), "utf8")));
+    const d = docs.find((x) => x.request.path === "/login"), s = docs.find((x) => x.request.path === "/stream");
+    // the streamed response: kept as the server sent it, and the request lasts until it was sent, the code making it included
+    assert.equal(s.request.status, 200);
+    assert.equal(s.request.responseBody, "line 0\nline 1\nline 2\n", `${kind}: the streamed body`);
+    assert.equal(s.calls.filter((c) => c.name === "chunk").length, 3, `${kind}: the calls made while streaming are part of the request`);
     const q = d.request, hdr = (list, name) => ((list || []).find((p) => p[0].toLowerCase() === name) || [])[1];
     assert.equal(q.status, 201);
     assert.equal(q.requestBody, '{"user": "ana", "password": "<hidden>"}');
@@ -498,6 +511,7 @@ for (const kind of ["plain", "flask", "django"]) {
     assert.equal(hdr(q.requestHeaders, "authorization"), "Bearer <hidden>");
     assert.equal(hdr(q.requestHeaders, "x-request-id"), "r-1");
     assert.equal(hdr(q.responseHeaders, "x-kind"), kind);
+    assert.equal(hdr(s.request.responseHeaders, "x-kind"), "stream");
     assert.equal(hdr(q.responseHeaders, "set-cookie"), "<hidden>");
     assert.doesNotMatch(JSON.stringify(q), /s3cr3t|"pw"|tok_ana|sid=abc/);
   });

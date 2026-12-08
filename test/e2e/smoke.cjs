@@ -268,6 +268,29 @@ const ISLANDS = "erDiagram\n" + ["A", "B", "C", "D", "E", "F"].map((p) => `  ${p
     await page.waitForURL("**/f/design/login-flow.mmd"); await page.waitForSelector(".node");
     assert.match(fs.readFileSync(path.join(repo, "design/login-flow.mmd"), "utf8"), /^flowchart TD/);
   });
+  step("local mode: services get coloured bands, blocks their colours, a band's name focuses it, and the code is coloured", async () => {
+    const file = path.join(repo, "flows/checkout.mmd");
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, ["sequenceDiagram", "    actor Client", "    box rgba(22,163,74,0.08) orders", "        participant orders", "    end",
+      "    box rgba(8,145,178,0.08) payments", "        participant payments", "    end", "    Client->>orders: POST /checkout", "    loop 2 times",
+      "        orders->>payments: POST /charge", "        payments-->>orders: reply 200", "    end", "    rect rgba(220,38,38,0.08)",
+      "        orders--xClient: failed", "    end", ""].join("\n"));
+    await page.goto(L + "/f/flows/checkout.mmd"); await page.waitForSelector(".seq-box");
+    assert.equal(await page.locator(".seq-box").count(), 2, "one band per box");
+    assert.match(await page.getAttribute(".seq-box", "style"), /--svc:rgb\(22,163,74\)/);
+    assert.equal(await page.locator(".seq-rect").count(), 1, "rect is a coloured background, not a frame");
+    assert.match(await page.locator(".seq-frame").first().evaluate((e) => e.closest("g").getAttribute("style")), /--blk:rgb\(59,111,224\)/, "a loop is blue");
+    await page.click('[data-hit="box:1"]');
+    assert.equal(await page.locator(".edge.dim .edge-line").count(), 2, "focused on payments: the messages it isn't in are dimmed");
+    await page.click('[data-hit="box:1"]');
+    assert.equal(await page.locator(".edge.dim .edge-line").count(), 0);
+    await page.click("#tab-code");
+    assert.equal(await page.locator("#code-hl .hl-kw", { hasText: "box" }).count(), 2);
+    assert.deepEqual((await page.locator("#code-hl .hl-arrow").allTextContents()).filter((t) => t !== ":"), ["->>", "->>", "-->>", "--x"]);
+    assert.equal(await page.evaluate(() => document.getElementById("code-hl").textContent === document.getElementById("code").value + "\n"), true, "the colours line up with the text");
+    assert.equal(fs.readFileSync(file, "utf8").split("\n")[2], "    box rgba(22,163,74,0.08) orders", "opening it doesn't change the file");
+    await page.click("#tab-inspect");
+  });
   step("local mode: a diagram inside a Markdown file is edited in place, and <br> labels survive", async () => {
     const md = path.join(repo, "docs/guide.md");
     const GUIDE = "# Guide\n\nIntro paragraph.\n\n## Login\n\n```mermaid\nflowchart TD\n    a[Open app] --> b[Sign in]\n```\n\n## Data model\n\n```mermaid\nflowchart LR\n    u[Two<br/>lines] -->|first<br>second| v[End]\n```\n\nOutro.\n";
@@ -412,7 +435,7 @@ const ISLANDS = "erDiagram\n" + ["A", "B", "C", "D", "E", "F"].map((p) => `  ${p
   for (const [name, fn] of steps) {
     const t0 = Date.now();
     try { await fn(); console.log(`ok   ${name} (${Date.now() - t0} ms)`); }
-    catch (e) { failed++; console.log(`FAIL ${name}\n     ${String(e.message).split("\n")[0]}`); }
+    catch (e) { failed++; console.log(`FAIL ${name}\n     ${(process.env.E2E_VERBOSE ? String(e.stack) : String(e.message).split("\n")[0])}`); }
   }
   await browser.close(); server.close(); localServer.close(); fs.rmSync(repo, { recursive: true, force: true });
   console.log(failed ? `\n${failed} of ${steps.length} steps failed` : `\nAll ${steps.length} steps passed`);

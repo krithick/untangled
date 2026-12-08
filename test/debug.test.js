@@ -306,7 +306,9 @@ many = f.MessageTap(True)
 for i in range(8): many.add(wrappers_pb2.StringValue(value="v%d" % i))
 print(json.dumps([one.text(), many.text()]))`], { encoding: "utf8" });
   assert.equal(r.status, 0, r.stderr);
-  assert.deepEqual(JSON.parse(r.stdout), ['{"password": "<hidden>", "user": "ana"}', '["v0", "v1", "v2", "v3", "v4"] (8 messages, the first 5 shown)']);
+  const [one, many] = JSON.parse(r.stdout);
+  assert.deepEqual(JSON.parse(one), { user: "ana", password: "<hidden>" }, "a Struct's keys come in no set order");
+  assert.equal(many, '["v0", "v1", "v2", "v3", "v4"] (8 messages, the first 5 shown)');
 });
 
 /* Attaching needs a Python with sys.remote_exec (3.14+), and permission to attach (Linux: kernel.yama.ptrace_scope 0,

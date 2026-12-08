@@ -138,7 +138,7 @@ test("a recorded run: classes and modules are participants, every call has its c
     call(5, 4, { name: "_log", cls: "Shop", qualname: "Shop._log", args: [["msg", "<Thing>"]], callFile: "app.py", callLine: 14, callCode: "self._log(item)", returnLine: 20, returns: "None" }),
   ]));
   const lines = source.trim().split("\n").map((l) => l.trim());
-  assert.deepEqual(lines.slice(0, 14), [
+  assert.deepEqual(lines.slice(0, 16), [
     "%% Recorded by Untangle: python app.py, 5 calls.",
     "sequenceDiagram",
     "title Run of app.py",
@@ -147,13 +147,15 @@ test("a recorded run: classes and modules are participants, every call has its c
     "app_py->>app_py: main()",
     "app_py->>Shop: new Shop(stock={'tea': 1})",
     "Shop-->>app_py: returns",
+    "rect rgba(220,38,38,0.08)",
     "app_py->>Shop: buy(item='cake')",
     "Shop->>Shop: _log(msg=‹Thing›)",
     "Shop--xapp_py: raises KeyError: 'cake'",
+    "end",
     "%% Code locations, shown while stepping through. Mermaid ignores these lines.",
     "%% code: 0 app.py:40 main()",
     "%% code: 1 app.py:31 shop = Shop({'tea': 1})",
-  ], "main() and _log() return nothing, so no reply; ‹› stop Mermaid reading <Thing> as HTML");
+  ], "main() and _log() return nothing, so no reply; ‹› stop Mermaid reading <Thing> as HTML; the call that raised on a red background; one program: no boxes");
   assert.ok(lines.includes("%% code: 5 app.py:15 raise KeyError(item)"), "the reply points at the line that raised");
   assert.deepEqual({ calls: stats.calls, errors: stats.errors, participants: stats.participants }, { calls: 5, errors: 1, participants: 2 });
 });

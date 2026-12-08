@@ -186,6 +186,7 @@ class Request:
         self.steps_truncated = False
         self.bodies = None                # asgi: [request body tap, response body tap]
         self.headers = None               # asgi: [request headers, response headers], as [[name, value], ...]
+        self.streaming = False            # wsgi: the app returned, the server is still sending the body it streams
 
     def fill(self, method, path, traceparent):
         self.method, self.path = method, path
@@ -231,7 +232,8 @@ class Recorder:
         self.max_calls = max_calls
         self.lines = lines
         self.max_steps = max_steps
-        self.asgi_codes = {}  # code of the ASGI servers' receive and send -> "receive" or "send"
+        self.asgi_codes = {}  # code of the ASGI servers' receive and send -> "receive" or "send"; WSGI's start_response and write
+        self.wsgi_writers = {}  # id(the object a WSGI server's write belongs to) -> (that object, its request)
         self.main_file = os.path.realpath(main_file) if main_file else None
         self.service = service
         self.requests = requests
@@ -414,7 +416,72 @@ class Recorder:
                 req.bodies[1] = BodyTap(h.get("content-type", ""), h.get("content-encoding"))
         except Exception:
             pass
+        if req.bodies is None:
+            return None
+
+        def returned(f, event, arg):  # start_response gives back the server's write: the body the app streams goes through it
+            if event == "return":
+                self.wsgi_writer(req, arg)
+            return returned
+        frame.f_trace_lines = False
+        return returned
+
+    def wsgi_writer(self, req, write):
+        """Notes a WSGI server's write (wsgiref, gunicorn, waitress: a method; Werkzeug: a function using its handler,
+        `self`), so a body streamed through it after the app returned is kept (wsgi_write)."""
+        try:
+            fn = getattr(write, "__func__", write)
+            code = getattr(fn, "__code__", None)
+            owner = getattr(write, "__self__", None)
+            if owner is None and code is not None and getattr(fn, "__closure__", None):
+                owner = dict(zip(code.co_freevars, (c.cell_contents for c in fn.__closure__))).get("self")
+            if code is None or owner is None or code.co_argcount < 1:
+                return
+            self.asgi_codes.setdefault(code, "wsgi_write")
+            self.wsgi_writers[id(owner)] = (owner, req)
+        except Exception:
+            pass
+
+    def wsgi_write(self, frame):
+        try:
+            loc = frame.f_locals
+            entry = self.wsgi_writers.get(id(loc.get("self")))
+            if entry is None or entry[0] is not loc.get("self"):
+                return None
+            req = entry[1]
+            if req.streaming and req.bodies is not None and req.bodies[1] is not None:
+                code = frame.f_code
+                data = loc.get(code.co_varnames[code.co_argcount - 1])
+                if isinstance(data, (bytes, bytearray, memoryview)):
+                    req.bodies[1].add(bytes(data))
+        except Exception:
+            pass
         return None
+
+    def stream_wsgi(self, req, frame):
+        """The app returned a body to be streamed: the request goes on until the server function that called the app
+        (which sends it, wsgi_write) returns. A generator app calls start_response only once it is iterated, so its
+        write may be noted later. False when a server in C (uWSGI) called the app: nothing in Python sends the body."""
+        parent = frame.f_back if frame is not None else None
+        if parent is None:
+            if req.bodies is not None and req.bodies[1] is not None:
+                req.bodies[1].note = "<streamed>"
+            return False
+        req.streaming = True
+        prev = parent.f_trace
+        if prev is None:
+            parent.f_trace_lines = False
+
+        def ended(f, event, arg):
+            nonlocal prev
+            if prev is not None:
+                prev = prev(f, event, arg)
+            if event == "return" and req.streaming:
+                req.streaming = False
+                self.finish(req)
+            return ended
+        parent.f_trace = ended
+        return True
 
     def asgi_message(self, frame, which):
         req = CURRENT.get()
@@ -461,7 +528,16 @@ class Recorder:
             frame.f_trace_lines = self.lines and isinstance(known, dict)
             return self.local
         code = frame.f_code
-        if self.requests and CURRENT.get() is None:
+        current = CURRENT.get() if self.requests else None
+        if current is not None and current.kind == "http.server" and current.method is None and not current.done:
+            # a WSGI server built on http.server (Werkzeug's, behind `flask run` and app.run()): the request is the WSGI one
+            inner = self.entry(frame, code)
+            if inner is not None and inner.kind == "wsgi":
+                current.kind = "wsgi"
+                current.method, current.path, current.trace, current.parent_span = inner.method, inner.path, inner.trace, inner.parent_span
+                self.watch_wsgi(frame, current)
+                current.streaming = True  # it ends when the handler does, after the body is sent: all of it comes through write
+        elif self.requests and current is None:
             req = self.entry(frame, code)
             if req is not None:
                 CURRENT.set(req)
@@ -475,7 +551,9 @@ class Recorder:
         if self.asgi_codes:  # the server's receive or send (ASGI), start_response (WSGI): the response's status, headers, body
             which = self.asgi_codes.get(code)
             if which is not None:
-                return self.wsgi_started(frame) if which == "start_response" else self.asgi_message(frame, which)
+                if which == "start_response":
+                    return self.wsgi_started(frame)
+                return self.wsgi_write(frame) if which == "wsgi_write" else self.asgi_message(frame, which)
         if not self.inside(code.co_filename):
             return None
         req = self.current()
@@ -620,9 +698,8 @@ class Recorder:
             if isinstance(m, Request):
                 if not gen:
                     self.frames.pop(frame, None)
-                    if m.kind == "wsgi":
-                        wsgi_result(m, arg)
-                    self.finish(m)  # a sync entry; an async one ends with its task
+                    if not (m.kind == "wsgi" and wsgi_result(m, arg) and self.stream_wsgi(m, frame)):
+                        self.finish(m)  # a sync entry; an async one ends with its task
             elif isinstance(m, dict):
                 RUNNING.set((self.current(), m.get("_parent")) if m.get("_parent") else None)  # back to the caller
                 m["end"] = time.perf_counter()
@@ -646,9 +723,8 @@ class Recorder:
                     self.frames.pop(frame, None)
                     req = self.current()
                     if self.requests and req is not None and m is req.root_rec:
-                        if req.kind == "wsgi":
-                            wsgi_result(req, arg)
-                        self.finish(req)
+                        if not (req.kind == "wsgi" and wsgi_result(req, arg) and self.stream_wsgi(req, frame)):
+                            self.finish(req)
             elif not gen:
                 self.frames.pop(frame, None)
         return self.local
@@ -657,6 +733,10 @@ class Recorder:
         if req.done:
             return
         req.done = True
+        req.streaming = False
+        if self.wsgi_writers:
+            for k in [k for k, (_, r) in self.wsgi_writers.items() if r is req]:
+                del self.wsgi_writers[k]
         if self.detached:
             return
         if req.kind != "asgi" and CURRENT.get() is req:
@@ -1150,9 +1230,11 @@ def watch_handler(handler, req):
 
 def wsgi_result(req, result):
     """A WSGI app's response body, when it can be read without using it up: a list or tuple of bytes, Django's
-    HttpResponse (.content), or Werkzeug's ClosingIterator over a list (Flask)."""
-    if req.bodies is None or req.bodies[1] is None or result is None:
-        return
+    HttpResponse (.content), or Werkzeug's ClosingIterator over a list (Flask). True when it is streamed (a
+    generator, Flask's stream_with_context, Django's StreamingHttpResponse): then it is kept as the server sends it."""
+    if result is None:
+        return False
+    tap = req.bodies[1] if req.bodies is not None else None  # None until start_response: a generator app calls it later
     try:
         parts = None
         if isinstance(result, (list, tuple)):
@@ -1170,13 +1252,13 @@ def wsgi_result(req, result):
                 reduced = it.__reduce__()  # (iter, (the list,), position): read without moving the iterator
                 parts = list(reduced[1][0])[reduced[2] if len(reduced) > 2 else 0:]
         if parts is None:
-            req.bodies[1].note = "<streamed>"
-            return
+            return True
         for part in parts:
-            if isinstance(part, (bytes, bytearray)):
-                req.bodies[1].add(part)
+            if tap is not None and isinstance(part, (bytes, bytearray)):
+                tap.add(part)
     except Exception:
         pass
+    return False
 
 
 def install_http_hooks(rec):

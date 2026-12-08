@@ -112,7 +112,7 @@ test("the Recorded page lists requests and methods, and draws a request or one c
     const one = await post("/api/runs/open", { trace: "a".repeat(32), span: "o1", call: 2 });
     const src = (await get(`/api/diagrams/${encodeURIComponent(one.body.path)}`)).diagram.source;
     assert.match(src, /title PaymentsClient\.charge in POST \/checkout/);
-    assert.match(src, /orders__app->>orders__PaymentsClient: charge\(amount=240\)\n\s+orders__PaymentsClient->>payments: POST \/charge\n\s+payments->>payments__Charges: charge\(\)/,
+    assert.match(src, /orders__app->>orders__PaymentsClient: charge\(amount=240\)\n\s+orders__PaymentsClient->>payments: POST \/charge\n(\s+rect .*\n)?\s+payments->>payments__Charges: charge\(\)/,
       "one call, from the function that made it, and into the next service");
     assert.doesNotMatch(src, /^\s+Client->>/m, "only that call, not the whole request");
     assert.equal((await post("/api/runs/open", { trace: "a".repeat(32), span: "o1", call: 99 })).status, 400);
