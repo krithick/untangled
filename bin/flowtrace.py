@@ -1965,115 +1965,114 @@ def install_http_hooks(rec):
 
     conn_cls.putrequest, conn_cls.getresponse, conn_cls.endheaders = putrequest, getresponse, endheaders
 
-    try:
+    def httpx_hooks():
         import httpx
-    except Exception:
-        return
 
-    def begin(request):
-        try:
-            url = request.url
-            path = url.raw_path.decode("ascii", "replace") if isinstance(url.raw_path, bytes) else str(url.raw_path)
-            scheme, host, path = http_where(url.scheme, url.host, url.port, path)
-            return rec.start_hop(request.method, host, path, lambda k, v: request.headers.__setitem__(k, v), scheme=scheme)
-        except Exception:
-            return None
-
-    class TapStream(httpx.SyncByteStream):
-        def __init__(self, inner, tap):
-            self.inner, self.tap = inner, tap
-
-        def __iter__(self):
-            for chunk in self.inner:
-                self.tap.add(chunk)
-                yield chunk
-            if isinstance(self.tap, EventTap):
-                self.tap.ended("server")
-
-        def close(self):
-            if isinstance(self.tap, EventTap):
-                self.tap.ended("client")  # unless the server had ended it
-            self.inner.close()
-
-    class AsyncTapStream(httpx.AsyncByteStream):
-        def __init__(self, inner, tap):
-            self.inner, self.tap = inner, tap
-
-        async def __aiter__(self):
-            async for chunk in self.inner:
-                self.tap.add(chunk)
-                yield chunk
-            if isinstance(self.tap, EventTap):
-                self.tap.ended("server")
-
-        async def aclose(self):
-            if isinstance(self.tap, EventTap):
-                self.tap.ended("client")
-            await self.inner.aclose()
-
-    def request_body(pending, request):
-        taps = body_taps(pending[1]) if pending else None
-        if taps is not None:
+        def begin(request):
             try:
-                taps[0].kind, taps[0].encoding = request.headers.get("content-type", ""), request.headers.get("content-encoding")
-                taps[0].add(request.content)
+                url = request.url
+                path = url.raw_path.decode("ascii", "replace") if isinstance(url.raw_path, bytes) else str(url.raw_path)
+                scheme, host, path = http_where(url.scheme, url.host, url.port, path)
+                return rec.start_hop(request.method, host, path, lambda k, v: request.headers.__setitem__(k, v), scheme=scheme)
             except Exception:
-                taps[0].note = "<streamed>"  # a generator or file: not read here
-        return taps
+                return None
 
-    def response_body(taps, resp, wrapper, pending=None):
-        if taps is not None:
+        class TapStream(httpx.SyncByteStream):
+            def __init__(self, inner, tap):
+                self.inner, self.tap = inner, tap
+
+            def __iter__(self):
+                for chunk in self.inner:
+                    self.tap.add(chunk)
+                    yield chunk
+                if isinstance(self.tap, EventTap):
+                    self.tap.ended("server")
+
+            def close(self):
+                if isinstance(self.tap, EventTap):
+                    self.tap.ended("client")  # unless the server had ended it
+                self.inner.close()
+
+        class AsyncTapStream(httpx.AsyncByteStream):
+            def __init__(self, inner, tap):
+                self.inner, self.tap = inner, tap
+
+            async def __aiter__(self):
+                async for chunk in self.inner:
+                    self.tap.add(chunk)
+                    yield chunk
+                if isinstance(self.tap, EventTap):
+                    self.tap.ended("server")
+
+            async def aclose(self):
+                if isinstance(self.tap, EventTap):
+                    self.tap.ended("client")
+                await self.inner.aclose()
+
+        def request_body(pending, request):
+            taps = body_taps(pending[1]) if pending else None
+            if taps is not None:
+                try:
+                    taps[0].kind, taps[0].encoding = request.headers.get("content-type", ""), request.headers.get("content-encoding")
+                    taps[0].add(request.content)
+                except Exception:
+                    taps[0].note = "<streamed>"  # a generator or file: not read here
+            return taps
+
+        def response_body(taps, resp, wrapper, pending=None):
+            if taps is not None:
+                try:
+                    ctype, enc = resp.headers.get("content-type"), resp.headers.get("content-encoding")
+                    taps[1] = EventTap(pending, ctype, enc) if pending and is_event_stream(ctype) else BodyTap(ctype, enc)
+                    resp.stream = wrapper(resp.stream, taps[1])
+                except Exception:
+                    pass
+
+        def keep_headers(pending, request=None, resp=None):
+            if pending and HEADERS:
+                try:
+                    if request is not None:
+                        pending[1]["requestHeaders"] = header_pairs(request.headers.multi_items())
+                    if resp is not None:
+                        pending[1]["responseHeaders"] = header_pairs(resp.headers.multi_items())
+                except Exception:
+                    pass
+
+        sync_orig = httpx.HTTPTransport.handle_request
+
+        def handle_request(self, request):
+            pending = begin(request)
+            keep_headers(pending, request)
+            taps = request_body(pending, request)
             try:
-                ctype, enc = resp.headers.get("content-type"), resp.headers.get("content-encoding")
-                taps[1] = EventTap(pending, ctype, enc) if pending and is_event_stream(ctype) else BodyTap(ctype, enc)
-                resp.stream = wrapper(resp.stream, taps[1])
-            except Exception:
-                pass
+                resp = sync_orig(self, request)
+            except BaseException as e:
+                rec.end_hop(pending, error=e)
+                raise
+            rec.end_hop(pending, status=resp.status_code)
+            keep_headers(pending, resp=resp)
+            response_body(taps, resp, TapStream, pending)
+            return resp
 
-    def keep_headers(pending, request=None, resp=None):
-        if pending and HEADERS:
+        async_orig = httpx.AsyncHTTPTransport.handle_async_request
+
+        async def handle_async_request(self, request):
+            pending = begin(request)
+            keep_headers(pending, request)
+            taps = request_body(pending, request)
             try:
-                if request is not None:
-                    pending[1]["requestHeaders"] = header_pairs(request.headers.multi_items())
-                if resp is not None:
-                    pending[1]["responseHeaders"] = header_pairs(resp.headers.multi_items())
-            except Exception:
-                pass
+                resp = await async_orig(self, request)
+            except BaseException as e:
+                rec.end_hop(pending, error=e)
+                raise
+            rec.end_hop(pending, status=resp.status_code)
+            keep_headers(pending, resp=resp)
+            response_body(taps, resp, AsyncTapStream, pending)
+            return resp
 
-    sync_orig = httpx.HTTPTransport.handle_request
-
-    def handle_request(self, request):
-        pending = begin(request)
-        keep_headers(pending, request)
-        taps = request_body(pending, request)
-        try:
-            resp = sync_orig(self, request)
-        except BaseException as e:
-            rec.end_hop(pending, error=e)
-            raise
-        rec.end_hop(pending, status=resp.status_code)
-        keep_headers(pending, resp=resp)
-        response_body(taps, resp, TapStream, pending)
-        return resp
-
-    async_orig = httpx.AsyncHTTPTransport.handle_async_request
-
-    async def handle_async_request(self, request):
-        pending = begin(request)
-        keep_headers(pending, request)
-        taps = request_body(pending, request)
-        try:
-            resp = await async_orig(self, request)
-        except BaseException as e:
-            rec.end_hop(pending, error=e)
-            raise
-        rec.end_hop(pending, status=resp.status_code)
-        keep_headers(pending, resp=resp)
-        response_body(taps, resp, AsyncTapStream, pending)
-        return resp
-
-    httpx.HTTPTransport.handle_request = handle_request
-    httpx.AsyncHTTPTransport.handle_async_request = handle_async_request
+        httpx.HTTPTransport.handle_request = handle_request
+        httpx.AsyncHTTPTransport.handle_async_request = handle_async_request
+    when_imported("httpx", httpx_hooks)
 
 
 class ContentTap:
@@ -2163,180 +2162,179 @@ def install_aiohttp_hooks(rec):
     """aiohttp's client: every request goes through ClientSession._request (session.get(), .post(), ...). ws_connect
     sends its handshake through it too: that request becomes a "ws" hop (see WsClient), and the connection's
     ClientWebSocketResponse notes its messages and how it closed."""
-    try:
+    def aiohttp_hooks():
         import aiohttp
         from multidict import CIMultiDict
         from yarl import URL
-    except Exception:
-        return
-    cls = aiohttp.ClientSession
-    if getattr(cls._request, "_untangle", False):
-        return
-    orig = cls._request
+        cls = aiohttp.ClientSession
+        if getattr(cls._request, "_untangle", False):
+            return
+        orig = cls._request
 
-    async def _request(self, method, str_or_url, *args, **kwargs):
-        pending, dial = None, WS_DIAL.get()
-        if dial is not None:
-            if dial:  # a second request inside ws_connect (a redirect): not the handshake
-                dial = None
-            else:
-                WS_DIAL.set(None)
-        try:
-            url = URL(str_or_url) if not isinstance(str_or_url, URL) else str_or_url
-            base = getattr(self, "_base_url", None)
-            if base is not None and not url.is_absolute():
-                url = base.join(url)
-            if kwargs.get("params"):
-                url = url.extend_query(kwargs["params"])
-            headers = CIMultiDict(kwargs.get("headers") or {})  # a copy: the caller's headers stay as they were
-            scheme, host, path = http_where(url.scheme, url.host, url.port, url.raw_path_qs)
+        async def _request(self, method, str_or_url, *args, **kwargs):
+            pending, dial = None, WS_DIAL.get()
             if dial is not None:
-                scheme = {"http": "ws", "https": "wss"}.get(scheme, scheme)
-                pending = rec.start_hop("WS", host, path, headers.__setitem__, kind="ws", scheme=scheme)
-                dial.append(pending)
+                if dial:  # a second request inside ws_connect (a redirect): not the handshake
+                    dial = None
+                else:
+                    WS_DIAL.set(None)
+            try:
+                url = URL(str_or_url) if not isinstance(str_or_url, URL) else str_or_url
+                base = getattr(self, "_base_url", None)
+                if base is not None and not url.is_absolute():
+                    url = base.join(url)
+                if kwargs.get("params"):
+                    url = url.extend_query(kwargs["params"])
+                headers = CIMultiDict(kwargs.get("headers") or {})  # a copy: the caller's headers stay as they were
+                scheme, host, path = http_where(url.scheme, url.host, url.port, url.raw_path_qs)
+                if dial is not None:
+                    scheme = {"http": "ws", "https": "wss"}.get(scheme, scheme)
+                    pending = rec.start_hop("WS", host, path, headers.__setitem__, kind="ws", scheme=scheme)
+                    dial.append(pending)
+                else:
+                    pending = rec.start_hop(str(method).upper(), host, path, headers.__setitem__, scheme=scheme)
+                if pending is not None:
+                    kwargs["headers"] = headers
+            except Exception:
+                pending = None
+            taps = body_taps(pending[1]) if pending and dial is None else None
+            if taps is not None:
+                try:
+                    given = kwargs.get("headers") or {}
+                    if kwargs.get("json") is not None:
+                        taps[0].kind = "application/json"
+                        taps[0].add(json.dumps(kwargs["json"], default=str))
+                    elif isinstance(kwargs.get("data"), (bytes, bytearray, str)):
+                        taps[0].kind = given.get("Content-Type", "")
+                        taps[0].add(kwargs["data"])
+                    elif isinstance(kwargs.get("data"), dict):
+                        taps[0].kind = "application/x-www-form-urlencoded"
+                        taps[0].add(urllib.parse.urlencode(kwargs["data"]))
+                    elif kwargs.get("data") is not None:
+                        taps[0].note = "<streamed>"
+                except Exception:
+                    pass
+            try:
+                resp = await orig(self, method, str_or_url, *args, **kwargs)
+            except BaseException as e:
+                rec.end_hop(pending, error=e)
+                raise
+            if dial is not None and pending:  # the WebSocket handshake: the hop lasts until the connection closes
+                pending[1]["status"] = resp.status
             else:
-                pending = rec.start_hop(str(method).upper(), host, path, headers.__setitem__, scheme=scheme)
-            if pending is not None:
-                kwargs["headers"] = headers
-        except Exception:
-            pending = None
-        taps = body_taps(pending[1]) if pending and dial is None else None
-        if taps is not None:
+                rec.end_hop(pending, status=resp.status)
+            if pending and HEADERS:
+                try:  # what was really sent: the session's defaults and aiohttp's own (Host, User-Agent...) included
+                    pending[1]["requestHeaders"] = header_pairs(resp.request_info.headers.items())
+                    pending[1]["responseHeaders"] = header_pairs(resp.headers.items())
+                except Exception:
+                    pass
+            if taps is not None and is_event_stream(resp.headers.get("Content-Type")):
+                try:
+                    watch_aiohttp_events(resp, taps, pending)
+                except Exception:
+                    pass
+            elif taps is not None:
+                try:
+                    tap = taps[1] = BodyTap(resp.headers.get("Content-Type"))  # aiohttp has already decompressed it
+                    read = resp.read
+
+                    async def read_and_keep():
+                        body = await read()
+                        if not tap.buf:
+                            tap.add(body)
+                        return body
+                    resp.read = read_and_keep  # json() and text() call it too
+                except Exception:
+                    pass
+            return resp
+
+        _request._untangle = True
+        cls._request = _request
+
+        orig_ws = getattr(cls, "_ws_connect", None)
+        WSR = getattr(aiohttp, "ClientWebSocketResponse", None)
+        if orig_ws is None or WSR is None:
+            return
+
+        async def _ws_connect(self, url, *args, **kwargs):
+            dial = []
+            token = WS_DIAL.set(dial)
             try:
-                given = kwargs.get("headers") or {}
-                if kwargs.get("json") is not None:
-                    taps[0].kind = "application/json"
-                    taps[0].add(json.dumps(kwargs["json"], default=str))
-                elif isinstance(kwargs.get("data"), (bytes, bytearray, str)):
-                    taps[0].kind = given.get("Content-Type", "")
-                    taps[0].add(kwargs["data"])
-                elif isinstance(kwargs.get("data"), dict):
-                    taps[0].kind = "application/x-www-form-urlencoded"
-                    taps[0].add(urllib.parse.urlencode(kwargs["data"]))
-                elif kwargs.get("data") is not None:
-                    taps[0].note = "<streamed>"
-            except Exception:
-                pass
-        try:
-            resp = await orig(self, method, str_or_url, *args, **kwargs)
-        except BaseException as e:
-            rec.end_hop(pending, error=e)
-            raise
-        if dial is not None and pending:  # the WebSocket handshake: the hop lasts until the connection closes
-            pending[1]["status"] = resp.status
-        else:
-            rec.end_hop(pending, status=resp.status)
-        if pending and HEADERS:
-            try:  # what was really sent: the session's defaults and aiohttp's own (Host, User-Agent...) included
-                pending[1]["requestHeaders"] = header_pairs(resp.request_info.headers.items())
-                pending[1]["responseHeaders"] = header_pairs(resp.headers.items())
-            except Exception:
-                pass
-        if taps is not None and is_event_stream(resp.headers.get("Content-Type")):
-            try:
-                watch_aiohttp_events(resp, taps, pending)
-            except Exception:
-                pass
-        elif taps is not None:
-            try:
-                tap = taps[1] = BodyTap(resp.headers.get("Content-Type"))  # aiohttp has already decompressed it
-                read = resp.read
-
-                async def read_and_keep():
-                    body = await read()
-                    if not tap.buf:
-                        tap.add(body)
-                    return body
-                resp.read = read_and_keep  # json() and text() call it too
-            except Exception:
-                pass
-        return resp
-
-    _request._untangle = True
-    cls._request = _request
-
-    orig_ws = getattr(cls, "_ws_connect", None)
-    WSR = getattr(aiohttp, "ClientWebSocketResponse", None)
-    if orig_ws is None or WSR is None:
-        return
-
-    async def _ws_connect(self, url, *args, **kwargs):
-        dial = []
-        token = WS_DIAL.set(dial)
-        try:
-            ws = await orig_ws(self, url, *args, **kwargs)
-        except BaseException as e:
-            if dial and dial[0]:
-                req, hop = dial[0]
-                if "error" not in hop:
-                    hop["end"] = req.since(time.perf_counter())
-                    hop["error"] = describe_error(type(e), e)
-            raise
-        finally:
-            WS_DIAL.reset(token)
-        if dial and dial[0]:
-            ws_opened(dial[0], ws, lambda w: (w.close_code or 1006, None, None) if w.closed else None, dial[0][1].get("status", 101),
-                      protocol=getattr(ws, "protocol", None))
-        return ws
-    functools.update_wrapper(_ws_connect, orig_ws)
-    cls._ws_connect = _ws_connect
-
-    from aiohttp import WSMsgType
-
-    def tap_of(ws):
-        return ws.__dict__.get("_untangle_ws") if hasattr(ws, "__dict__") else None
-
-    def sender(name):
-        orig_send = getattr(WSR, name)
-
-        async def send(self, data, *args, **kwargs):
-            tap = tap_of(self)
-            if tap is None or tap.sending or (name == "send_frame" and (args[:1] or [kwargs.get("opcode")])[0] not in (WSMsgType.TEXT, WSMsgType.BINARY)):
-                return await orig_send(self, data, *args, **kwargs)
-            t, tap.sending = time.perf_counter(), True
-            try:
-                result = await orig_send(self, data, *args, **kwargs)
+                ws = await orig_ws(self, url, *args, **kwargs)
+            except BaseException as e:
+                if dial and dial[0]:
+                    req, hop = dial[0]
+                    if "error" not in hop:
+                        hop["end"] = req.since(time.perf_counter())
+                        hop["error"] = describe_error(type(e), e)
+                raise
             finally:
-                tap.sending = False
-            if name == "send_json":
-                data = kwargs.get("dumps", json.dumps)(data)
-            elif name == "send_frame" and args[:1] == (WSMsgType.TEXT,) and isinstance(data, (bytes, bytearray)):
-                data = bytes(data).decode("utf-8", "replace")
-            tap.message("out", data, t)
-            return result
-        functools.update_wrapper(send, orig_send)
-        setattr(WSR, name, send)
-    for name in ("send_str", "send_bytes", "send_json", "send_frame"):
-        if hasattr(WSR, name):
-            sender(name)
-    orig_receive, orig_close = WSR.receive, WSR.close
+                WS_DIAL.reset(token)
+            if dial and dial[0]:
+                ws_opened(dial[0], ws, lambda w: (w.close_code or 1006, None, None) if w.closed else None, dial[0][1].get("status", 101),
+                          protocol=getattr(ws, "protocol", None))
+            return ws
+        functools.update_wrapper(_ws_connect, orig_ws)
+        cls._ws_connect = _ws_connect
 
-    async def receive(self, *args, **kwargs):
-        msg = await orig_receive(self, *args, **kwargs)
-        tap = tap_of(self)
-        if tap is not None:
-            if msg.type in (WSMsgType.TEXT, WSMsgType.BINARY):
-                tap.message("in", msg.data)
-            elif msg.type == WSMsgType.CLOSE:
-                c = tap.hop.get("close")
-                if c is not None and c.get("by") == "server" and msg.extra and "reason" not in c:
-                    c["reason"] = str(msg.extra)[:200]
-            elif msg.type in (WSMsgType.CLOSED, WSMsgType.ERROR):
-                tap.check()
-        return msg
+        from aiohttp import WSMsgType
 
-    async def close(self, *args, **kwargs):
-        tap = tap_of(self)
-        if tap is not None and "close" not in tap.hop and not getattr(self, "_closed", False):
-            if getattr(self, "_closing", False) and getattr(self, "_close_code", None) is not None:
-                tap.closed(self._close_code, "server")  # receive() got the server's close and answers it (autoclose)
-            else:
-                reason = kwargs.get("message") or b""
-                tap.closed(kwargs.get("code", 1000), "client", reason or None)
-        return await orig_close(self, *args, **kwargs)
-    for name, fn, wrapped in (("receive", receive, orig_receive), ("close", close, orig_close)):
-        functools.update_wrapper(fn, wrapped)
-        setattr(WSR, name, fn)
+        def tap_of(ws):
+            return ws.__dict__.get("_untangle_ws") if hasattr(ws, "__dict__") else None
+
+        def sender(name):
+            orig_send = getattr(WSR, name)
+
+            async def send(self, data, *args, **kwargs):
+                tap = tap_of(self)
+                if tap is None or tap.sending or (name == "send_frame" and (args[:1] or [kwargs.get("opcode")])[0] not in (WSMsgType.TEXT, WSMsgType.BINARY)):
+                    return await orig_send(self, data, *args, **kwargs)
+                t, tap.sending = time.perf_counter(), True
+                try:
+                    result = await orig_send(self, data, *args, **kwargs)
+                finally:
+                    tap.sending = False
+                if name == "send_json":
+                    data = kwargs.get("dumps", json.dumps)(data)
+                elif name == "send_frame" and args[:1] == (WSMsgType.TEXT,) and isinstance(data, (bytes, bytearray)):
+                    data = bytes(data).decode("utf-8", "replace")
+                tap.message("out", data, t)
+                return result
+            functools.update_wrapper(send, orig_send)
+            setattr(WSR, name, send)
+        for name in ("send_str", "send_bytes", "send_json", "send_frame"):
+            if hasattr(WSR, name):
+                sender(name)
+        orig_receive, orig_close = WSR.receive, WSR.close
+
+        async def receive(self, *args, **kwargs):
+            msg = await orig_receive(self, *args, **kwargs)
+            tap = tap_of(self)
+            if tap is not None:
+                if msg.type in (WSMsgType.TEXT, WSMsgType.BINARY):
+                    tap.message("in", msg.data)
+                elif msg.type == WSMsgType.CLOSE:
+                    c = tap.hop.get("close")
+                    if c is not None and c.get("by") == "server" and msg.extra and "reason" not in c:
+                        c["reason"] = str(msg.extra)[:200]
+                elif msg.type in (WSMsgType.CLOSED, WSMsgType.ERROR):
+                    tap.check()
+            return msg
+
+        async def close(self, *args, **kwargs):
+            tap = tap_of(self)
+            if tap is not None and "close" not in tap.hop and not getattr(self, "_closed", False):
+                if getattr(self, "_closing", False) and getattr(self, "_close_code", None) is not None:
+                    tap.closed(self._close_code, "server")  # receive() got the server's close and answers it (autoclose)
+                else:
+                    reason = kwargs.get("message") or b""
+                    tap.closed(kwargs.get("code", 1000), "client", reason or None)
+            return await orig_close(self, *args, **kwargs)
+        for name, fn, wrapped in (("receive", receive, orig_receive), ("close", close, orig_close)):
+            functools.update_wrapper(fn, wrapped)
+            setattr(WSR, name, fn)
+    when_imported("aiohttp", aiohttp_hooks)
 
 
 def _ws_close_state(p):
@@ -2456,11 +2454,8 @@ def install_websocket_hooks(rec):
     legacy one) and websocket-client (WebSocket, create_connection, WebSocketApp). The handshake gets a traceparent
     header and starts a hop of kind "ws" (method "WS"), which stays open until the connection closes; see WsClient.
     aiohttp's ws_connect is in install_aiohttp_hooks."""
-    try:
+    def websockets_hooks():
         from websockets.exceptions import ConnectionClosed
-    except Exception:
-        ConnectionClosed = None
-    if ConnectionClosed is not None:
         def where(u):
             return http_where("wss" if getattr(u, "secure", False) else "ws", getattr(u, "host", ""), getattr(u, "port", None),
                               getattr(u, "resource_name", None) or "/")
@@ -2557,90 +2552,91 @@ def install_websocket_hooks(rec):
         except Exception:
             pass
 
-    try:  # websocket-client
+    when_imported("websockets", websockets_hooks)
+
+    def websocket_client_hooks():
         import websocket as wsc
         WS, ABNF = wsc.WebSocket, wsc.ABNF
-    except Exception:
-        return
-    if getattr(WS.connect, "_untangle", False):
-        return
-    orig_connect, orig_send, orig_frame, orig_data = WS.connect, WS.send, WS.recv_frame, WS.recv_data_frame
+        if getattr(WS.connect, "_untangle", False):
+            return
+        orig_connect, orig_send, orig_frame, orig_data = WS.connect, WS.send, WS.recv_frame, WS.recv_data_frame
 
-    def close_frame(data):
-        data = bytes(data or b"")
-        code = struct.unpack("!H", data[:2])[0] if len(data) >= 2 else 1005
-        return code, data[2:].decode("utf-8", "replace") or None
+        def close_frame(data):
+            data = bytes(data or b"")
+            code = struct.unpack("!H", data[:2])[0] if len(data) >= 2 else 1005
+            return code, data[2:].decode("utf-8", "replace") or None
 
-    def probe(ws):
-        return None if getattr(ws, "connected", False) else (1006, None, None)
+        def probe(ws):
+            return None if getattr(ws, "connected", False) else (1006, None, None)
 
-    def connect(self, url, **options):
-        added, pending = [], None
-        try:
-            u = urllib.parse.urlsplit(url)
-            scheme, host, path = http_where(u.scheme, u.hostname, u.port, (u.path or "/") + ("?" + u.query if u.query else ""))
-            pending = rec.start_hop("WS", host, path, lambda k, v: added.append((k, v)), kind="ws", scheme=scheme)
-            if pending is not None:
-                header = options.get("header")
-                if isinstance(header, dict):
-                    options["header"] = dict(header, **dict(added))
-                else:
-                    options["header"] = list(header or []) + ["%s: %s" % kv for kv in added]
-        except Exception:
-            pending = None
-        try:
-            result = orig_connect(self, url, **options)
-        except BaseException as e:
-            ws_failed(pending, e)
-            raise
-        try:
-            header = options.get("header") or []
-            sent = header.items() if isinstance(header, dict) else [h.split(":", 1) for h in header if ":" in h]
-            ws_opened(pending, self, probe, self.getstatus() or 101, [(k.strip(), v.strip()) for k, v in sent],
-                      (self.getheaders() or {}).items(), self.getsubprotocol())
-        except Exception:
-            pass
-        return result
+        def connect(self, url, **options):
+            added, pending = [], None
+            try:
+                u = urllib.parse.urlsplit(url)
+                scheme, host, path = http_where(u.scheme, u.hostname, u.port, (u.path or "/") + ("?" + u.query if u.query else ""))
+                pending = rec.start_hop("WS", host, path, lambda k, v: added.append((k, v)), kind="ws", scheme=scheme)
+                if pending is not None:
+                    header = options.get("header")
+                    if isinstance(header, dict):
+                        options["header"] = dict(header, **dict(added))
+                    else:
+                        options["header"] = list(header or []) + ["%s: %s" % kv for kv in added]
+            except Exception:
+                pending = None
+            try:
+                result = orig_connect(self, url, **options)
+            except BaseException as e:
+                ws_failed(pending, e)
+                raise
+            try:
+                header = options.get("header") or []
+                sent = header.items() if isinstance(header, dict) else [h.split(":", 1) for h in header if ":" in h]
+                ws_opened(pending, self, probe, self.getstatus() or 101, [(k.strip(), v.strip()) for k, v in sent],
+                          (self.getheaders() or {}).items(), self.getsubprotocol())
+            except Exception:
+                pass
+            return result
 
-    def send(self, payload, opcode=ABNF.OPCODE_TEXT):
-        tap = self.__dict__.get("_untangle_ws")
-        if tap is not None:
-            if opcode == ABNF.OPCODE_CLOSE:  # close() and send_close(); an answer to the server's close is already noted
-                code, reason = close_frame(payload)
-                tap.closed(code, "client", reason)
-            elif opcode in (ABNF.OPCODE_TEXT, ABNF.OPCODE_BINARY):
-                t = time.perf_counter()
-                result = orig_send(self, payload, opcode)
-                tap.message("out", payload, t)
-                return result
-        return orig_send(self, payload, opcode)
-
-    def recv_frame(self):
-        try:
-            frame = orig_frame(self)
-        except BaseException as e:
+        def send(self, payload, opcode=ABNF.OPCODE_TEXT):
             tap = self.__dict__.get("_untangle_ws")
-            if tap is not None and type(e).__name__ == "WebSocketConnectionClosedException":
-                tap.closed(1006)
-            raise
-        tap = self.__dict__.get("_untangle_ws")
-        if tap is not None and frame is not None and frame.opcode == ABNF.OPCODE_CLOSE:
-            code, reason = close_frame(frame.data)
-            tap.closed(code, "server", reason)  # unless this program closed first (then it's the server's answer)
-        return frame
+            if tap is not None:
+                if opcode == ABNF.OPCODE_CLOSE:  # close() and send_close(); an answer to the server's close is already noted
+                    code, reason = close_frame(payload)
+                    tap.closed(code, "client", reason)
+                elif opcode in (ABNF.OPCODE_TEXT, ABNF.OPCODE_BINARY):
+                    t = time.perf_counter()
+                    result = orig_send(self, payload, opcode)
+                    tap.message("out", payload, t)
+                    return result
+            return orig_send(self, payload, opcode)
 
-    def recv_data_frame(self, *args, **kwargs):  # recv(), recv_data() and WebSocketApp all read messages here
-        opcode, frame = orig_data(self, *args, **kwargs)
-        tap = self.__dict__.get("_untangle_ws")
-        if tap is not None and opcode in (ABNF.OPCODE_TEXT, ABNF.OPCODE_BINARY):
-            data = getattr(frame, "data", b"")
-            tap.message("in", data.decode("utf-8", "replace") if opcode == ABNF.OPCODE_TEXT and isinstance(data, (bytes, bytearray)) else data)
-        return opcode, frame
-    for name, fn, orig in (("connect", connect, orig_connect), ("send", send, orig_send), ("recv_frame", recv_frame, orig_frame),
-                           ("recv_data_frame", recv_data_frame, orig_data)):
-        functools.update_wrapper(fn, orig)
-        fn._untangle = True
-        setattr(WS, name, fn)
+        def recv_frame(self):
+            try:
+                frame = orig_frame(self)
+            except BaseException as e:
+                tap = self.__dict__.get("_untangle_ws")
+                if tap is not None and type(e).__name__ == "WebSocketConnectionClosedException":
+                    tap.closed(1006)
+                raise
+            tap = self.__dict__.get("_untangle_ws")
+            if tap is not None and frame is not None and frame.opcode == ABNF.OPCODE_CLOSE:
+                code, reason = close_frame(frame.data)
+                tap.closed(code, "server", reason)  # unless this program closed first (then it's the server's answer)
+            return frame
+
+        def recv_data_frame(self, *args, **kwargs):  # recv(), recv_data() and WebSocketApp all read messages here
+            opcode, frame = orig_data(self, *args, **kwargs)
+            tap = self.__dict__.get("_untangle_ws")
+            if tap is not None and opcode in (ABNF.OPCODE_TEXT, ABNF.OPCODE_BINARY):
+                data = getattr(frame, "data", b"")
+                tap.message("in", data.decode("utf-8", "replace") if opcode == ABNF.OPCODE_TEXT and isinstance(data, (bytes, bytearray)) else data)
+            return opcode, frame
+        for name, fn, orig in (("connect", connect, orig_connect), ("send", send, orig_send), ("recv_frame", recv_frame, orig_frame),
+                               ("recv_data_frame", recv_data_frame, orig_data)):
+            functools.update_wrapper(fn, orig)
+            fn._untangle = True
+            setattr(WS, name, fn)
+    when_imported("websocket", websocket_client_hooks)
 
 
 def key_text(key):
@@ -2909,24 +2905,24 @@ def install_kafka_hooks(rec):
                 return orig(self, *args, **kwargs)
         setattr(cls, name, close)
 
-    try:
+    def aiokafka_hooks():
         import aiokafka
         wrap_send(aiokafka.AIOKafkaProducer, "send", True)
         for name in ("__anext__", "getone"):
             wrap_receive(aiokafka.AIOKafkaConsumer, name, True)
         wrap_receive(aiokafka.AIOKafkaConsumer, "getmany", True, many=True)
         wrap_close(aiokafka.AIOKafkaConsumer, "stop", True)
-    except Exception:
-        pass
-    try:
+    when_imported("aiokafka", aiokafka_hooks)
+
+    def kafka_hooks():
         import kafka
         wrap_send(kafka.KafkaProducer, "send", False)
         wrap_receive(kafka.KafkaConsumer, "__next__", False)
         wrap_receive(kafka.KafkaConsumer, "poll", False, many=True)
         wrap_close(kafka.KafkaConsumer, "close", False)
-    except Exception:
-        pass
-    try:
+    when_imported("kafka", kafka_hooks)
+
+    def confluent_kafka_hooks():
         import confluent_kafka
         base_producer, base_consumer = confluent_kafka.Producer, confluent_kafka.Consumer
 
@@ -2974,8 +2970,7 @@ def install_kafka_hooks(rec):
         Consumer.__name__ = Consumer.__qualname__ = "Consumer"
         Producer.__module__ = Consumer.__module__ = getattr(base_producer, "__module__", "confluent_kafka")
         confluent_kafka.Producer, confluent_kafka.Consumer = Producer, Consumer
-    except Exception:
-        pass
+    when_imported("confluent_kafka", confluent_kafka_hooks)
 
 
 MAX_SQL = 1000  # queries kept per request; more are counted (sqlSkipped)
@@ -3099,10 +3094,67 @@ def end_sql(pending, rows=None, error=None):
             hop["rows"] = rows
 
 
+_AFTER_IMPORT = {}  # module name -> functions to run once the program has imported it (when_imported)
+
+
+class _AfterImportFinder:
+    """On sys.meta_path: finds a module some hook waits for with the other finders, and has its loader run the
+    hooks once the module has run (_AfterImportLoader)."""
+
+    def find_spec(self, name, path=None, target=None):
+        if name not in _AFTER_IMPORT:
+            return None
+        for finder in sys.meta_path:
+            find = getattr(finder, "find_spec", None) if finder is not self else None
+            spec = find(name, path, target) if find is not None else None
+            if spec is not None:
+                if spec.loader is not None and hasattr(spec.loader, "exec_module"):
+                    spec.loader = _AfterImportLoader(spec.loader, name)
+                return spec
+        return None
+
+
+class _AfterImportLoader:
+    def __init__(self, loader, name):
+        self.loader, self.name = loader, name
+
+    def __getattr__(self, attr):
+        return getattr(self.loader, attr)
+
+    def create_module(self, spec):
+        return self.loader.create_module(spec)
+
+    def exec_module(self, module):
+        try:  # the module, and what reads its loader later (importlib.resources), sees the real one
+            module.__spec__.loader = module.__loader__ = self.loader
+        except Exception:
+            pass
+        self.loader.exec_module(module)
+        for fn in _AFTER_IMPORT.pop(self.name, ()):
+            fn()
+
+
+def when_imported(name, fn):
+    """Runs fn once the program has imported the module name (now, if it has): a library is hooked only when the
+    program uses it, rather than imported by the recorder because it's installed. That keeps the recorder's start
+    light and free of the libraries' side effects: Django's settings object, created without settings, makes gevent's
+    monkey-patching (gunicorn -k gevent) fail when it looks through every object for locks. fn's errors are ignored."""
+    def run():
+        try:
+            fn()
+        except Exception:
+            pass
+    if name in sys.modules:
+        return run()
+    _AFTER_IMPORT.setdefault(name, []).append(run)
+    if not any(isinstance(f, _AfterImportFinder) for f in sys.meta_path):
+        sys.meta_path.insert(0, _AfterImportFinder())
+
+
 def install_sql_hooks(rec):
     """SQL queries, from SQLAlchemy (any database and driver, sync or asyncio, Core or ORM: its engine events, on
     every engine) and Django (CursorWrapper, which every query goes through)."""
-    try:
+    def sqlalchemy_hooks():
         from sqlalchemy import event
         from sqlalchemy.engine import Engine
 
@@ -3157,10 +3209,10 @@ def install_sql_hooks(rec):
         event.listen(Engine, "before_cursor_execute", before)
         event.listen(Engine, "after_cursor_execute", after)
         event.listen(Engine, "handle_error", failed)
-    except Exception:
-        pass
-    try:
-        from django.db.backends import utils as dj
+    when_imported("sqlalchemy", sqlalchemy_hooks)
+
+    def django_hooks():
+        dj = sys.modules["django.db.backends.utils"]
         original = dj.CursorWrapper._execute_with_wrappers
 
         def execute(self, sql, params, many, executor):
@@ -3179,8 +3231,7 @@ def install_sql_hooks(rec):
             return result
 
         dj.CursorWrapper._execute_with_wrappers = execute
-    except Exception:
-        pass
+    when_imported("django.db.backends.utils", django_hooks)
 
 
 REDIS_HIDE_ALL = {"AUTH", "HELLO", "MIGRATE", "CONFIG", "ACL"}  # their arguments are passwords or settings
@@ -3261,84 +3312,83 @@ def end_redis(pending, result=None, error=None):
 def install_redis_hooks(rec):
     """redis-py, sync and asyncio: Redis.execute_command (every command, whichever method made it) and
     Pipeline.execute (the queued commands, as one hop). Calls made by Celery or kombu are left to the celery hops."""
-    try:
+    def redis_hooks():
         import redis.client as rc
-    except Exception:
-        return
 
-    def wrap(cls, sync=True):
-        original = cls.execute_command
-        if getattr(original, "_untangle", False):
-            return
-        if sync:
-            def execute_command(self, *args, **options):
-                pending = start_redis(rec, self, [args])
-                try:
-                    result = original(self, *args, **options)
-                except BaseException as e:
-                    end_redis(pending, error=e)
-                    raise
-                end_redis(pending, result=result)
-                return result
-        else:
-            async def execute_command(self, *args, **options):
-                pending = start_redis(rec, self, [args])
-                try:
-                    result = await original(self, *args, **options)
-                except BaseException as e:
-                    end_redis(pending, error=e)
-                    raise
-                end_redis(pending, result=result)
-                return result
-        execute_command._untangle = True
-        cls.execute_command = execute_command
+        def wrap(cls, sync=True):
+            original = cls.execute_command
+            if getattr(original, "_untangle", False):
+                return
+            if sync:
+                def execute_command(self, *args, **options):
+                    pending = start_redis(rec, self, [args])
+                    try:
+                        result = original(self, *args, **options)
+                    except BaseException as e:
+                        end_redis(pending, error=e)
+                        raise
+                    end_redis(pending, result=result)
+                    return result
+            else:
+                async def execute_command(self, *args, **options):
+                    pending = start_redis(rec, self, [args])
+                    try:
+                        result = await original(self, *args, **options)
+                    except BaseException as e:
+                        end_redis(pending, error=e)
+                        raise
+                    end_redis(pending, result=result)
+                    return result
+            execute_command._untangle = True
+            cls.execute_command = execute_command
 
-    def wrap_pipeline(cls, sync=True):
-        original = cls.execute
-        if getattr(original, "_untangle", False):
-            return
-        stack = lambda self: [c[0] for c in getattr(self, "command_stack", []) if isinstance(c, (tuple, list)) and c]
-        if sync:
-            def execute(self, *a, **kw):
-                cmds = stack(self)
-                pending = start_redis(rec, self, cmds) if cmds else None
-                try:
-                    result = original(self, *a, **kw)
-                except BaseException as e:
-                    end_redis(pending, error=e)
-                    raise
-                end_redis(pending, result=result)
-                return result
-        else:
-            async def execute(self, *a, **kw):
-                cmds = stack(self)
-                pending = start_redis(rec, self, cmds) if cmds else None
-                try:
-                    result = await original(self, *a, **kw)
-                except BaseException as e:
-                    end_redis(pending, error=e)
-                    raise
-                end_redis(pending, result=result)
-                return result
-        execute._untangle = True
-        cls.execute = execute
+        def wrap_pipeline(cls, sync=True):
+            original = cls.execute
+            if getattr(original, "_untangle", False):
+                return
+            stack = lambda self: [c[0] for c in getattr(self, "command_stack", []) if isinstance(c, (tuple, list)) and c]
+            if sync:
+                def execute(self, *a, **kw):
+                    cmds = stack(self)
+                    pending = start_redis(rec, self, cmds) if cmds else None
+                    try:
+                        result = original(self, *a, **kw)
+                    except BaseException as e:
+                        end_redis(pending, error=e)
+                        raise
+                    end_redis(pending, result=result)
+                    return result
+            else:
+                async def execute(self, *a, **kw):
+                    cmds = stack(self)
+                    pending = start_redis(rec, self, cmds) if cmds else None
+                    try:
+                        result = await original(self, *a, **kw)
+                    except BaseException as e:
+                        end_redis(pending, error=e)
+                        raise
+                    end_redis(pending, result=result)
+                    return result
+            execute._untangle = True
+            cls.execute = execute
 
-    try:
-        wrap(rc.Redis)
-        wrap_pipeline(rc.Pipeline)
-    except Exception:
-        pass
-    try:
-        import redis.asyncio.client as ra
-        wrap(ra.Redis, sync=False)
-        wrap_pipeline(ra.Pipeline, sync=False)
-    except Exception:
-        pass
-    try:
-        import redis.cluster as rcl
-        wrap(rcl.RedisCluster)
-    except Exception:
-        pass
+        try:
+            wrap(rc.Redis)
+            wrap_pipeline(rc.Pipeline)
+        except Exception:
+            pass
+        try:
+            import redis.asyncio.client as ra
+            wrap(ra.Redis, sync=False)
+            wrap_pipeline(ra.Pipeline, sync=False)
+        except Exception:
+            pass
+        try:
+            import redis.cluster as rcl
+            wrap(rcl.RedisCluster)
+        except Exception:
+            pass
+    when_imported("redis", redis_hooks)
 
 
 def install_celery_hooks(rec):
@@ -3346,100 +3396,99 @@ def install_celery_hooks(rec):
     traceparent header and records a "celery" hop {kind, task, id, queue}; task_prerun and task_postrun (in the
     worker, in whichever pool process or thread runs the task) record the task as its own request. A task run
     eagerly (task_always_eager, or apply()) inside a request is just part of that request."""
-    try:
+    def celery_hooks():
         from celery import signals
-    except Exception:
-        return
-    running = {}  # task id -> (request, context token)
+        running = {}  # task id -> (request, context token)
 
-    def task_args(task, args, kwargs):
-        """[[name, value], ...]: named after the task function's parameters, secret-looking ones hidden."""
-        args, kwargs = list(args or ()), dict(kwargs or {})
-        try:
-            import inspect
-            items = list(inspect.signature(task.run).bind_partial(*args, **kwargs).arguments.items())
-        except Exception:
-            items = [("arg%d" % i, a) for i, a in enumerate(args)] + list(kwargs.items())
-        return [[n, "<hidden>" if SECRET.search(n) else var_text(v)] for n, v in items]
-
-    def published(sender=None, headers=None, body=None, routing_key=None, **kw):
-        try:
-            req = rec.current()
-            if req is None or req.done or not isinstance(headers, dict):
-                return
-            task = headers.get("task") or sender or (body.get("task") if isinstance(body, dict) else None)
-            task_id = headers.get("id") or (body.get("id") if isinstance(body, dict) else None)
-            span = new_id(8)
-            hop = rec.new_hop(req, {"span": span, "kind": "celery", "task": str(task), "queue": str(routing_key or "celery")})
-            hop["end"] = hop["at"]
-            if task_id:
-                hop["id"] = str(task_id)
-            headers["traceparent"] = "00-%s-%s-01" % (req.trace_id(), span)
-            if BODIES:  # what it was sent with: the message body is (args, kwargs, embed), or a dict (protocol 1)
-                try:
-                    if isinstance(body, (tuple, list)) and len(body) >= 2:
-                        args, kwargs = body[0], body[1]
-                    else:
-                        args, kwargs = body.get("args"), body.get("kwargs")
-                    from celery import current_app
-                    hop["args"] = task_args(current_app.tasks.get(str(task)), args, kwargs)
-                except Exception:
-                    pass
-            for k in ("eta", "expires"):
-                if headers.get(k):
-                    hop[k] = str(headers[k])
-        except Exception:
-            pass
-
-    def started(sender=None, task_id=None, task=None, **kw):
-        try:
-            if not rec.requests or task is None or rec.stopped:
-                return
-            current = CURRENT.get()
-            if current is not None and current.kind != "celery" and not current.done:
-                return  # run eagerly inside a request: part of it
-            r = task.request
-            traceparent = getattr(r, "traceparent", None) or ((r.headers or {}).get("traceparent") if isinstance(getattr(r, "headers", None), dict) else None)
-            req = Request("celery")
-            req.fill("TASK", task.name, traceparent)
-            info = getattr(r, "delivery_info", None) or {}
-            req.messaging = {"system": "celery", "task": task.name, "id": str(task_id), "queue": info.get("routing_key"),
-                             "retries": getattr(r, "retries", 0) or 0}
-            if BODIES:
-                try:
-                    req.messaging["args"] = task_args(task, kw.get("args"), kw.get("kwargs"))
-                except Exception:
-                    pass
-            running[task_id] = (req, CURRENT.set(req))
-        except Exception:
-            pass
-
-    def failed(sender=None, task_id=None, exception=None, **kw):
-        hit = running.get(task_id)
-        if hit and exception is not None:
-            hit[0].error = describe_error(type(exception), exception)
-
-    def finished(sender=None, task_id=None, state=None, **kw):
-        hit = running.pop(task_id, None)
-        if not hit:
-            return
-        req, token = hit
-        req.status = state or "SUCCESS"
-        if BODIES and req.status == "SUCCESS" and req.messaging is not None:
+        def task_args(task, args, kwargs):
+            """[[name, value], ...]: named after the task function's parameters, secret-looking ones hidden."""
+            args, kwargs = list(args or ()), dict(kwargs or {})
             try:
-                req.messaging["result"] = var_text(kw.get("retval"))
+                import inspect
+                items = list(inspect.signature(task.run).bind_partial(*args, **kwargs).arguments.items())
+            except Exception:
+                items = [("arg%d" % i, a) for i, a in enumerate(args)] + list(kwargs.items())
+            return [[n, "<hidden>" if SECRET.search(n) else var_text(v)] for n, v in items]
+
+        def published(sender=None, headers=None, body=None, routing_key=None, **kw):
+            try:
+                req = rec.current()
+                if req is None or req.done or not isinstance(headers, dict):
+                    return
+                task = headers.get("task") or sender or (body.get("task") if isinstance(body, dict) else None)
+                task_id = headers.get("id") or (body.get("id") if isinstance(body, dict) else None)
+                span = new_id(8)
+                hop = rec.new_hop(req, {"span": span, "kind": "celery", "task": str(task), "queue": str(routing_key or "celery")})
+                hop["end"] = hop["at"]
+                if task_id:
+                    hop["id"] = str(task_id)
+                headers["traceparent"] = "00-%s-%s-01" % (req.trace_id(), span)
+                if BODIES:  # what it was sent with: the message body is (args, kwargs, embed), or a dict (protocol 1)
+                    try:
+                        if isinstance(body, (tuple, list)) and len(body) >= 2:
+                            args, kwargs = body[0], body[1]
+                        else:
+                            args, kwargs = body.get("args"), body.get("kwargs")
+                        from celery import current_app
+                        hop["args"] = task_args(current_app.tasks.get(str(task)), args, kwargs)
+                    except Exception:
+                        pass
+                for k in ("eta", "expires"):
+                    if headers.get(k):
+                        hop[k] = str(headers[k])
             except Exception:
                 pass
-        rec.finish(req)
-        try:
-            CURRENT.reset(token)
-        except Exception:
-            CURRENT.set(None)
 
-    signals.before_task_publish.connect(published, weak=False)
-    signals.task_prerun.connect(started, weak=False)
-    signals.task_failure.connect(failed, weak=False)
-    signals.task_postrun.connect(finished, weak=False)
+        def started(sender=None, task_id=None, task=None, **kw):
+            try:
+                if not rec.requests or task is None or rec.stopped:
+                    return
+                current = CURRENT.get()
+                if current is not None and current.kind != "celery" and not current.done:
+                    return  # run eagerly inside a request: part of it
+                r = task.request
+                traceparent = getattr(r, "traceparent", None) or ((r.headers or {}).get("traceparent") if isinstance(getattr(r, "headers", None), dict) else None)
+                req = Request("celery")
+                req.fill("TASK", task.name, traceparent)
+                info = getattr(r, "delivery_info", None) or {}
+                req.messaging = {"system": "celery", "task": task.name, "id": str(task_id), "queue": info.get("routing_key"),
+                                 "retries": getattr(r, "retries", 0) or 0}
+                if BODIES:
+                    try:
+                        req.messaging["args"] = task_args(task, kw.get("args"), kw.get("kwargs"))
+                    except Exception:
+                        pass
+                running[task_id] = (req, CURRENT.set(req))
+            except Exception:
+                pass
+
+        def failed(sender=None, task_id=None, exception=None, **kw):
+            hit = running.get(task_id)
+            if hit and exception is not None:
+                hit[0].error = describe_error(type(exception), exception)
+
+        def finished(sender=None, task_id=None, state=None, **kw):
+            hit = running.pop(task_id, None)
+            if not hit:
+                return
+            req, token = hit
+            req.status = state or "SUCCESS"
+            if BODIES and req.status == "SUCCESS" and req.messaging is not None:
+                try:
+                    req.messaging["result"] = var_text(kw.get("retval"))
+                except Exception:
+                    pass
+            rec.finish(req)
+            try:
+                CURRENT.reset(token)
+            except Exception:
+                CURRENT.set(None)
+
+        signals.before_task_publish.connect(published, weak=False)
+        signals.task_prerun.connect(started, weak=False)
+        signals.task_failure.connect(failed, weak=False)
+        signals.task_postrun.connect(finished, weak=False)
+    when_imported("celery", celery_hooks)
 
 
 def install_grpc_hooks(rec):
@@ -3450,432 +3499,431 @@ def install_grpc_hooks(rec):
        - servers (grpc.server, grpc.aio.server) get a server interceptor: with --requests, each call it handles
          is recorded on its own, continuing the caller's trace, with the status the handler ended with.
     All four call shapes (unary, server streaming, client streaming, bidirectional) are handled."""
-    try:
+    def grpc_hooks():
         import grpc
-    except Exception:
-        return
-    import collections
-    import functools
-    import inspect
-    STREAMING = {"unary_unary": None, "unary_stream": "server stream", "stream_unary": "client stream", "stream_stream": "bidi stream"}
+        import collections
+        import functools
+        import inspect
+        STREAMING = {"unary_unary": None, "unary_stream": "server stream", "stream_unary": "client stream", "stream_stream": "bidi stream"}
 
-    def text(value):
-        return value.decode("utf-8", "replace") if isinstance(value, (bytes, bytearray)) else str(value or "")
+        def text(value):
+            return value.decode("utf-8", "replace") if isinstance(value, (bytes, bytearray)) else str(value or "")
 
-    def code_name(code):
-        return getattr(code, "name", None) or str(code)
+        def code_name(code):
+            return getattr(code, "name", None) or str(code)
 
-    def with_entry(metadata, value):
-        return [tuple(p) for p in (metadata or ()) if tuple(p)[0] != "traceparent"] + [("traceparent", value)]
+        def with_entry(metadata, value):
+            return [tuple(p) for p in (metadata or ()) if tuple(p)[0] != "traceparent"] + [("traceparent", value)]
 
-    def begin(target, details, streaming):
-        """Records the hop; returns (handle for done, metadata to send instead, or None)."""
-        try:
-            sent = []
-            pending = rec.start_hop("GRPC", target, text(details.method), lambda k, v: sent.append(v), kind="grpc")
-            if not pending:
+        def begin(target, details, streaming):
+            """Records the hop; returns (handle for done, metadata to send instead, or None)."""
+            try:
+                sent = []
+                pending = rec.start_hop("GRPC", target, text(details.method), lambda k, v: sent.append(v), kind="grpc")
+                if not pending:
+                    return None, None
+                if streaming:
+                    pending[1]["streaming"] = streaming
+                metadata = with_entry(details.metadata, sent[0])
+                if HEADERS:
+                    pending[1]["requestHeaders"] = header_pairs(metadata)
+                if BODIES:
+                    pending[1]["_body"] = [MessageTap(streaming in ("client stream", "bidi stream")), MessageTap(streaming in ("server stream", "bidi stream"))]
+                return pending, metadata
+            except Exception:
                 return None, None
-            if streaming:
-                pending[1]["streaming"] = streaming
-            metadata = with_entry(details.metadata, sent[0])
-            if HEADERS:
-                pending[1]["requestHeaders"] = header_pairs(metadata)
-            if BODIES:
-                pending[1]["_body"] = [MessageTap(streaming in ("client stream", "bidi stream")), MessageTap(streaming in ("server stream", "bidi stream"))]
-            return pending, metadata
-        except Exception:
-            return None, None
 
-    def taps_of(pending):
-        return pending[1].get("_body") if pending else None
+        def taps_of(pending):
+            return pending[1].get("_body") if pending else None
 
-    def sent_messages(pending, request, is_async=False):
-        """The request, or the request stream wrapped so its messages are kept as they are sent."""
-        taps = taps_of(pending)
-        if taps is None:
-            return request
-        if not taps[0].stream:
-            taps[0].add(request)
-            return request
-        if hasattr(request, "__aiter__"):
-            return tee_aiter(request, taps[0])
-        return tee_iter(request, taps[0])
-
-    def response_metadata(pending, initial, trailing):
-        if pending and HEADERS:
-            pairs = header_pairs(list(initial or ()) + list(trailing or ()))
-            if pairs:
-                pending[1]["responseHeaders"] = pairs
-
-    class TeeCall:
-        """A sync response stream (also the call: code(), details(), metadata...) whose messages are kept."""
-        def __init__(self, inner, tap):
-            self._inner, self._tap = inner, tap
-
-        def __iter__(self):
-            return self
-
-        def __next__(self):
-            m = next(self._inner)
-            self._tap.add(m)
-            return m
-
-        def __getattr__(self, name):
-            return getattr(self._inner, name)
-
-    def done(pending, code, details=None):
-        if pending:
-            rec.end_hop(pending, status=code_name(code) if code is not None else "OK")
-            if details and code is not None and code_name(code) != "OK":
-                pending[1]["detail"] = short(text(details)).strip("'\"")
-
-    # ---- client, sync ----
-    class Details(collections.namedtuple("Details", ("method", "timeout", "metadata", "credentials", "wait_for_ready", "compression")),
-                  grpc.ClientCallDetails):
-        pass
-
-    class ClientHook(grpc.UnaryUnaryClientInterceptor, grpc.UnaryStreamClientInterceptor,
-                     grpc.StreamUnaryClientInterceptor, grpc.StreamStreamClientInterceptor):
-        def __init__(self, target):
-            self.target = target
-
-        def call(self, continuation, details, request, streaming):
-            pending, metadata = begin(self.target, details, streaming)
-            if pending:
-                details = Details(details.method, details.timeout, metadata, details.credentials,
-                                  getattr(details, "wait_for_ready", None), getattr(details, "compression", None))
-                request = sent_messages(pending, request)
-            try:
-                call = continuation(details, request)
-            except BaseException as e:
-                rec.end_hop(pending, error=e)
-                raise
+        def sent_messages(pending, request, is_async=False):
+            """The request, or the request stream wrapped so its messages are kept as they are sent."""
             taps = taps_of(pending)
+            if taps is None:
+                return request
+            if not taps[0].stream:
+                taps[0].add(request)
+                return request
+            if hasattr(request, "__aiter__"):
+                return tee_aiter(request, taps[0])
+            return tee_iter(request, taps[0])
 
-            def finished(c):
-                try:
-                    code = c.code()
-                    if taps is not None and not taps[1].stream and code_name(code) == "OK":
-                        taps[1].add(c.result())
-                    response_metadata(pending, c.initial_metadata(), c.trailing_metadata())
-                except Exception:
-                    pass
-                done(pending, c.code(), c.details())
+        def response_metadata(pending, initial, trailing):
+            if pending and HEADERS:
+                pairs = header_pairs(list(initial or ()) + list(trailing or ()))
+                if pairs:
+                    pending[1]["responseHeaders"] = pairs
+
+        class TeeCall:
+            """A sync response stream (also the call: code(), details(), metadata...) whose messages are kept."""
+            def __init__(self, inner, tap):
+                self._inner, self._tap = inner, tap
+
+            def __iter__(self):
+                return self
+
+            def __next__(self):
+                m = next(self._inner)
+                self._tap.add(m)
+                return m
+
+            def __getattr__(self, name):
+                return getattr(self._inner, name)
+
+        def done(pending, code, details=None):
             if pending:
-                try:  # runs at once for a finished unary call, or when a streaming call ends
-                    call.add_done_callback(finished)
-                except Exception:
-                    done(pending, None)
-                if taps is not None and taps[1].stream:
-                    return TeeCall(call, taps[1])
-            return call
+                rec.end_hop(pending, status=code_name(code) if code is not None else "OK")
+                if details and code is not None and code_name(code) != "OK":
+                    pending[1]["detail"] = short(text(details)).strip("'\"")
 
-        def intercept_unary_unary(self, continuation, client_call_details, request):
-            return self.call(continuation, client_call_details, request, None)
-
-        def intercept_unary_stream(self, continuation, client_call_details, request):
-            return self.call(continuation, client_call_details, request, STREAMING["unary_stream"])
-
-        def intercept_stream_unary(self, continuation, client_call_details, request_iterator):
-            return self.call(continuation, client_call_details, request_iterator, STREAMING["stream_unary"])
-
-        def intercept_stream_stream(self, continuation, client_call_details, request_iterator):
-            return self.call(continuation, client_call_details, request_iterator, STREAMING["stream_stream"])
-
-    def wrap_channel(orig):
-        @functools.wraps(orig)
-        def channel(target, *args, **kwargs):
-            ch = orig(target, *args, **kwargs)
-            try:
-                return grpc.intercept_channel(ch, ClientHook(text(target)))
-            except Exception:
-                return ch
-        return channel
-
-    def add_interceptor(orig, make, first=False):
-        """orig(..., interceptors=None, ...) with ours added to the list (servers: first, so it sees every call)."""
-        sig = inspect.signature(orig)
-
-        @functools.wraps(orig)
-        def wrapped(*args, **kwargs):
-            try:
-                bound = sig.bind(*args, **kwargs)
-                mine = make(bound.arguments)
-                given = list(bound.arguments.get("interceptors") or [])
-                bound.arguments["interceptors"] = mine + given if first else given + mine
-                args, kwargs = bound.args, bound.kwargs
-            except Exception:
-                pass
-            return orig(*args, **kwargs)
-        return wrapped
-
-    # ---- server, sync and asyncio ----
-    def start_request(method, traceparent, metadata=None, streams=(False, False)):
-        req = Request("grpc")
-        req.fill("GRPC", method, traceparent)
-        if HEADERS:
-            req.headers = [header_pairs(metadata or ()), None]
-        if BODIES:
-            req.bodies = [MessageTap(streams[0]), MessageTap(streams[1])]
-        return req, CURRENT.set(req)
-
-    class ContextTap:
-        """The servicer context handed to the handler, noting the initial metadata it sends; everything else is the real context's."""
-        __slots__ = ("_context", "_initial")
-
-        def __init__(self, context):
-            self._context, self._initial = context, None
-
-        def send_initial_metadata(self, initial_metadata):
-            self._initial = initial_metadata
-            return self._context.send_initial_metadata(initial_metadata)
-
-        def __getattr__(self, name):
-            return getattr(self._context, name)
-
-    try:
-        from grpc.aio import ServicerContext as AioContext
-    except Exception:
-        AioContext = None
-    for base in (grpc.ServicerContext, AioContext):
-        try:
-            base.register(ContextTap)  # isinstance(context, grpc.ServicerContext) still holds
-        except Exception:
+        # ---- client, sync ----
+        class Details(collections.namedtuple("Details", ("method", "timeout", "metadata", "credentials", "wait_for_ready", "compression")),
+                      grpc.ClientCallDetails):
             pass
 
-    def tap_context(req, context):
-        return ContextTap(context) if req.headers is not None and context is not None else context
+        class ClientHook(grpc.UnaryUnaryClientInterceptor, grpc.UnaryStreamClientInterceptor,
+                         grpc.StreamUnaryClientInterceptor, grpc.StreamStreamClientInterceptor):
+            def __init__(self, target):
+                self.target = target
 
-    def server_metadata(req, context):
-        """The response metadata the handler sent: initial (send_initial_metadata) and trailing (set_trailing_metadata, abort)."""
-        if req.headers is None:
-            return
-        try:
-            trailing = context.trailing_metadata()
-        except Exception:
-            trailing = None
-        initial = context._initial if isinstance(context, ContextTap) else None
-        pairs = header_pairs(list(initial or ()) + list(trailing or ()))
-        if pairs:
-            req.headers[1] = pairs
-
-    def got(req, request):
-        """The request, or the request stream wrapped so its messages are kept as the handler reads them."""
-        taps = req.bodies
-        if taps is None:
-            return request
-        if not taps[0].stream:
-            taps[0].add(request)
-            return request
-        return tee_aiter(request, taps[0]) if hasattr(request, "__aiter__") else tee_iter(request, taps[0])
-
-    def sent(req, response):
-        if req.bodies is not None and response is not None:
-            req.bodies[1].add(response)
-        return response
-
-    def end_request(req, token, context, error):
-        server_metadata(req, context)
-        try:
-            code = context.code()
-        except Exception:
-            code = None
-        if code is not None:
-            req.status = code_name(code)
-        elif error is None:
-            req.status = "OK"
-        else:
-            req.status = "CANCELLED" if isinstance(error, GeneratorExit) or type(error).__name__ == "CancelledError" else "UNKNOWN"
-        if req.status != "OK":
-            try:
-                detail = context.details()
-            except Exception:
-                detail = None
-            req.error = short(text(detail)).strip("'\"") if detail else (describe_error(type(error), error) if error is not None else None)
-            if code is not None:  # context.abort() raises a bare Exception (an AbortError in grpc.aio): say what it was
-                aborted = "context.abort %s%s" % (req.status, ": " + req.error if req.error else "")
-                for c in req.calls:
-                    if c.get("error") == "Exception" or str(c.get("error", "")).startswith("AbortError"):
-                        c["error"] = aborted
-        rec.finish(req)
-        try:
-            CURRENT.reset(token)
-        except Exception:
-            CURRENT.set(None)
-
-    def wrap_behavior(fn, method, traceparent, response_streaming, metadata=None, request_streaming=False):
-        streams = (bool(request_streaming), bool(response_streaming))
-        if inspect.isasyncgenfunction(fn):
-            @functools.wraps(fn)
-            async def behavior(request, context):
-                req, token = start_request(method, traceparent, metadata, streams)
-                context = tap_context(req, context)
-                error = None
+            def call(self, continuation, details, request, streaming):
+                pending, metadata = begin(self.target, details, streaming)
+                if pending:
+                    details = Details(details.method, details.timeout, metadata, details.credentials,
+                                      getattr(details, "wait_for_ready", None), getattr(details, "compression", None))
+                    request = sent_messages(pending, request)
                 try:
-                    async for item in fn(got(req, request), context):
-                        yield sent(req, item)
+                    call = continuation(details, request)
                 except BaseException as e:
-                    error = e
+                    rec.end_hop(pending, error=e)
                     raise
-                finally:
-                    end_request(req, token, context, error)
-        elif inspect.iscoroutinefunction(fn):
-            @functools.wraps(fn)
-            async def behavior(request, context):
-                req, token = start_request(method, traceparent, metadata, streams)
-                context = tap_context(req, context)
-                error = None
-                try:
-                    return sent(req, await fn(got(req, request), context))
-                except BaseException as e:
-                    error = e
-                    raise
-                finally:
-                    end_request(req, token, context, error)
-        elif response_streaming or inspect.isgeneratorfunction(fn):
-            @functools.wraps(fn)
-            def behavior(request, context):  # the server iterates it in the same thread, right after calling it
-                req, token = start_request(method, traceparent, metadata, streams)
-                context = tap_context(req, context)
-                error = None
-                try:
-                    for item in fn(got(req, request), context) or ():
-                        yield sent(req, item)
-                except BaseException as e:
-                    error = e
-                    raise
-                finally:
-                    end_request(req, token, context, error)
-        else:
-            @functools.wraps(fn)
-            def behavior(request, context):
-                req, token = start_request(method, traceparent, metadata, streams)
-                context = tap_context(req, context)
-                error = None
-                try:
-                    return sent(req, fn(got(req, request), context))
-                except BaseException as e:
-                    error = e
-                    raise
-                finally:
-                    end_request(req, token, context, error)
-        return behavior
-
-    def wrap_handler(handler, call_details):
-        if handler is None or not rec.requests:
-            return handler
-        try:
-            method = text(call_details.method)
-            traceparent = header_value(call_details.invocation_metadata)
-            for field in STREAMING:
-                fn = getattr(handler, field, None)
-                if fn is not None:
-                    return handler._replace(**{field: wrap_behavior(fn, method, traceparent, handler.response_streaming,
-                                                                    call_details.invocation_metadata, handler.request_streaming)})
-        except Exception:
-            pass
-        return handler
-
-    class ServerHook(grpc.ServerInterceptor):
-        def intercept_service(self, continuation, handler_call_details):
-            return wrap_handler(continuation(handler_call_details), handler_call_details)
-
-    grpc.insecure_channel = wrap_channel(grpc.insecure_channel)
-    grpc.secure_channel = wrap_channel(grpc.secure_channel)
-    grpc.server = add_interceptor(grpc.server, lambda a: [ServerHook()], first=True)
-
-    # ---- asyncio (grpc.aio) ----
-    try:
-        import asyncio
-        import grpc.aio as aio
-    except Exception:
-        return
-
-    def finished_now(awaitable):
-        """What an awaitable of a finished call gives, without waiting (its value is already there), or None."""
-        gen = awaitable.__await__() if hasattr(awaitable, "__await__") and not hasattr(awaitable, "send") else awaitable
-        try:
-            gen.send(None)
-            gen.close()
-        except StopIteration as stop:
-            return stop.value
-        except BaseException:
-            pass
-        return None
-
-    def aio_done(pending, call):
-        """call.code() is a coroutine; once the call has finished it completes without waiting."""
-        try:
-            code, details = finished_now(call.code()), finished_now(call.details())
-            try:
-                response_metadata(pending, finished_now(call.initial_metadata()), finished_now(call.trailing_metadata()))
-            except Exception:
-                pass
-            done(pending, code, details)
-        except Exception:
-            done(pending, None)
-
-    class AioClientHook:
-        def __init__(self, target):
-            self.target = target
-
-        async def call(self, continuation, details, request, streaming):
-            pending, metadata = begin(self.target, details, streaming)
-            if pending:
-                details = details._replace(metadata=aio.Metadata(*metadata))
-                request = sent_messages(pending, request, True)
-            try:
-                call = await continuation(details, request)
-            except BaseException as e:
-                rec.end_hop(pending, error=e)
-                raise
-            if pending:
-                try:
-                    call.add_done_callback(lambda c: aio_done(pending, c))
-                except Exception:
-                    done(pending, None)
                 taps = taps_of(pending)
-                if taps is not None and taps[1].stream:
-                    return tee_aiter(call, taps[1])  # grpc.aio puts it back together with the call
-                if taps is not None:
-                    async def keep_response(tap=taps[1]):  # awaiting a call again gives the same response
-                        try:
-                            tap.add(await call)
-                        except BaseException:
-                            pass
+
+                def finished(c):
                     try:
-                        asyncio.ensure_future(keep_response())
+                        code = c.code()
+                        if taps is not None and not taps[1].stream and code_name(code) == "OK":
+                            taps[1].add(c.result())
+                        response_metadata(pending, c.initial_metadata(), c.trailing_metadata())
                     except Exception:
                         pass
-            return call
+                    done(pending, c.code(), c.details())
+                if pending:
+                    try:  # runs at once for a finished unary call, or when a streaming call ends
+                        call.add_done_callback(finished)
+                    except Exception:
+                        done(pending, None)
+                    if taps is not None and taps[1].stream:
+                        return TeeCall(call, taps[1])
+                return call
 
-    # grpc.aio files each interceptor under one call type only, so there is one class per type
-    class AioUnaryUnary(AioClientHook, aio.UnaryUnaryClientInterceptor):
-        async def intercept_unary_unary(self, continuation, client_call_details, request):
-            return await self.call(continuation, client_call_details, request, None)
+            def intercept_unary_unary(self, continuation, client_call_details, request):
+                return self.call(continuation, client_call_details, request, None)
 
-    class AioUnaryStream(AioClientHook, aio.UnaryStreamClientInterceptor):
-        async def intercept_unary_stream(self, continuation, client_call_details, request):
-            return await self.call(continuation, client_call_details, request, STREAMING["unary_stream"])
+            def intercept_unary_stream(self, continuation, client_call_details, request):
+                return self.call(continuation, client_call_details, request, STREAMING["unary_stream"])
 
-    class AioStreamUnary(AioClientHook, aio.StreamUnaryClientInterceptor):
-        async def intercept_stream_unary(self, continuation, client_call_details, request_iterator):
-            return await self.call(continuation, client_call_details, request_iterator, STREAMING["stream_unary"])
+            def intercept_stream_unary(self, continuation, client_call_details, request_iterator):
+                return self.call(continuation, client_call_details, request_iterator, STREAMING["stream_unary"])
 
-    class AioStreamStream(AioClientHook, aio.StreamStreamClientInterceptor):
-        async def intercept_stream_stream(self, continuation, client_call_details, request_iterator):
-            return await self.call(continuation, client_call_details, request_iterator, STREAMING["stream_stream"])
+            def intercept_stream_stream(self, continuation, client_call_details, request_iterator):
+                return self.call(continuation, client_call_details, request_iterator, STREAMING["stream_stream"])
 
-    def aio_hooks(target):
-        return [cls(text(target)) for cls in (AioUnaryUnary, AioUnaryStream, AioStreamUnary, AioStreamStream)]
+        def wrap_channel(orig):
+            @functools.wraps(orig)
+            def channel(target, *args, **kwargs):
+                ch = orig(target, *args, **kwargs)
+                try:
+                    return grpc.intercept_channel(ch, ClientHook(text(target)))
+                except Exception:
+                    return ch
+            return channel
 
-    class AioServerHook(aio.ServerInterceptor):
-        async def intercept_service(self, continuation, handler_call_details):
-            return wrap_handler(await continuation(handler_call_details), handler_call_details)
+        def add_interceptor(orig, make, first=False):
+            """orig(..., interceptors=None, ...) with ours added to the list (servers: first, so it sees every call)."""
+            sig = inspect.signature(orig)
 
-    for name in ("insecure_channel", "secure_channel"):
-        setattr(aio, name, add_interceptor(getattr(aio, name), lambda a: aio_hooks(a.get("target"))))
-    aio.server = add_interceptor(aio.server, lambda a: [AioServerHook()], first=True)
+            @functools.wraps(orig)
+            def wrapped(*args, **kwargs):
+                try:
+                    bound = sig.bind(*args, **kwargs)
+                    mine = make(bound.arguments)
+                    given = list(bound.arguments.get("interceptors") or [])
+                    bound.arguments["interceptors"] = mine + given if first else given + mine
+                    args, kwargs = bound.args, bound.kwargs
+                except Exception:
+                    pass
+                return orig(*args, **kwargs)
+            return wrapped
+
+        # ---- server, sync and asyncio ----
+        def start_request(method, traceparent, metadata=None, streams=(False, False)):
+            req = Request("grpc")
+            req.fill("GRPC", method, traceparent)
+            if HEADERS:
+                req.headers = [header_pairs(metadata or ()), None]
+            if BODIES:
+                req.bodies = [MessageTap(streams[0]), MessageTap(streams[1])]
+            return req, CURRENT.set(req)
+
+        class ContextTap:
+            """The servicer context handed to the handler, noting the initial metadata it sends; everything else is the real context's."""
+            __slots__ = ("_context", "_initial")
+
+            def __init__(self, context):
+                self._context, self._initial = context, None
+
+            def send_initial_metadata(self, initial_metadata):
+                self._initial = initial_metadata
+                return self._context.send_initial_metadata(initial_metadata)
+
+            def __getattr__(self, name):
+                return getattr(self._context, name)
+
+        try:
+            from grpc.aio import ServicerContext as AioContext
+        except Exception:
+            AioContext = None
+        for base in (grpc.ServicerContext, AioContext):
+            try:
+                base.register(ContextTap)  # isinstance(context, grpc.ServicerContext) still holds
+            except Exception:
+                pass
+
+        def tap_context(req, context):
+            return ContextTap(context) if req.headers is not None and context is not None else context
+
+        def server_metadata(req, context):
+            """The response metadata the handler sent: initial (send_initial_metadata) and trailing (set_trailing_metadata, abort)."""
+            if req.headers is None:
+                return
+            try:
+                trailing = context.trailing_metadata()
+            except Exception:
+                trailing = None
+            initial = context._initial if isinstance(context, ContextTap) else None
+            pairs = header_pairs(list(initial or ()) + list(trailing or ()))
+            if pairs:
+                req.headers[1] = pairs
+
+        def got(req, request):
+            """The request, or the request stream wrapped so its messages are kept as the handler reads them."""
+            taps = req.bodies
+            if taps is None:
+                return request
+            if not taps[0].stream:
+                taps[0].add(request)
+                return request
+            return tee_aiter(request, taps[0]) if hasattr(request, "__aiter__") else tee_iter(request, taps[0])
+
+        def sent(req, response):
+            if req.bodies is not None and response is not None:
+                req.bodies[1].add(response)
+            return response
+
+        def end_request(req, token, context, error):
+            server_metadata(req, context)
+            try:
+                code = context.code()
+            except Exception:
+                code = None
+            if code is not None:
+                req.status = code_name(code)
+            elif error is None:
+                req.status = "OK"
+            else:
+                req.status = "CANCELLED" if isinstance(error, GeneratorExit) or type(error).__name__ == "CancelledError" else "UNKNOWN"
+            if req.status != "OK":
+                try:
+                    detail = context.details()
+                except Exception:
+                    detail = None
+                req.error = short(text(detail)).strip("'\"") if detail else (describe_error(type(error), error) if error is not None else None)
+                if code is not None:  # context.abort() raises a bare Exception (an AbortError in grpc.aio): say what it was
+                    aborted = "context.abort %s%s" % (req.status, ": " + req.error if req.error else "")
+                    for c in req.calls:
+                        if c.get("error") == "Exception" or str(c.get("error", "")).startswith("AbortError"):
+                            c["error"] = aborted
+            rec.finish(req)
+            try:
+                CURRENT.reset(token)
+            except Exception:
+                CURRENT.set(None)
+
+        def wrap_behavior(fn, method, traceparent, response_streaming, metadata=None, request_streaming=False):
+            streams = (bool(request_streaming), bool(response_streaming))
+            if inspect.isasyncgenfunction(fn):
+                @functools.wraps(fn)
+                async def behavior(request, context):
+                    req, token = start_request(method, traceparent, metadata, streams)
+                    context = tap_context(req, context)
+                    error = None
+                    try:
+                        async for item in fn(got(req, request), context):
+                            yield sent(req, item)
+                    except BaseException as e:
+                        error = e
+                        raise
+                    finally:
+                        end_request(req, token, context, error)
+            elif inspect.iscoroutinefunction(fn):
+                @functools.wraps(fn)
+                async def behavior(request, context):
+                    req, token = start_request(method, traceparent, metadata, streams)
+                    context = tap_context(req, context)
+                    error = None
+                    try:
+                        return sent(req, await fn(got(req, request), context))
+                    except BaseException as e:
+                        error = e
+                        raise
+                    finally:
+                        end_request(req, token, context, error)
+            elif response_streaming or inspect.isgeneratorfunction(fn):
+                @functools.wraps(fn)
+                def behavior(request, context):  # the server iterates it in the same thread, right after calling it
+                    req, token = start_request(method, traceparent, metadata, streams)
+                    context = tap_context(req, context)
+                    error = None
+                    try:
+                        for item in fn(got(req, request), context) or ():
+                            yield sent(req, item)
+                    except BaseException as e:
+                        error = e
+                        raise
+                    finally:
+                        end_request(req, token, context, error)
+            else:
+                @functools.wraps(fn)
+                def behavior(request, context):
+                    req, token = start_request(method, traceparent, metadata, streams)
+                    context = tap_context(req, context)
+                    error = None
+                    try:
+                        return sent(req, fn(got(req, request), context))
+                    except BaseException as e:
+                        error = e
+                        raise
+                    finally:
+                        end_request(req, token, context, error)
+            return behavior
+
+        def wrap_handler(handler, call_details):
+            if handler is None or not rec.requests:
+                return handler
+            try:
+                method = text(call_details.method)
+                traceparent = header_value(call_details.invocation_metadata)
+                for field in STREAMING:
+                    fn = getattr(handler, field, None)
+                    if fn is not None:
+                        return handler._replace(**{field: wrap_behavior(fn, method, traceparent, handler.response_streaming,
+                                                                        call_details.invocation_metadata, handler.request_streaming)})
+            except Exception:
+                pass
+            return handler
+
+        class ServerHook(grpc.ServerInterceptor):
+            def intercept_service(self, continuation, handler_call_details):
+                return wrap_handler(continuation(handler_call_details), handler_call_details)
+
+        grpc.insecure_channel = wrap_channel(grpc.insecure_channel)
+        grpc.secure_channel = wrap_channel(grpc.secure_channel)
+        grpc.server = add_interceptor(grpc.server, lambda a: [ServerHook()], first=True)
+
+        # ---- asyncio (grpc.aio) ----
+        try:
+            import asyncio
+            import grpc.aio as aio
+        except Exception:
+            return
+
+        def finished_now(awaitable):
+            """What an awaitable of a finished call gives, without waiting (its value is already there), or None."""
+            gen = awaitable.__await__() if hasattr(awaitable, "__await__") and not hasattr(awaitable, "send") else awaitable
+            try:
+                gen.send(None)
+                gen.close()
+            except StopIteration as stop:
+                return stop.value
+            except BaseException:
+                pass
+            return None
+
+        def aio_done(pending, call):
+            """call.code() is a coroutine; once the call has finished it completes without waiting."""
+            try:
+                code, details = finished_now(call.code()), finished_now(call.details())
+                try:
+                    response_metadata(pending, finished_now(call.initial_metadata()), finished_now(call.trailing_metadata()))
+                except Exception:
+                    pass
+                done(pending, code, details)
+            except Exception:
+                done(pending, None)
+
+        class AioClientHook:
+            def __init__(self, target):
+                self.target = target
+
+            async def call(self, continuation, details, request, streaming):
+                pending, metadata = begin(self.target, details, streaming)
+                if pending:
+                    details = details._replace(metadata=aio.Metadata(*metadata))
+                    request = sent_messages(pending, request, True)
+                try:
+                    call = await continuation(details, request)
+                except BaseException as e:
+                    rec.end_hop(pending, error=e)
+                    raise
+                if pending:
+                    try:
+                        call.add_done_callback(lambda c: aio_done(pending, c))
+                    except Exception:
+                        done(pending, None)
+                    taps = taps_of(pending)
+                    if taps is not None and taps[1].stream:
+                        return tee_aiter(call, taps[1])  # grpc.aio puts it back together with the call
+                    if taps is not None:
+                        async def keep_response(tap=taps[1]):  # awaiting a call again gives the same response
+                            try:
+                                tap.add(await call)
+                            except BaseException:
+                                pass
+                        try:
+                            asyncio.ensure_future(keep_response())
+                        except Exception:
+                            pass
+                return call
+
+        # grpc.aio files each interceptor under one call type only, so there is one class per type
+        class AioUnaryUnary(AioClientHook, aio.UnaryUnaryClientInterceptor):
+            async def intercept_unary_unary(self, continuation, client_call_details, request):
+                return await self.call(continuation, client_call_details, request, None)
+
+        class AioUnaryStream(AioClientHook, aio.UnaryStreamClientInterceptor):
+            async def intercept_unary_stream(self, continuation, client_call_details, request):
+                return await self.call(continuation, client_call_details, request, STREAMING["unary_stream"])
+
+        class AioStreamUnary(AioClientHook, aio.StreamUnaryClientInterceptor):
+            async def intercept_stream_unary(self, continuation, client_call_details, request_iterator):
+                return await self.call(continuation, client_call_details, request_iterator, STREAMING["stream_unary"])
+
+        class AioStreamStream(AioClientHook, aio.StreamStreamClientInterceptor):
+            async def intercept_stream_stream(self, continuation, client_call_details, request_iterator):
+                return await self.call(continuation, client_call_details, request_iterator, STREAMING["stream_stream"])
+
+        def aio_hooks(target):
+            return [cls(text(target)) for cls in (AioUnaryUnary, AioUnaryStream, AioStreamUnary, AioStreamStream)]
+
+        class AioServerHook(aio.ServerInterceptor):
+            async def intercept_service(self, continuation, handler_call_details):
+                return wrap_handler(await continuation(handler_call_details), handler_call_details)
+
+        for name in ("insecure_channel", "secure_channel"):
+            setattr(aio, name, add_interceptor(getattr(aio, name), lambda a: aio_hooks(a.get("target"))))
+        aio.server = add_interceptor(aio.server, lambda a: [AioServerHook()], first=True)
+    when_imported("grpc", grpc_hooks)
 
 
 def write_json(path, doc):

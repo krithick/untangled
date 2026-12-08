@@ -1,12 +1,16 @@
 """Test fixture: the same small API as a plain WSGI app, a Flask app or a Django app, served by wsgiref.
     python3 serve.py plain|flask|django PORT
-Or by uWSGI, which imports it as the app (`application`), the kind from WSGI_KIND:
-    WSGI_KIND=flask uwsgi --http 127.0.0.1:PORT --wsgi-file serve.py"""
+Or by uWSGI or gunicorn, which import it as the app (`application`), the kind from WSGI_KIND:
+    WSGI_KIND=flask uwsgi --http 127.0.0.1:PORT --wsgi-file serve.py
+    WSGI_KIND=flask gunicorn -k gevent -b 127.0.0.1:PORT serve:application
+/relay?n=N asks another service (UPSTREAM) for /quote?n=N and answers with what it said."""
 import itertools
 import json
 import os
 import sys
 import time
+import urllib.parse
+import urllib.request
 from wsgiref.simple_server import WSGIRequestHandler, make_server
 
 MAIN = __name__ == "__main__"
@@ -19,6 +23,12 @@ def sign_in(user, password):
 
 def chunk(i):
     return ("line %d\n" % i).encode()
+
+
+def quote(n):
+    """A call to another service, which takes a while: requests served at once (gevent) wait on theirs together."""
+    with urllib.request.urlopen("%s/quote?n=%s" % (os.environ["UPSTREAM"], n)) as r:
+        return json.loads(r.read())
 
 
 TOKEN = "tk-909"  # in every event; the recordings must hide it
@@ -50,6 +60,9 @@ def plain_app(environ, start_response):
     if environ["PATH_INFO"].startswith("/events"):
         start_response("200 OK", [("Content-Type", SSE), ("Cache-Control", "no-cache")])
         return events(None if environ["PATH_INFO"] == "/events/forever" else 3)
+    if environ["PATH_INFO"] == "/relay":
+        start_response("200 OK", [("Content-Type", "application/json")])
+        return [json.dumps(quote(urllib.parse.parse_qs(environ["QUERY_STRING"])["n"][0])).encode()]
     size = int(environ.get("CONTENT_LENGTH") or 0)
     body = json.loads(environ["wsgi.input"].read(size) or b"{}")
     out = json.dumps(sign_in(body.get("user"), body.get("password"))).encode()
@@ -75,6 +88,10 @@ def flask_app():
     @app.get("/events/forever")
     def sse_forever():
         return Response(events(None), mimetype=SSE)
+
+    @app.get("/relay")
+    def relay():
+        return jsonify(quote(request.args["n"]))
 
     @app.post("/login")
     def login():
@@ -105,13 +122,16 @@ def django_app():
     def sse_forever(request):
         return StreamingHttpResponse(events(None), content_type=SSE)
 
+    def relay(request):
+        return JsonResponse(quote(request.GET["n"]))
+
     def login(request):
         body = json.loads(request.body)
         resp = JsonResponse(sign_in(body["user"], body["password"]), status=201)
         resp["X-Kind"] = "django"
         resp.set_cookie("sid", "abc")
         return resp
-    globals()["urlpatterns"] = [path("login", login), path("stream", stream), path("events", sse), path("events/forever", sse_forever)]
+    globals()["urlpatterns"] = [path("login", login), path("stream", stream), path("events", sse), path("events/forever", sse_forever), path("relay", relay)]
     return get_wsgi_application()
 
 

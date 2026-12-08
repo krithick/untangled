@@ -80,8 +80,9 @@ export function recorderArgs(run) {
     notes.push("--noreload added: Django's reloader runs the server in a new process, which isn't recorded");
   }
   const w = args.findIndex((a) => a === "--workers" || a === "-w");
-  // (uWSGI's workers are forked once the recorder is loaded in it, so all of them are recorded)
-  if (w >= 0 && Number(args[w + 1]) > 1 && !UWSGI.test(args[0])) notes.push("several workers: each is a separate process, and only some may be recorded; use one while recording");
+  // gunicorn's and uWSGI's workers are forked from a process the recorder is in, so all of them are recorded
+  const forks = UWSGI.test(args[0]) || (args[0] === "-m" && args[1] === "gunicorn");
+  if (w >= 0 && Number(args[w + 1]) > 1 && !forks) notes.push("several workers: each is a separate process, and only some may be recorded; use one while recording");
   return { args, env, notes };
 }
 

@@ -816,28 +816,45 @@ test("Celery: each task sent is followed into the worker process that ran it, fa
   assert.match(r.source, /participant celery__Celery_queue_ as celery \(Celery queue\)/);
 });
 
-/* WSGI: a plain app, Flask and Django (when installed; CI installs them), served by wsgiref, and by uWSGI (a server
+/* WSGI: a plain app, Flask and Django (when installed; CI installs them), served by wsgiref; by uWSGI (a server
    written in C, when installed in the Python used: flowtrace.py starts it with the recorder loaded in it), with a
-   master and two worker processes of two threads each. Each request keeps its headers and body, and the response
-   its status, headers and body, secrets hidden; a streamed body its parts, and server-sent events each as it went
-   out, and whether the client went away. */
+   master and two worker processes of two threads each; and by gunicorn, with two sync workers, and with two gevent
+   workers (each serving many requests at once in one thread, switching between them while they wait). Each request
+   keeps its headers and body, and the response its status, headers and body, secrets hidden; a streamed body its
+   parts, and server-sent events each as it went out, and whether the client went away; and a call it makes to
+   another service, though others were waiting on theirs at the same time. */
 const hasWsgi = { plain: !!python, flask: spawnSync(py, ["-c", "import flask"]).status === 0, django: spawnSync(py, ["-c", "import django"]).status === 0 };
 const uwsgi = (() => {
   const r = spawnSync(py, ["-c", "import os, sys, sysconfig; print(os.path.join(sysconfig.get_path('scripts'), 'uwsgi')); print(sys.version_info >= (3, 12))"], { encoding: "utf8" });
   const [bin, threads] = r.status === 0 ? r.stdout.trim().split("\n") : [];
   return bin && fs.existsSync(bin) ? { threads: threads === "True" } : null; // its threads are followed from Python 3.12 (sys.monitoring)
 })();
-for (const under of ["wsgiref", "uwsgi"]) for (const kind of ["plain", "flask", "django"]) {
-  const skip = !hasWsgi[kind] ? `${kind} isn't installed` : under === "uwsgi" && !uwsgi ? "uWSGI isn't installed in the Python used" : false;
-  test(`WSGI (${kind}${under === "uwsgi" ? ", under uWSGI" : ""}): the request's headers and body, the response's status, headers and body, and server-sent events as they went out`, { skip, timeout: 30000 }, async () => {
+const hasGunicorn = spawnSync(py, ["-c", "import gunicorn"]).status === 0, hasGevent = hasGunicorn && spawnSync(py, ["-c", "import gevent"]).status === 0;
+const wsgiServers = { // how each is started (after flowtrace.py's own arguments), the line it prints once it listens, and requests sent at once
+  wsgiref: { args: (kind, port) => ["serve.py", kind, String(port)], ready: "listening", together: 0 },
+  uwsgi: { title: ", under uWSGI", skip: !uwsgi && "uWSGI isn't installed in the Python used", ready: "spawned uWSGI worker 2", together: 4,
+    args: (kind, port) => ["uwsgi", "--http", `127.0.0.1:${port}`, "--wsgi-file", "serve.py", "--master", "--processes", "2", "--threads", uwsgi.threads ? "2" : "1", "--disable-logging"] },
+  gunicorn: { title: ", under gunicorn", skip: !hasGunicorn && "gunicorn isn't installed", ready: "Listening at:", together: 4,
+    args: (kind, port) => ["-m", "gunicorn", "-w", "2", "-b", `127.0.0.1:${port}`, "serve:application"] },
+  gevent: { title: ", under gunicorn's gevent workers", skip: !hasGevent && "gunicorn or gevent isn't installed", ready: "Listening at:", together: 4,
+    args: (kind, port) => ["-m", "gunicorn", "-k", "gevent", "-w", "2", "-b", `127.0.0.1:${port}`, "serve:application"] },
+};
+for (const [under, srv] of Object.entries(wsgiServers)) for (const kind of ["plain", "flask", "django"]) {
+  const skip = !hasWsgi[kind] ? `${kind} isn't installed` : srv.skip || false;
+  test(`WSGI (${kind}${srv.title || ""}): the request's headers and body, the response's status, headers and body, server-sent events as they went out, and its calls out`, { skip, timeout: 30000 }, async () => {
     const runs = fs.mkdtempSync(path.join(os.tmpdir(), `untangle-wsgi-${under}-${kind}-`));
     const port = freePort(), cwd = path.join(root, "test/wsgi");
-    const server = runPy(py, ["--requests", "--runs", runs, "--service", kind, ...(under === "uwsgi"
-      ? ["uwsgi", "--http", `127.0.0.1:${port}`, "--wsgi-file", "serve.py", "--master", "--processes", "2", "--threads", uwsgi.threads ? "2" : "1", "--disable-logging"]
-      : ["serve.py", kind, String(port)])], { cwd, env: { ...process.env, WSGI_KIND: kind }, stdio: ["ignore", "pipe", "pipe"] });
-    const together = under === "uwsgi" ? 4 : 0; // requests at once, served in each worker's threads
+    // another service, which answers /quote?n=N after 40 ms
+    const upstream = http.createServer((q, r) => setTimeout(() => r.writeHead(200, { "Content-Type": "application/json" })
+      .end(JSON.stringify({ n: new URL(q.url, "http://x").searchParams.get("n"), price: 5 })), 40));
+    await new Promise((r) => upstream.listen(0, "127.0.0.1", r));
+    const server = runPy(py, ["--requests", "--runs", runs, "--service", kind, ...srv.args(kind, port)],
+      { cwd, env: { ...process.env, WSGI_KIND: kind, UPSTREAM: `http://127.0.0.1:${upstream.address().port}` }, stdio: ["ignore", "pipe", "pipe"] });
+    const together = srv.together, relays = [0, 1, 2, 3, 4, 5]; // requests at once, served in each worker's threads or greenlets
     try {
-      await waitForLine(server, under === "uwsgi" ? "spawned uWSGI worker 2" : "listening");
+      await waitForLine(server, srv.ready);
+      const quotes = await Promise.all(relays.map((n) => fetch(`http://127.0.0.1:${port}/relay?n=${n}`).then((r) => r.json())));
+      assert.deepEqual(quotes.map((q) => q.n), relays.map(String), "each relay gets its own quote");
       const at = await Promise.all(Array.from({ length: together }, () => fetch(`http://127.0.0.1:${port}/stream`).then((r) => r.text())));
       assert.ok(at.every((t) => t === "line 0\nline 1\nline 2\n"));
       const res = await fetch(`http://127.0.0.1:${port}/login`, { method: "POST", headers: { "Content-Type": "application/json", Authorization: "Bearer s3cr3t", "X-Request-Id": "r-1" },
@@ -850,10 +867,25 @@ for (const under of ["wsgiref", "uwsgi"]) for (const kind of ["plain", "flask", 
       const stop = new AbortController(), endless = (await fetch(`http://127.0.0.1:${port}/events/forever`, { signal: stop.signal })).body.getReader();
       for (let got = ""; (got.match(/\n\n/g) || []).length < 2;) got += new TextDecoder().decode((await endless.read()).value);
       stop.abort(); // this client stops reading an endless stream
-      await waitForFiles(runs, (f) => f.endsWith(".json"), 4 + together);
-    } finally { await stopAll([server]); }
+      await waitForFiles(runs, (f) => f.endsWith(".json"), 4 + together + relays.length);
+    } finally { await stopAll([server]); upstream.close(); }
     const docs = fs.readdirSync(runs).filter((f) => f.endsWith(".json")).map((f) => JSON.parse(fs.readFileSync(path.join(runs, f), "utf8")));
     assert.equal(docs.filter((x) => x.request.path === "/stream").length, 1 + together, `${kind}: every request recorded, whichever process and thread served it`);
+    // a call to another service, in the request that made it, though others were waiting on theirs at the same time
+    const relayed = docs.filter((x) => x.request.path.startsWith("/relay?"));
+    assert.equal(relayed.length, relays.length);
+    for (const r of relayed) {
+      const n = r.request.path.split("=")[1];
+      assert.deepEqual(r.hops.map((h) => h.path), [`/quote?n=${n}`], `${kind}: /relay?n=${n} made one call, its own`);
+      assert.equal(JSON.parse(r.hops[0].responseBody).n, n);
+      assert.equal(r.calls.find((c) => c.id === r.hops[0].caller).name, "quote", "made by quote()");
+    }
+    if (under === "gevent") { // more relays waited at once than the two workers could have served one by one
+      const edges = relayed.flatMap((r) => [[r.startedAt, 1], [r.startedAt + r.duration, -1]]).sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+      let now = 0, most = 0;
+      for (const [, step] of edges) most = Math.max(most, (now += step));
+      assert.ok(most > 2, `${kind}: ${most} relays at once`);
+    }
     const d = docs.find((x) => x.request.path === "/login"), s = docs.find((x) => x.request.path === "/stream");
     // the streamed response: kept as the server sent it, and the request lasts until it was sent, the code making it included
     assert.equal(s.request.status, 200);
@@ -868,7 +900,7 @@ for (const under of ["wsgiref", "uwsgi"]) for (const kind of ["plain", "flask", 
     assert.ok(gone.eventCount >= 2 && gone.eventCount === gone.events.length, `${kind}: the events sent before it did (not the one whose write failed)`);
     assert.doesNotMatch(JSON.stringify(docs), /tk-909/);
     const hit = stitchRecordings(docs.filter((x) => x.request.path === "/events"))[0].source;
-    const app = under === "uwsgi" ? `${kind}__serve` : `${kind}__serve_py`; // uWSGI loads serve.py as the module uwsgi_file_serve: shown as serve
+    const app = under === "wsgiref" ? `${kind}__serve_py` : `${kind}__serve`; // run as a script (serve.py), or imported as the module serve (uWSGI's uwsgi_file_serve shown as serve)
     assert.match(hit, new RegExp(String.raw`returns \{'n': 0, 'token': '‹hidden›'\}\n\s+${app}--\)Client: event \{"n": 0, "token": "‹hidden›"\}`), `${kind}: drawn right after the code that made it`);
     assert.doesNotMatch(hit, /uwsgi_file/);
     assert.match(hit, new RegExp(`${kind}-->>Client: reply 200, event stream · 3 events · `));
