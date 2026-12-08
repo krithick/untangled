@@ -892,7 +892,10 @@ const serverChecks = async (o) => {
     try {
       if (o.ready) await waitForLine(server, o.ready);
       else await waitForPort(port); // prints nothing once it listens
-      const quotes = await Promise.all(relays.map((n) => fetch(`http://127.0.0.1:${port}/relay?n=${n}`).then((r) => r.json())));
+      // a server's "ready" line can come before each worker takes connections (granian's "Started worker-2"): a
+      // connection refused or dropped then is tried again, for a few seconds
+      const settled = async (url, tries = 25) => { try { return await fetch(url); } catch (e) { if (tries <= 1) throw e; await new Promise((r) => setTimeout(r, 200)); return settled(url, tries - 1); } };
+      const quotes = await Promise.all(relays.map((n) => settled(`http://127.0.0.1:${port}/relay?n=${n}`).then((r) => r.json())));
       assert.deepEqual(quotes.map((q) => q.n), relays.map(String), "each relay gets its own quote");
       const at = await Promise.all(Array.from({ length: together }, () => fetch(`http://127.0.0.1:${port}/stream`).then((r) => r.text())));
       assert.ok(at.every((t) => t === "line 0\nline 1\nline 2\n"));
