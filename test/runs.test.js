@@ -819,7 +819,9 @@ test("Celery: each task sent is followed into the worker process that ran it, fa
 /* WSGI: a plain app, Flask and Django (when installed; CI installs them), served by wsgiref; by uWSGI (a server
    written in C, when installed in the Python used: flowtrace.py starts it with the recorder loaded in it), with a
    master and two worker processes of two threads each; and by gunicorn, with two sync workers, and with two gevent
-   workers (each serving many requests at once in one thread, switching between them while they wait). Each request
+   workers, and with two eventlet workers (each serving many requests at once in one thread, switching between them
+   while they wait; gunicorn 26 dropped the eventlet worker, so that test uses UNTANGLE_TEST_EVENTLET_PYTHON, a
+   Python with gunicorn 25 and eventlet, when set; CI sets it). Each request
    keeps its headers and body, and the response its status, headers and body, secrets hidden; a streamed body its
    parts, and server-sent events each as it went out, and whether the client went away; and a call it makes to
    another service, though others were waiting on theirs at the same time. */
@@ -829,18 +831,25 @@ const uwsgi = (() => {
   const [bin, threads] = r.status === 0 ? r.stdout.trim().split("\n") : [];
   return bin && fs.existsSync(bin) ? { threads: threads === "True" } : null; // its threads are followed from Python 3.12 (sys.monitoring)
 })();
-const hasGunicorn = spawnSync(py, ["-c", "import gunicorn"]).status === 0, hasGevent = hasGunicorn && spawnSync(py, ["-c", "import gevent"]).status === 0;
-const wsgiServers = { // how each is started (after flowtrace.py's own arguments), the line it prints once it listens, and requests sent at once
+const canImport = (python, modules) => spawnSync(python, ["-c", `import ${modules}`]).status === 0;
+const hasGunicorn = canImport(py, "gunicorn"), hasGevent = hasGunicorn && canImport(py, "gevent");
+const evPy = process.env.UNTANGLE_TEST_EVENTLET_PYTHON || py, hasEventlet = canImport(evPy, "gunicorn.workers.geventlet, eventlet");
+const wsgiServers = { // how each is started (after flowtrace.py's own arguments), the line it prints once it listens, requests sent at once,
+  // and whether a worker serves them all in one thread (green: gevent, eventlet)
   wsgiref: { args: (kind, port) => ["serve.py", kind, String(port)], ready: "listening", together: 0 },
   uwsgi: { title: ", under uWSGI", skip: !uwsgi && "uWSGI isn't installed in the Python used", ready: "spawned uWSGI worker 2", together: 4,
     args: (kind, port) => ["uwsgi", "--http", `127.0.0.1:${port}`, "--wsgi-file", "serve.py", "--master", "--processes", "2", "--threads", uwsgi.threads ? "2" : "1", "--disable-logging"] },
   gunicorn: { title: ", under gunicorn", skip: !hasGunicorn && "gunicorn isn't installed", ready: "Listening at:", together: 4,
     args: (kind, port) => ["-m", "gunicorn", "-w", "2", "-b", `127.0.0.1:${port}`, "serve:application"] },
-  gevent: { title: ", under gunicorn's gevent workers", skip: !hasGevent && "gunicorn or gevent isn't installed", ready: "Listening at:", together: 4,
+  gevent: { title: ", under gunicorn's gevent workers", skip: !hasGevent && "gunicorn or gevent isn't installed", ready: "Listening at:", together: 4, green: true,
     args: (kind, port) => ["-m", "gunicorn", "-k", "gevent", "-w", "2", "-b", `127.0.0.1:${port}`, "serve:application"] },
+  eventlet: { title: ", under gunicorn's eventlet workers", skip: !hasEventlet && "gunicorn 25 (or older) and eventlet aren't installed: set UNTANGLE_TEST_EVENTLET_PYTHON",
+    python: evPy, ready: "Listening at:", together: 4, green: true,
+    args: (kind, port) => ["-m", "gunicorn", "-k", "eventlet", "-w", "2", "-b", `127.0.0.1:${port}`, "serve:application"] },
 };
 for (const [under, srv] of Object.entries(wsgiServers)) for (const kind of ["plain", "flask", "django"]) {
-  const skip = !hasWsgi[kind] ? `${kind} isn't installed` : srv.skip || false;
+  const python = srv.python || py;
+  const skip = srv.skip || (!(python === py ? hasWsgi[kind] : kind === "plain" || canImport(python, kind)) && `${kind} isn't installed`) || false;
   test(`WSGI (${kind}${srv.title || ""}): the request's headers and body, the response's status, headers and body, server-sent events as they went out, and its calls out`, { skip, timeout: 30000 }, async () => {
     const runs = fs.mkdtempSync(path.join(os.tmpdir(), `untangle-wsgi-${under}-${kind}-`));
     const port = freePort(), cwd = path.join(root, "test/wsgi");
@@ -848,7 +857,7 @@ for (const [under, srv] of Object.entries(wsgiServers)) for (const kind of ["pla
     const upstream = http.createServer((q, r) => setTimeout(() => r.writeHead(200, { "Content-Type": "application/json" })
       .end(JSON.stringify({ n: new URL(q.url, "http://x").searchParams.get("n"), price: 5 })), 40));
     await new Promise((r) => upstream.listen(0, "127.0.0.1", r));
-    const server = runPy(py, ["--requests", "--runs", runs, "--service", kind, ...srv.args(kind, port)],
+    const server = runPy(python, ["--requests", "--runs", runs, "--service", kind, ...srv.args(kind, port)],
       { cwd, env: { ...process.env, WSGI_KIND: kind, UPSTREAM: `http://127.0.0.1:${upstream.address().port}` }, stdio: ["ignore", "pipe", "pipe"] });
     const together = srv.together, relays = [0, 1, 2, 3, 4, 5]; // requests at once, served in each worker's threads or greenlets
     try {
@@ -880,7 +889,7 @@ for (const [under, srv] of Object.entries(wsgiServers)) for (const kind of ["pla
       assert.equal(JSON.parse(r.hops[0].responseBody).n, n);
       assert.equal(r.calls.find((c) => c.id === r.hops[0].caller).name, "quote", "made by quote()");
     }
-    if (under === "gevent") { // more relays waited at once than the two workers could have served one by one
+    if (srv.green) { // more relays waited at once than the two workers could have served one by one
       const edges = relayed.flatMap((r) => [[r.startedAt, 1], [r.startedAt + r.duration, -1]]).sort((a, b) => a[0] - b[0] || a[1] - b[1]);
       let now = 0, most = 0;
       for (const [, step] of edges) most = Math.max(most, (now += step));
