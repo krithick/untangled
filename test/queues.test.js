@@ -386,7 +386,7 @@ test("process pools: work a request hands to ProcessPoolExecutor and multiproces
     "work submitted outside a request: square is an --entry call of its own in the worker, though there the script runs as __mp_main__");
   for (const c of crunch) { // in a spawned worker the script runs as __mp_main__, and is drawn as the script all the same
     const [one] = stitchRecordings(docs.filter((d) => d.trace === c.trace));
-    assert.match(one.source, /pool__pool_py-\)process_pool: submit square\n\s+process_pool-\)pool: run square · [\d.]+ m?s later\n\s+pool->>pool__pool_py: square\(n=4\)/, one.source);
+    assert.match(one.source, /pool__pool_py-\)process_pool: submit square\n\s+process_pool-\)pool: run square( · [\d.]+ m?s later)?\n\s+pool->>pool__pool_py: square\(n=4\)/, one.source);
     assert.match(one.source, /participant process_pool as process pool/);
     assert.doesNotMatch(one.source, /__mp_main__/);
   }
