@@ -1,7 +1,9 @@
 /* The debugger page (/debug?file=recording.json, or /debug?trace=<id> for every recording of one API hit).
    Steps through a recording as a debugger would: the source with the line about to run, the variables of the
-   function (changed ones marked), the call stack, the calls it made into other services, breakpoints.
-   The model (steps, stepping, variables) is in debugmodel.js. Source files come from GET /api/source; when a
+   function (changed ones marked), what the calls on the line before returned, the call stack, the calls it made
+   into other services, breakpoints; the source focused on the function that's running. The Trace view shows the
+   whole request at once: every call in every service, nested, with what it returned and how long it took; a call
+   opens in the Panel view at that point. The model (steps, stepping, variables, the trace tree) is in debugmodel.js. Source files come from GET /api/source; when a
    file isn't in this folder, the lines the recording kept are shown instead. */
 import { api, esc } from "/js/api.js";
 import { TASK_SYSTEMS, gqlLabels, gqlSse, hitTitle, hopSpans, hopSystem, mongoPretty } from "/js/trace.js";
@@ -9,7 +11,12 @@ import * as D from "/js/debugmodel.js";
 
 const $ = (id) => document.getElementById(id);
 const q = new URLSearchParams(location.search);
-let recs = [], cur = null, idx = 0, frame = 0, shownFile = null, trail = [];
+let recs = [], cur = null, idx = 0, frame = 0, shownFile = null, shownRange = null, trail = [];
+let view = "panel", tree = null, nodes = new Map(), active = null, find = "", T0 = 0, T1 = 1;
+const shut = new Set(), opened = new Set(); // trace rows folded, and rows showing their details
+const stored = (k, d) => { try { return localStorage.getItem(k) ?? d; } catch { return d; } };
+const store = (k, v) => { try { localStorage.setItem(k, v); } catch { /* private window */ } };
+let focusOn = stored("untangle-debug-focus", "1") !== "0";
 const breakpoints = new Set(); // "base|file:line"
 const srcCache = new Map();
 
@@ -25,8 +32,10 @@ async function load() {
     const span = q.get("span"), call = Number(q.get("call"));
     if (span) { const hit = recs.find((x) => x.doc.span === span); if (hit) { start = hit; const i = hit.m.byCall.get(call); if (i) at = i[0]; } }
     drawRecs();
-    $("bar").hidden = $("main").hidden = $("keys").hidden = false;
+    $("views").hidden = $("keys").hidden = false;
+    buildTrace([root, ...recs.filter((x) => x !== root)]);
     open(start, at);
+    setView(q.get("view") === "trace" || (!q.get("view") && !span && stored("untangle-debug-view", "panel") === "trace") ? "trace" : "panel");
   } catch (e) { $("title").textContent = "Couldn't open this recording"; msg(e.message, true); }
 }
 const msg = (text, err) => { $("msg").className = `msg${err ? " err" : ""}`; $("msg").textContent = text || ""; };
@@ -94,6 +103,9 @@ $("scrub").oninput = () => go(+$("scrub").value);
 document.addEventListener("keydown", (e) => {
   if (!cur || e.target.closest("input:not([type=range]),textarea,select") || e.metaKey || e.ctrlKey || e.altKey) return;
   const k = e.key;
+  if (k === "t" || k === "T") { e.preventDefault(); return setView(view === "panel" ? "trace" : "panel"); }
+  if (view !== "panel") return; // the tree has keys of its own
+  if (k === "f" || k === "F") { e.preventDefault(); return setFocus(!focusOn); }
   const act = k === "ArrowDown" || k === "F10" ? () => atEnd(D.stepOver(cur.m, idx))
     : (k === "F11" && e.shiftKey) || k === "ArrowUp" ? out
     : k === "ArrowRight" || k === "F11" ? into
@@ -102,6 +114,38 @@ document.addEventListener("keydown", (e) => {
     : k === "Home" ? () => go(0) : k === "End" ? () => go(cur.m.steps.length - 1) : null;
   if (act) { e.preventDefault(); msg(""); act(); }
 });
+
+/* ---- the two views ---- */
+const KEYS = {
+  panel: "Keys: <kbd>↓</kbd> step over · <kbd>→</kbd> step into · <kbd>↑</kbd> step out · <kbd>←</kbd> back · <kbd>F5</kbd> continue · <kbd>Home</kbd> restart · <kbd>F</kbd> focus on the function · <kbd>T</kbd> trace. Click a line number for a breakpoint, or a line to jump to the next time it ran.",
+  trace: "Keys: <kbd>↑</kbd> <kbd>↓</kbd> move · <kbd>→</kbd> open · <kbd>←</kbd> close · <kbd>Enter</kbd> details · <kbd>T</kbd> back to the panel. Click a row for what it was called with and returned; double-click a call to step through it from there.",
+};
+function setView(v, redraw = true) {
+  view = v;
+  $("v-panel").setAttribute("aria-pressed", String(v === "panel"));
+  $("v-trace").setAttribute("aria-pressed", String(v === "trace"));
+  $("bar").hidden = $("main").hidden = $("recs").hidden = v !== "panel";
+  $("crumbs").hidden = v !== "panel" || !trail.length;
+  $("trace").hidden = v !== "trace";
+  $("keys").innerHTML = KEYS[v];
+  store("untangle-debug-view", v);
+  const u = new URL(location.href);
+  if (v === "trace") u.searchParams.set("view", "trace"); else u.searchParams.delete("view");
+  history.replaceState(null, "", u);
+  if (!redraw) return;
+  if (v === "trace") { active = keyOfHere() || active; drawTrace(true); } else draw();
+}
+$("v-panel").onclick = () => setView("panel");
+$("v-trace").onclick = () => setView("trace");
+function setFocus(on) {
+  focusOn = on;
+  $("focus").checked = on;
+  store("untangle-debug-focus", on ? "1" : "0");
+  shownRange = null;
+  if (cur) draw();
+}
+$("focus").checked = focusOn;
+$("focus").onchange = () => setFocus($("focus").checked);
 
 /* ---- drawing ---- */
 function draw() {
@@ -115,7 +159,7 @@ function draw() {
     : ev.kind === "leave" ? `<div class="event err">leaves with ${esc(ev.text)}</div>`
     : ev.kind === "return" ? `<div class="event ok">returns ${esc(ev.text ?? "")}</div>`
     : ev.kind === "pause" ? `<div class="event">paused (await or yield)${ev.text && ev.text !== "None" ? `: ${esc(ev.text)}` : ""}</div>` : "";
-  $("now").innerHTML = `<div class="fn">${esc(D.callText(f.call))}</div><div class="sub">${esc(f.call.file)}, line ${f.line ?? "?"}${frame ? " · a caller of the current step" : ""}${m.callsOnly ? (ev.kind ? " · its end" : " · its start") : ""}</div>${frame ? "" : evHtml}`;
+  $("now").innerHTML = `<div class="fn">${esc(D.callText(f.call))}</div><div class="sub">${esc(f.call.file)}, line ${f.line ?? "?"}${frame ? " · a caller of the current step" : ""}${m.callsOnly ? (ev.kind ? " · its end" : " · its start") : ""}</div>${frame ? "" : returnedHtml(D.returnedBefore(m, idx)) + evHtml}`;
   // variables of the selected frame
   const { vars, changed } = D.variablesAt(m, idx, f.call.id);
   const names = Object.keys(vars).sort((a, b) => (a === "self" ? -1 : b === "self" ? 1 : 0) || (a.startsWith("self.") - b.startsWith("self.")) || 0);
@@ -130,6 +174,16 @@ function draw() {
   markSql();
   markCalls(stack);
   drawSource(f, ev, stack);
+}
+
+/* What a call returned or raised, as one line ("→ 3000", "raised ValueError: no stock"); "" while it hadn't ended. */
+const outcome = (c) => (c.error ? `raised ${c.error}` : c.returns != null ? `→ ${c.returns}` : "");
+const cut = (t, n) => (t.length > n ? `${t.slice(0, n - 1)}…` : t);
+/* The calls the line before made, each with what it returned: what Step over or Step out just ran. */
+function returnedHtml(calls) {
+  if (!calls.length) return "";
+  const MAX = 8, line = calls[0].callLine;
+  return `<div class="returned"><small>${line ? `Line ${line} called` : "Called"}</small>${calls.slice(0, MAX).map((c) => `<div>${esc(cut(D.callText(c), 80))} ${c.error ? `<span class="rx">raised ${esc(c.error)}</span>` : `→ <span class="rv">${esc(c.returns ?? "None")}</span>`}</div>`).join("")}${calls.length > MAX ? `<div class="sub">…and ${calls.length - MAX} more (Trace lists them all)</div>` : ""}</div>`;
 }
 
 function drawHops() {
@@ -213,7 +267,7 @@ function drawCalls() {
   const m = cur.m, list = [...m.calls.values()].filter((c) => c.name !== "<script>").sort((a, b) => a.id - b.id);
   const MAX = 800;
   $("calls-count").textContent = `${list.length}`;
-  $("calls").innerHTML = list.slice(0, MAX).map((c) => `<li><button data-c="${c.id}" style="padding-left:${14 + Math.min(m.depthOf(c.id), 12) * 12}px" title="${esc(D.callText(c))}"><span class="m${c.error ? " bad" : ""}">${esc(D.callText(c))}</span></button></li>`).join("")
+  $("calls").innerHTML = list.slice(0, MAX).map((c) => `<li><button data-c="${c.id}" style="padding-left:${14 + Math.min(m.depthOf(c.id), 12) * 12}px" title="${esc(`${D.callText(c)}${outcome(c) ? `\n${outcome(c)}` : ""}`)}"><span class="m${c.error ? " bad" : ""}">${esc(D.callText(c))}</span>${outcome(c) ? `<small class="${c.error ? "bad" : ""}">${esc(outcome(c))}</small>` : ""}</button></li>`).join("")
     + (list.length > MAX ? `<li><span class="none">…and ${list.length - MAX} more</span></li>` : "");
   $("calls").querySelectorAll("button").forEach((b) => (b.onclick = () => { const i = m.byCall.get(+b.dataset.c); if (i) go(i[0]); }));
 }
@@ -223,6 +277,132 @@ function markCalls(stack) {
   $("calls").querySelectorAll("button").forEach((b) => { const hit = ids.has(+b.dataset.c); b.classList.toggle("on", hit); if (hit) on = b; });
   if (on) { const box = $("calls"), r = on.getBoundingClientRect(), br = box.getBoundingClientRect(); if (r.top < br.top || r.bottom > br.bottom) box.scrollTop += r.top - br.top - br.height / 2; }
 }
+
+/* ---- the trace: the whole request as one tree ---- */
+const keyOf = (n) => (n.kind === "rec" ? `r${n.rec.n}` : n.kind === "call" ? `${n.rec.n}:c${n.call.id}` : `${n.rec.n}:h${n.i}`);
+function buildTrace(ordered) {
+  tree = D.traceTree(ordered, hopSpans);
+  nodes = new Map();
+  let lo = Infinity, hi = -Infinity, count = 0;
+  const walk = (n, parent, depth) => {
+    n.key = keyOf(n); n.parent = parent; n.depth = depth; count++;
+    nodes.set(n.key, n);
+    if (n.start < lo) lo = n.start;
+    if (n.end > hi) hi = n.end;
+    n.children.forEach((c) => walk(c, n, depth + 1));
+  };
+  tree.forEach((r) => walk(r, null, 0));
+  T0 = lo; T1 = Math.max(hi, lo + 0.001);
+  // a big request starts folded below its first few levels of calls
+  if (count > 300) for (const n of nodes.values()) if (n.kind === "call" && n.children.length && n.depth >= 4) shut.add(n.key);
+}
+/* The row for where the Panel view is: the current step's call. */
+const keyOfHere = () => (cur && cur.m.steps[idx] ? `${cur.n}:c${cur.m.steps[idx].c}` : null);
+const ms = (t) => (t >= 1000 ? `${(t / 1000).toFixed(2)} s` : `${t >= 10 ? Math.round(t) : t.toFixed(t >= 1 ? 1 : 2)} ms`);
+const argsText = (c) => (c.args || []).map(([k, v]) => `${k}=${v}`).join(", ");
+function rowFacts(n) { // { label (html), ret (text), bad, none }
+  if (n.kind === "rec") {
+    const q = n.rec.doc.request || {}, bad = !!q.error || Number(q.status) >= 500;
+    return { label: `<b>${esc(n.rec.doc.service || "service")}</b> · ${esc(hitTitle(n.rec.doc))}`, ret: q.error ? q.error : q.status != null ? `→ ${q.status}` : "", bad };
+  }
+  if (n.kind === "call") {
+    const c = n.call, top = c.name === "<script>";
+    return { label: top ? "<b>the script's top level</b>" : `<b>${esc(c.qualname || c.name)}</b><span class="tr-args">(${esc(argsText(c))})</span>`,
+      ret: outcome(c), bad: !!c.error, none: c.returns === "None" };
+  }
+  const h = n.hop, bad = !!h.error || Number(h.status) >= 500 || (h.kind === "grpc" && h.status && h.status !== "OK");
+  const ret = h.error ? h.error : h.kind === "sql" ? (h.rows != null ? `${h.rows} ${h.mongo ? "document" : "row"}${h.rows === 1 ? "" : "s"}` : "")
+    : h.kind === "redis" ? (h.result != null ? String(h.result) : "") : h.responseBody ? String(h.responseBody).replace(/\s+/g, " ") : "";
+  return { label: esc(D.hopText(h)), ret, bad };
+}
+/* What the rows show, with find: the rows that match and the rows above them. */
+function shownRows() {
+  const out = [], f = find.trim().toLowerCase(), keep = new Set();
+  if (f) {
+    const text = (n) => (n.kind === "call" ? `${D.callText(n.call)} ${outcome(n.call)}` : n.kind === "hop" ? `${D.hopText(n.hop)} ${n.hop.statement || ""}` : `${n.rec.doc.service} ${hitTitle(n.rec.doc)}`).toLowerCase();
+    const mark = (n) => { let k = text(n).includes(f); for (const c of n.children) if (mark(c)) k = true; if (k) keep.add(n); return k; };
+    tree.forEach(mark);
+  }
+  const walk = (n) => {
+    if (f && !keep.has(n)) return;
+    out.push(n);
+    if (f || !shut.has(n.key)) n.children.forEach(walk);
+  };
+  tree.forEach(walk);
+  return out;
+}
+function drawTrace(scroll) {
+  if (!tree) return;
+  const rows = shownRows(), here = keyOfHere(), span = T1 - T0;
+  if (!rows.some((n) => n.key === active)) active = rows.length ? rows[0].key : null;
+  $("tree").innerHTML = rows.length ? rows.map((n) => {
+    const { label, ret, bad, none } = rowFacts(n), kids = n.children.length, isOpen = !!find.trim() || !shut.has(n.key), dur = Math.max(0, n.end - n.start);
+    const left = ((n.start - T0) / span) * 100, width = Math.max(0.4, (dur / span) * 100);
+    return `<div class="tr-row k-${n.kind}${bad ? " err" : ""}${n.key === here ? " here" : ""}" role="treeitem" aria-level="${n.depth + 1}"${kids ? ` aria-expanded="${isOpen}"` : ""} aria-selected="${opened.has(n.key)}" tabindex="${n.key === active ? 0 : -1}" data-k="${esc(n.key)}" style="--d:${n.depth}">`
+      + `<span class="tr-name"><button type="button" class="tr-caret${kids ? "" : " leaf"}" tabindex="-1" aria-label="${isOpen ? "Close" : "Open"}" aria-expanded="${isOpen}">▼</button><span class="tr-label">${label}</span></span>`
+      + `<span class="tr-ret${none ? " none" : ""}" title="${esc(ret)}">${esc(cut(ret, 160))}</span>`
+      + `<span class="tr-time"><span class="tr-bar"><i style="left:${left.toFixed(2)}%;width:${Math.min(width, 100 - left).toFixed(2)}%"></i></span><span class="tr-ms">${n.kind === "hop" && n.hop.end == null ? "" : ms(dur)}</span></span></div>`
+      + (opened.has(n.key) ? `<div class="tr-detail" style="--d:${n.depth}">${detailHtml(n)}</div>` : "");
+  }).join("") : `<p class="tr-none">${find.trim() ? "No call matches." : "This request ran none of your code."}</p>`;
+  if (scroll) { const el = $("tree").querySelector(".tr-row.here") || $("tree").querySelector(`[data-k="${CSS.escape(active || "")}"]`); if (el) el.scrollIntoView({ block: "center" }); }
+}
+function detailHtml(n) {
+  if (n.kind === "call") {
+    const c = n.call, args = c.args || [];
+    return `<small>${esc(c.file)}, line ${c.line}${c.callFile ? ` · called from ${esc(c.callFile)}, line ${c.callLine}` : ""}${c.end != null ? ` · ${ms(c.end - (c.start || 0))}` : ""}</small>`
+      + (args.length ? `<small>Called with</small><pre>${esc(args.map(([k, v]) => `${k} = ${v}`).join("\n"))}</pre>` : "")
+      + (c.error ? `<small>Raised</small><pre class="bad">${esc(c.error)}</pre>` : c.returns != null ? `<small>Returned</small><pre>${esc(pretty(c.returns))}</pre>` : `<small>It hadn't returned when the recording ended.</small>`)
+      + `<button class="btn" type="button" data-jump="${esc(n.key)}">Step through from here</button>`;
+  }
+  if (n.kind === "hop") {
+    const h = n.hop;
+    const facts = [took(h), !hopSystem(h) && !recs.some((x) => hopSpans(h).includes(x.doc.parentSpan)) && (!h.kind || h.kind === "grpc" || h.kind === "ws") ? `${h.host || "That service"} wasn't recorded` : ""].filter(Boolean).join(" · ");
+    const body = (h.kind === "sql" || h.kind === "redis") ? sqlHtml(h) : `<div class="hop sql">${facts ? `<small>${esc(facts)}</small>` : ""}${!hopSystem(h) ? bodiesHtml(h) : TASK_SYSTEMS[hopSystem(h)] ? taskHtml(h) : messageHtml(h)}</div>`;
+    return `${body}${h.callFile ? `<small>${esc(h.callFile)}, line ${h.callLine}${h.callCode ? `: ${esc(h.callCode)}` : ""}</small>` : ""}<button class="btn" type="button" data-jump="${esc(n.key)}">Go to the line that made it</button>`;
+  }
+  const doc = n.rec.doc, q = doc.request, msgd = doc.messaging;
+  return (q && hasHttpDetail(q) ? `<div class="hop sql">${bodiesHtml(q, q.method === "GRPC")}</div>` : "")
+    + (msgd && (msgd.payload || msgd.headers) && !TASK_SYSTEMS[msgd.system] ? `<div class="hop sql">${messageHtml(msgd)}</div>` : "")
+    + (msgd && TASK_SYSTEMS[msgd.system] ? `<div class="hop sql">${taskHtml(msgd)}</div>` : "")
+    + `<small>${esc(doc.service || "service")} · ${doc.calls ? doc.calls.length : 0} calls · ${ms(doc.duration || 0)}</small>`
+    + `<button class="btn" type="button" data-jump="${esc(n.key)}">Step through ${esc(doc.service || "it")}</button>`;
+}
+function jump(n) {
+  const x = n.rec, at = n.kind === "call" ? (x.m.byCall.get(n.call.id) || [0])[0] : n.kind === "hop" ? D.stepOfHop(x.m, n.hop) : 0;
+  trail = [];
+  setView("panel", false);
+  open(x, at);
+}
+const focusRow = (key) => { active = key; drawTrace(false); const el = $("tree").querySelector(`[data-k="${CSS.escape(key)}"]`); if (el) { el.focus(); el.scrollIntoView({ block: "nearest" }); } };
+$("tree").addEventListener("click", (e) => {
+  const j = e.target.closest("[data-jump]");
+  if (j) return jump(nodes.get(j.dataset.jump));
+  const row = e.target.closest(".tr-row");
+  if (!row) return;
+  const k = row.dataset.k;
+  if (e.target.closest(".tr-caret")) { shut.has(k) ? shut.delete(k) : shut.add(k); }
+  else if (opened.has(k)) opened.delete(k); else opened.add(k);
+  focusRow(k);
+});
+$("tree").addEventListener("dblclick", (e) => { const row = e.target.closest(".tr-row"); if (row && !e.target.closest(".tr-caret")) { const n = nodes.get(row.dataset.k); if (n.kind === "call") jump(n); } });
+$("tree").addEventListener("keydown", (e) => {
+  const row = e.target.closest(".tr-row");
+  if (!row || e.metaKey || e.ctrlKey || e.altKey) return;
+  const rows = [...$("tree").querySelectorAll(".tr-row")], at = rows.indexOf(row), n = nodes.get(row.dataset.k), k = e.key;
+  const go = (el) => { if (el) focusRow(el.dataset.k); };
+  if (k === "ArrowDown") go(rows[at + 1]);
+  else if (k === "ArrowUp") go(rows[at - 1]);
+  else if (k === "Home") go(rows[0]);
+  else if (k === "End") go(rows[rows.length - 1]);
+  else if (k === "ArrowRight") { if (n.children.length && shut.has(n.key)) { shut.delete(n.key); focusRow(n.key); } else go(rows[at + 1] && nodes.get(rows[at + 1].dataset.k).parent === n ? rows[at + 1] : null); }
+  else if (k === "ArrowLeft") { if (n.children.length && !shut.has(n.key) && !find.trim()) { shut.add(n.key); focusRow(n.key); } else if (n.parent) focusRow(n.parent.key); }
+  else if (k === "Enter" || k === " ") { opened.has(n.key) ? opened.delete(n.key) : opened.add(n.key); focusRow(n.key); }
+  else return;
+  e.preventDefault();
+});
+$("tr-find").oninput = () => { find = $("tr-find").value; drawTrace(false); };
+$("tr-open").onclick = () => { shut.clear(); drawTrace(false); };
+$("tr-close").onclick = () => { for (const n of nodes.values()) if (n.children.length && n.kind !== "rec") shut.add(n.key); drawTrace(false); };
 
 /* ---- source ---- */
 async function sourceOf(rec, file) {
@@ -262,15 +442,45 @@ async function drawSource(f, ev, stack) {
       el.querySelector("code").onclick = () => { const j = D.nextRunOf(rec.m, idx, file, l); if (j === null) msg(`Line ${l} didn't run in this recording.`); else { msg(""); go(j); } };
       el.classList.toggle("bp", breakpoints.has(`${rec.base}|${file}:${l}`));
     });
+    shownRange = null;
   }
+  // focus: only the function that's running (or the caller picked in the call stack), the rest folded
+  let range = focusOn && full ? D.fnRange(lines, f.call.line) : null;
+  if (range && !(line >= range[0] && line <= range[1])) range = null;
+  const rk = range ? range.join("-") : "all";
+  if (rk !== shownRange) { shownRange = rk; fold(box, range, lines); }
   box.querySelectorAll(".now,.caller").forEach((el) => el.classList.remove("now", "caller", "err"));
   const el = box.querySelector(`.ln[data-l="${line}"]`);
   if (el) {
     el.classList.add(frame ? "caller" : "now");
     if (!frame && (ev.kind === "raise" || ev.kind === "leave")) el.classList.add("err");
+    // keep the line in the middle part of the pane
     const r = el.getBoundingClientRect(), br = box.getBoundingClientRect();
-    if (r.top < br.top + 20 || r.bottom > br.bottom - 20) box.scrollTop += r.top - br.top - br.height / 3;
+    if (r.top < br.top + br.height * 0.2 || r.bottom > br.bottom - br.height * 0.2) box.scrollTop += r.top - br.top - br.height * 0.4;
   }
+}
+
+/* Hides the lines outside range ([first, last], or null for the whole file), with a row above and below saying
+   how many are folded (and in which class) that shows the whole file when clicked. */
+function fold(box, range, lines) {
+  box.querySelectorAll(".ln").forEach((el) => { const l = +el.dataset.l; el.classList.toggle("out", !!range && (l < range[0] || l > range[1])); });
+  let top = box.querySelector(".fold.top"), bot = box.querySelector(".fold.bot");
+  if (!top) {
+    top = Object.assign(document.createElement("button"), { className: "fold top", type: "button" });
+    bot = Object.assign(document.createElement("button"), { className: "fold bot", type: "button" });
+    box.prepend(top); box.append(bot);
+    top.onclick = bot.onclick = () => setFocus(false);
+  }
+  const above = range ? range[0] - 1 : 0, below = range ? lines.length - range[1] : 0;
+  let cls = "";
+  if (range) {
+    const indent = (t) => t.length - t.trimStart().length, def = lines.slice(range[0] - 1).find((t) => /^\s*(async\s+)?def\s/.test(t)) || "";
+    for (let j = range[0] - 2; j >= 0; j--) { const t = lines[j]; if (t == null || !t.trim()) continue; if (indent(t) < indent(def)) { const mm = t.match(/^\s*class\s+(\w+)/); cls = mm ? mm[1] : ""; if (mm || indent(t) === 0) break; } }
+  }
+  top.hidden = !above; bot.hidden = !below;
+  top.textContent = `⋯ ${above} line${above === 1 ? "" : "s"} above${cls ? ` · in class ${cls}` : ""} · show the whole file`;
+  bot.textContent = `⋯ ${below} line${below === 1 ? "" : "s"} below · show the whole file`;
+  box.scrollTop = 0;
 }
 
 /* A light Python highlighter: keywords, strings, comments, numbers, decorators. Line by line. */

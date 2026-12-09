@@ -28,12 +28,12 @@
 .pane{background:var(--panel);border:1px solid var(--line);border-radius:12px;overflow:hidden;margin-bottom:14px}
 .pane>h2{display:flex;justify-content:space-between;align-items:baseline;gap:8px;margin:0;padding:9px 14px;font-size:11.5px;letter-spacing:.08em;text-transform:uppercase;color:var(--muted);background:var(--head);border-bottom:1px solid var(--line);font-family:var(--mono);font-weight:500}
 .pane>h2 b{font-weight:600;color:var(--ink);letter-spacing:0;text-transform:none;font-size:12.5px;word-break:break-all}
-.src{height:calc(100vh - 230px);min-height:360px;overflow:auto;background:var(--canvas);font-family:var(--mono);font-size:13px;line-height:1.6}
+.src{max-height:calc(100vh - 230px);min-height:120px;overflow:auto;background:var(--canvas);font-family:var(--mono);font-size:13px;line-height:1.6}
 .src .ln{display:flex;white-space:pre;min-width:max-content}
-.src .gut{flex:0 0 auto;width:58px;padding:0 8px 0 0;text-align:right;color:var(--muted);background:none;border:0;font:inherit;cursor:pointer;position:relative}
+.src .gut{flex:0 0 auto;width:48px;padding:0 8px 0 0;text-align:right;color:var(--muted);background:none;border:0;font:inherit;cursor:pointer;position:relative}
 .src .gut:hover{color:var(--ink)}
 .src .bp .gut::before{content:"";position:absolute;left:8px;top:50%;width:10px;height:10px;margin-top:-5px;border-radius:50%;background:var(--danger)}
-.src .hits{flex:0 0 auto;width:38px;color:var(--muted);font-size:10.5px;text-align:right;padding-right:8px;opacity:.75}
+.src .hits{flex:0 0 auto;width:34px;color:var(--muted);font-size:10.5px;text-align:right;padding-right:8px;opacity:.75}
 .src code{flex:1 0 auto;padding:0 16px 0 6px;cursor:pointer;border-left:3px solid transparent}
 .src .ran code{border-left-color:var(--accent-soft)}
 .src .gap code{color:var(--muted);font-style:italic;cursor:default}
@@ -42,6 +42,54 @@
 .src .now.err{background:color-mix(in srgb,var(--danger) 14%,transparent)}
 .src .now.err code{border-left-color:var(--danger)}
 .src .caller{background:color-mix(in srgb,var(--accent) 7%,transparent)}
+.src .ln.out{display:none}
+.src .fold{display:block;width:100%;min-width:max-content;text-align:left;font:12px/1.5 var(--ui);color:var(--muted);background:var(--head);border:0;padding:5px 12px 5px 88px;cursor:pointer}
+.src .fold.top{border-bottom:1px dashed var(--line)}
+.src .fold.bot{border-top:1px dashed var(--line)}
+.src .fold:hover,.src .fold:focus-visible{color:var(--accent)}
+.focus-t{display:flex;align-items:center;gap:5px;font-family:var(--ui);font-size:12px;letter-spacing:0;text-transform:none;color:var(--muted);white-space:nowrap;cursor:pointer}
+.seg{display:inline-flex;border:1px solid var(--line);border-radius:10px;overflow:hidden;background:var(--panel)}
+.seg button{font:inherit;font-size:13.5px;padding:7px 18px;border:0;background:none;color:var(--muted);cursor:pointer}
+.seg button+button{border-left:1px solid var(--line)}
+.seg button[aria-pressed="true"]{background:var(--accent);color:var(--on-accent);font-weight:600}
+.returned{margin-top:8px;font-family:var(--mono);font-size:12.5px}
+.returned small{display:block;color:var(--muted);font-family:var(--ui);font-size:11.5px;margin-bottom:2px}
+.returned div{padding:2px 0;word-break:break-word}
+.returned .rv{color:var(--ok)}.returned .rx{color:var(--danger)}
+.trace .tr-acts{display:flex;gap:6px;align-items:center;flex-wrap:wrap}
+.trace input[type=search]{font:13px var(--ui);padding:4px 9px;border:1px solid var(--line);border-radius:8px;background:var(--canvas);color:var(--ink);width:210px;letter-spacing:0;text-transform:none}
+.trace .tr-acts .btn{padding:4px 10px;font-size:12.5px;font-family:var(--ui);letter-spacing:0;text-transform:none}
+.tr-cols,.tr-row{display:grid;grid-template-columns:minmax(0,1fr) minmax(120px,28%) 200px;gap:14px;align-items:center}
+.tr-cols{padding:6px 14px;font:11px var(--mono);letter-spacing:.06em;text-transform:uppercase;color:var(--muted);border-bottom:1px solid var(--line)}
+.tree{max-height:calc(100vh - 250px);min-height:200px;overflow:auto;font-family:var(--mono);font-size:12.5px}
+.tr-row{padding:3px 14px;cursor:pointer;border-left:3px solid transparent;line-height:1.55}
+.tr-row:hover{background:var(--accent-soft)}
+.tr-row:focus-visible{outline:2px solid var(--accent);outline-offset:-2px}
+.tr-row.here{border-left-color:var(--accent);background:color-mix(in srgb,var(--accent) 9%,transparent)}
+.tr-row.k-rec{background:var(--head)}
+.tr-name{display:flex;align-items:center;gap:4px;min-width:0;padding-left:calc(var(--d) * 16px)}
+.tr-caret{flex:0 0 16px;width:16px;height:18px;padding:0;border:0;background:none;color:var(--muted);font-size:10px;cursor:pointer;transition:transform .12s}
+.tr-caret[aria-expanded="false"]{transform:rotate(-90deg)}
+.tr-caret.leaf{visibility:hidden}
+.tr-label{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.tr-label b{font-weight:600}
+.tr-args{color:var(--muted)}
+.k-hop .tr-label{color:var(--muted)}
+.k-hop .tr-label::before{content:"↗ ";color:#0e9f8e}
+.tr-ret{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:var(--ok)}
+.tr-ret.none{color:var(--muted);opacity:.7}
+.tr-row.err .tr-ret,.tr-row.err .tr-label b{color:var(--danger)}
+.tr-time{display:flex;align-items:center;gap:8px}
+.tr-bar{flex:1;position:relative;height:8px;background:var(--code);border-radius:4px;overflow:hidden}
+.tr-bar i{position:absolute;top:0;bottom:0;min-width:2px;border-radius:4px;background:var(--accent)}
+.k-hop .tr-bar i{background:#0e9f8e}.k-rec .tr-bar i{background:#6b5bd6}.tr-row.err .tr-bar i{background:var(--danger)}
+.tr-ms{flex:0 0 62px;text-align:right;color:var(--muted);font-size:11.5px}
+.tr-detail{padding:8px 14px 12px calc(36px + var(--d) * 16px);border-bottom:1px solid var(--line);background:var(--canvas);font-family:var(--mono);font-size:12.5px;word-break:break-word}
+.tr-detail>small{display:block;color:var(--muted);margin-top:4px}
+.tr-detail pre{margin:3px 0;padding:8px 10px;background:var(--code);border-radius:8px;white-space:pre-wrap;word-break:break-word;font:12px/1.5 var(--mono);max-height:240px;overflow:auto}
+.tr-detail .bad{color:var(--danger)}
+.tr-detail .btn{margin-top:8px;padding:5px 12px;font-size:12.5px}
+.tr-none{padding:14px;color:var(--muted);font-family:var(--ui);font-size:13px}
 .tk-k{color:#8a3ffc}.tk-s{color:#0e7f45}.tk-c{color:var(--muted);font-style:italic}.tk-n{color:#b45309}.tk-d{color:#2d55e0}
 @media (prefers-color-scheme: dark){.tk-k{color:#c4a3ff}.tk-s{color:#7ed3a4}.tk-n{color:#f3b46b}.tk-d{color:#8fb0ff}}
 .where{padding:12px 14px;border-bottom:1px solid var(--line)}
@@ -69,7 +117,7 @@
 .hops{padding:10px 14px;display:grid;gap:8px}
 .hop{font-family:var(--mono);font-size:12.5px;word-break:break-word}
 .hop .btn{margin-top:6px;padding:5px 10px;font-size:12.5px}
-.srcacts{display:flex;gap:10px;align-items:baseline;min-width:0}
+.srcacts{display:flex;gap:12px;align-items:center;min-width:0}
 .ext{font-family:var(--ui);font-size:12px;letter-spacing:0;text-transform:none;color:var(--accent);font-weight:600;white-space:nowrap;text-decoration:none}
 .ext:hover{text-decoration:underline}
 .hop.sql pre{margin:4px 0;padding:8px 10px;background:var(--code);border-radius:8px;white-space:pre-wrap;word-break:break-word;font:12px/1.5 var(--mono)}
@@ -87,7 +135,9 @@
 .note{font-size:13px;color:var(--muted);padding:10px 14px;margin:0}
 .keys{font-size:12px;color:var(--muted);margin:0 0 30px}
 .keys kbd{font-family:var(--mono);font-size:11px;border:1px solid var(--line);border-radius:4px;padding:0 4px;background:var(--panel)}
-@media (max-width:900px){.dbg{grid-template-columns:minmax(0,1fr)}.src{height:55vh}.bar .btn kbd{display:none}}
+@media (max-width:900px){.dbg{grid-template-columns:minmax(0,1fr)}.src{max-height:55vh}.bar .btn kbd{display:none}
+  .tr-cols,.tr-row{grid-template-columns:minmax(0,1fr) minmax(80px,35%)}.tr-time,.tr-cols span:last-child,.tr-sub{display:none}.trace input[type=search]{width:120px}
+  .trace>h2{flex-wrap:wrap;align-items:center}}
 </style>
 </head>
 <body>
@@ -98,6 +148,10 @@
   </nav>
   <div class="dbg-head">
     <div><p class="eyebrow" id="where">Debugger</p><h1 id="title">Loading…</h1></div>
+    <div class="seg" id="views" role="group" aria-label="View" hidden>
+      <button type="button" id="v-panel" aria-pressed="true" title="Step through it line by line (T switches)">Panel</button>
+      <button type="button" id="v-trace" aria-pressed="false" title="Every call in this request, with what it returned (T switches)">Trace</button>
+    </div>
   </div>
   <p class="msg" id="msg" role="status"></p>
   <div class="recs" id="recs" aria-label="Recordings in this request"></div>
@@ -115,7 +169,7 @@
   </div>
   <div class="dbg" id="main" hidden>
     <section class="pane" aria-label="Source">
-      <h2><span>Source</span><span class="srcacts"><b id="file"></b><a class="ext" id="vscode" hidden>Open in VS Code</a></span></h2>
+      <h2><span>Source</span><span class="srcacts"><b id="file"></b><label class="focus-t" title="Show only the function that's running (F)"><input type="checkbox" id="focus" checked> Focus</label><a class="ext" id="vscode" hidden>Open in VS Code</a></span></h2>
       <div class="src" id="src" tabindex="0"></div>
     </section>
     <div>
@@ -142,7 +196,12 @@
       </section>
     </div>
   </div>
-  <p class="keys" id="keys" hidden>Keys: <kbd>↓</kbd> step over · <kbd>→</kbd> step into · <kbd>↑</kbd> step out · <kbd>←</kbd> back · <kbd>F5</kbd> continue · <kbd>Home</kbd> restart. Click a line number for a breakpoint, or a line to jump to the next time it ran.</p>
+  <section class="pane trace" id="trace" aria-label="Trace" hidden>
+    <h2><span>Trace<span class="tr-sub"> · every call, with what it returned</span></span><span class="tr-acts"><input type="search" id="tr-find" placeholder="Find a call…" aria-label="Find a call"><button class="btn" type="button" id="tr-open">Expand all</button><button class="btn" type="button" id="tr-close">Collapse all</button></span></h2>
+    <div class="tr-cols" aria-hidden="true"><span>Call</span><span>Returned</span><span>Time</span></div>
+    <div class="tree" id="tree" role="tree" aria-label="Calls in this request"></div>
+  </section>
+  <p class="keys" id="keys" hidden></p>
 </div>
 <script type="module" src="/js/debug.js"></script>
 </body>

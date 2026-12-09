@@ -70,6 +70,38 @@ test("the debugger model steps over, into and out, back, to breakpoints and exce
   assert.equal(D.eventAt(m, m.steps.length - 1).kind, "return");
 });
 
+test("the debugger says what the line before returned, and finds the function to focus on", { skip: !python && "python3 isn't installed" }, () => {
+  const m = D.prepare(recordShop());
+  const first = (name, line) => m.steps.findIndex((s) => m.calls.get(s.c).qualname === name && s.l === line && D.isLine(s));
+  const start = first("OrderService.checkout", 55);
+  assert.deepEqual(D.returnedBefore(m, start), [], "nothing before a function's first line");
+  assert.deepEqual(D.returnedBefore(m, D.stepOver(m, start)).map((c) => [c.qualname, c.returns, c.callLine]), [["OrderService.reserve_all", "['tea', 'milk']", 55]],
+    "after Step over: the call line 55 made, and what it returned");
+  const raised = m.steps.findIndex((s) => m.calls.get(s.c).qualname === "OrderService.reserve_all" && "x" in s); // the exception reaching line 64
+  assert.deepEqual(D.returnedBefore(m, raised).map((c) => [c.qualname, c.error]), [["Inventory.reserve", "OutOfStock: biscuits"]], "a call that raised, where it reached its caller");
+  const lines = fs.readFileSync(path.join(root, "examples/codeflow/shop.py"), "utf8").split("\n");
+  assert.deepEqual(D.fnRange(lines, 54), [54, 58]);
+  assert.deepEqual(D.fnRange(lines, 60), [60, 68], "through its last line, past blank lines and nested blocks");
+  assert.equal(D.fnRange(lines, 49), null, "a class isn't a function");
+  assert.deepEqual(D.fnRange(["@app.get('/x')", "@cached", "async def x(", "    a,", ") -> int:", "    return a", "", "y = 1"], 1), [1, 6], "decorators, and a def over several lines");
+});
+
+test("the Trace view's tree: calls nested as they ran, their SQL and HTTP calls under them, and the services those reached", () => {
+  const rec = (n, service, span, parentSpan, startedAt, calls, hops) => ({ n, doc: { service, span, parentSpan, startedAt, duration: 30, calls, hops } });
+  const orders = rec(0, "orders", "o1", null, 1000, [
+    { id: 1, parent: null, name: "checkout", start: 0, end: 30 },
+    { id: 2, parent: 1, name: "charge", start: 10, end: 25, returns: "'paid'" },
+    { id: 3, parent: 1, name: "total", start: 2, end: 4, returns: "240" },
+  ], [{ span: "h1", caller: 2, at: 12, end: 20, method: "POST", path: "/charge" }, { kind: "sql", caller: 1, at: 5, end: 6, statement: "INSERT" }]);
+  const payments = rec(1, "payments", "p1", "h1", 1013, [{ id: 1, parent: null, name: "charge", start: 0, end: 5 }], []);
+  const audit = rec(2, "audit", "a1", "elsewhere", 1100, [], []);
+  const roots = D.traceTree([orders, payments, audit], (h) => [h.span]);
+  const show = (n, d = 0) => [`${"  ".repeat(d)}${n.kind === "rec" ? n.rec.doc.service : n.kind === "call" ? n.call.name : `hop ${n.hop.path || n.hop.statement}`}`, ...n.children.flatMap((c) => show(c, d + 1))];
+  assert.deepEqual(roots.flatMap((r) => show(r)), ["orders", "  checkout", "    total", "    hop INSERT", "    charge", "      hop /charge", "        payments", "          charge", "audit"]);
+  const charge = roots[0].children[0].children[2];
+  assert.deepEqual([charge.start, charge.end, charge.children[0].i], [1010, 1025, 0], "wall-clock times, and each hop's index");
+});
+
 test("recordings without lines (calls only) still step, a call at a time", () => {
   const doc = { calls: [
     { id: 1, parent: null, name: "checkout", qualname: "checkout", file: "app.py", line: 10, args: [["cart", "[1, 2]"]], start: 0, end: 5, returnLine: 14, returns: "3", defCode: "def checkout(cart):" },

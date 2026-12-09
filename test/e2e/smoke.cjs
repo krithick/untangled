@@ -448,6 +448,69 @@ const ISLANDS = "erDiagram\n" + ["A", "B", "C", "D", "E", "F"].map((p) => `  ${p
     await page.keyboard.press("End");
     assert.equal(await page.textContent("#pos"), "step 4 of 4");
   });
+  step("local mode: the debugger's Trace view lists every call with what it returned, and opens one in the Panel", async () => {
+    await page.goto(L + `/debug?trace=${"c".repeat(32)}&view=trace`); await page.waitForSelector("#tree .tr-row");
+    assert.equal(await page.isHidden("#bar"), true, "the stepping toolbar belongs to the Panel view");
+    assert.equal(await page.getAttribute("#v-trace", "aria-pressed"), "true");
+    const rows = await page.$$eval("#tree .tr-row", (els) => els.map((e) => [e.getAttribute("aria-level"), e.querySelector(".tr-label").textContent, e.querySelector(".tr-ret").textContent]));
+    assert.deepEqual(rows, [
+      ["1", "orders · POST /checkout", ""],
+      ["2", "checkout()", ""],
+      ["3", "SQL INSERT INTO orders (total) VALUES (%(total)s)", "1 row"],
+      ["3", "PaymentsClient.charge(amount=240)", "→ 'paid'"],
+      ["4", "POST payments:80/charge → 200", ""],
+      ["5", "payments · POST /charge", ""],
+      ["6", "Charges.charge()", "→ 'paid'"],
+    ], "nested as they ran, across both services, each call with what it returned");
+    await page.fill("#tr-find", "Charges"); // the rows that match, and the rows above them
+    assert.equal(await page.locator("#tree .tr-row").count(), 6);
+    await page.fill("#tr-find", "");
+    await page.click("#tree .tr-row:has-text('PaymentsClient') .tr-caret"); // folds the HTTP call and payments under it
+    assert.equal(await page.locator("#tree .tr-row").count(), 4);
+    await page.click("#tree .tr-row:has-text('PaymentsClient') .tr-label"); // its details
+    assert.match(await page.textContent(".tr-detail"), /Called with\s*amount = 240[\s\S]*Returned\s*'paid'/);
+    await page.click(".tr-detail button:has-text('Step through from here')");
+    await page.waitForSelector("#bar:not([hidden])");
+    assert.doesNotMatch(page.url(), /view=trace/);
+    assert.equal(await page.textContent("#pos"), "step 2 of 4");
+    assert.match(await page.textContent("#now"), /^PaymentsClient\.charge\(amount=240\)/);
+    await page.keyboard.press("t"); // T switches views
+    await page.waitForSelector("#trace:not([hidden])");
+    assert.equal(await page.getAttribute("#tree .tr-row.here", "data-k"), "0:c2", "the Panel's place is marked in the trace");
+    await page.keyboard.press("t");
+    await page.waitForSelector("#trace[hidden]", { state: "attached" });
+  });
+  step("local mode: the debugger focuses on the running function and says what the calls on the line before returned", async () => {
+    fs.mkdirSync(path.join(repo, "shop"), { recursive: true });
+    fs.writeFileSync(path.join(repo, "shop/app.py"), ["class Cart:", "    def __init__(self, items):", "        self.items = items", "", "    def total(self):", "        t = 0",
+      "        for price in self.items:", "            t += price", "        return t", "", "", "def checkout(items):", "    cart = Cart(items)", "    total = cart.total()", "    return {\"total\": total}", ""].join("\n"));
+    const c = (id, parent, name, cls, line, o) => ({ id, parent, module: "app", cls, name, qualname: cls ? `${cls}.${name}` : name, file: "app.py", line, args: [], start: id, end: id + 1, ...o });
+    fs.writeFileSync(path.join(repo, "shop/run.json"), JSON.stringify({ format: "untangle-code-trace", version: 2, language: "python", service: "shop", root: path.join(repo, "shop"),
+      command: ["app.py"], trace: "d".repeat(32), span: "s1", parentSpan: null, request: null, startedAt: Date.now(), duration: 5, hops: [], stepsTruncated: false, sources: {},
+      calls: [c(1, null, "checkout", null, 12, { args: [["items", "[2, 3]"]], returns: "{'total': 5}" }), c(2, 1, "__init__", "Cart", 2, { args: [["items", "[2, 3]"]], returns: "None", callFile: "app.py", callLine: 13 }),
+        c(3, 1, "total", "Cart", 5, { returns: "5", callFile: "app.py", callLine: 14 })],
+      steps: [{ c: 1, l: 13, v: { items: "[2, 3]" } }, { c: 2, l: 3, v: { self: "<Cart>", items: "[2, 3]" } }, { c: 2, l: 3, v: { "self.items": "[2, 3]" }, r: "None" }, { c: 1, l: 14, v: { cart: "<Cart>" } },
+        { c: 3, l: 6, v: { self: "<Cart>" } }, { c: 3, l: 7, v: { t: "0" } }, { c: 3, l: 8, v: { price: "2" } }, { c: 3, l: 7, v: { t: "2" } }, { c: 3, l: 8, v: { price: "3" } }, { c: 3, l: 7, v: { t: "5" } },
+        { c: 3, l: 9, r: "5" }, { c: 1, l: 15, v: { total: "5" } }, { c: 1, l: 15, r: "{'total': 5}" }] }));
+    await page.goto(L + "/debug?file=shop/run.json&view=panel"); await page.waitForSelector("#src .ln.now");
+    const shown = () => page.$$eval("#src .ln:not(.out)", (els) => els.map((e) => +e.dataset.l));
+    assert.equal(await page.isChecked("#focus"), true);
+    assert.deepEqual(await shown(), [12, 13, 14, 15], "only the function that's running");
+    assert.equal(await page.textContent("#src .fold.top"), "⋯ 11 lines above · show the whole file");
+    await page.keyboard.press("ArrowDown"); // step over line 13
+    assert.match(await page.textContent("#now .returned"), /Line 13 called\s*Cart\.__init__\(items=\[2, 3\]\) → None/);
+    await page.keyboard.press("ArrowDown");
+    assert.match(await page.textContent("#now .returned"), /Line 14 called\s*Cart\.total\(\) → 5/);
+    await page.keyboard.press("Home"); await page.keyboard.press("ArrowDown"); await page.keyboard.press("ArrowRight"); // into Cart.total
+    await page.waitForFunction(() => document.querySelector("#src .ln.now")?.dataset.l === "6");
+    assert.deepEqual(await shown(), [5, 6, 7, 8, 9]);
+    assert.match(await page.textContent("#src .fold.top"), /4 lines above · in class Cart/);
+    await page.click("#src .fold.bot"); // the whole file
+    assert.equal(await page.isChecked("#focus"), false);
+    assert.equal((await shown()).length, 16);
+    await page.keyboard.press("f"); // F focuses again
+    assert.deepEqual(await shown(), [5, 6, 7, 8, 9]);
+  });
   step("no script errors and no requests to other sites", async () => {
     assert.deepEqual(errors, [], `script errors: ${JSON.stringify(errors)}`);
     assert.deepEqual([...new Set(foreign)], [], `requests to other sites: ${JSON.stringify([...new Set(foreign)])}`);

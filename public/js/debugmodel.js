@@ -18,6 +18,9 @@ export function prepare(doc) {
     const c = calls.get(s.c);
     if (c && isLine(s)) { const f = counts[c.file] || (counts[c.file] = {}); f[s.l] = (f[s.l] || 0) + 1; }
   });
+  const kids = new Map(); // call id → the ids of the calls it made, in order
+  for (const c of calls.values()) if (c.parent != null) { if (!kids.has(c.parent)) kids.set(c.parent, []); kids.get(c.parent).push(c.id); }
+  for (const list of kids.values()) list.sort((a, b) => a - b);
   const depth = new Map();
   const depthOf = (id) => {
     if (depth.has(id)) return depth.get(id);
@@ -26,7 +29,75 @@ export function prepare(doc) {
     depth.set(id, d);
     return d;
   };
-  return { doc, calls, steps, sources, callsOnly, byCall, counts, depthOf };
+  return { doc, calls, steps, sources, callsOnly, byCall, counts, depthOf, kids };
+}
+
+/* The calls the step's function made on its previous line (or since its previous step), each with what it returned
+   or raised: what a line just did, shown after Step over or Step out. */
+export function returnedBefore(m, i) {
+  const s = m.steps[i];
+  if (!s) return [];
+  const own = m.byCall.get(s.c) || [];
+  let lo = 0, hi = own.length - 1, at = -1;
+  while (lo <= hi) { const mid = (lo + hi) >> 1; if (own[mid] === i) { at = mid; break; } if (own[mid] < i) lo = mid + 1; else hi = mid - 1; }
+  if (at <= 0) return [];
+  const prev = own[at - 1];
+  return (m.kids.get(s.c) || []).filter((id) => { const k = m.byCall.get(id); return k && k[0] > prev && k[0] < i; }).map((id) => m.calls.get(id));
+}
+
+/* The lines [first, last] (1-based) of the function whose def (or first decorator) is on line, from its source:
+   its decorators, its def (over several lines too) and every line indented under it. null when it isn't a def
+   (a lambda, a comprehension, the module) or a line isn't known. */
+export function fnRange(lines, line) {
+  const indent = (t) => t.length - t.trimStart().length;
+  let at = line - 1;
+  if (!Array.isArray(lines) || lines[at] == null) return null;
+  const first = at;
+  while (lines[at] != null && /^\s*@/.test(lines[at])) at++; // decorators, then the def
+  if (lines[at] == null || !/^\s*(async\s+)?def\s/.test(lines[at])) return null;
+  const base = indent(lines[at]);
+  let last = at;
+  for (let j = at + 1; j < lines.length; j++) {
+    const t = lines[j];
+    if (t == null) return null;
+    if (!t.trim()) continue;
+    if (indent(t) <= base && !/^\s*[)\]}]/.test(t)) break; // the end of a def's arguments, ") -> int:", is still its own
+    last = j;
+  }
+  return [first + 1, last + 1];
+}
+
+/* The whole API hit as one tree: each recording, the calls in it (nested as they were made), and under each call
+   the SQL, Redis, HTTP, gRPC, task and message calls it made, in time order; a call into another recorded service
+   holds that service's recording. spansOf(hop) gives the spans a hop leads to (trace.js hopSpans). Nodes:
+   { kind: "rec" | "call" | "hop", rec, call?, hop? and i (its index in the recording's hops), start, end
+   (wall-clock ms), children }. Recordings no other
+   recording leads to are the roots, in the order given. */
+export function traceTree(recs, spansOf) {
+  const target = (h, from) => recs.filter((y) => y !== from && y.doc.parentSpan && spansOf(h).includes(y.doc.parentSpan));
+  const led = new Set(recs.flatMap((x) => (x.doc.hops || []).flatMap((h) => target(h, x))));
+  const seen = new Set();
+  const build = (x) => {
+    seen.add(x);
+    const doc = x.doc, t0 = doc.startedAt || 0;
+    const root = { kind: "rec", rec: x, start: t0, end: t0 + (doc.duration || 0), children: [] };
+    const nodes = new Map((doc.calls || []).map((c) => [c.id, { kind: "call", rec: x, call: c, start: t0 + (c.start || 0), end: t0 + (c.end ?? c.start ?? 0), children: [] }]));
+    for (const c of doc.calls || []) (nodes.get(c.parent) || root).children.push(nodes.get(c.id));
+    for (const [i, h] of (doc.hops || []).entries()) {
+      const parent = nodes.get(h.caller) || root;
+      const at = h.at ?? (parent === root ? 0 : parent.start - t0);
+      const node = { kind: "hop", rec: x, hop: h, i, start: t0 + at, end: t0 + (h.end ?? at), children: [] };
+      for (const y of target(h, x)) if (!seen.has(y)) node.children.push(build(y));
+      parent.children.push(node);
+    }
+    const order = (n) => { n.children.sort((a, b) => a.start - b.start || (a.kind === "hop") - (b.kind === "hop")); n.children.forEach(order); };
+    order(root);
+    return root;
+  };
+  const roots = [];
+  for (const x of recs) if (!led.has(x) && !seen.has(x)) roots.push(build(x));
+  for (const x of recs) if (!seen.has(x)) roots.push(build(x)); // only reached in a loop of recordings
+  return roots;
 }
 
 /* A line about to run (not a raise or a return). */
