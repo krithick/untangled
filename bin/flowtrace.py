@@ -90,26 +90,132 @@ _SECRET_WORDS = re.compile(r"(^|_)(pass|passwd|password|pwd|secret|token|apikey|
                            r"|credential|credentials|private_key|privatekey|session|session_id|sessionid|signature)($|_)")
 
 
+_CAMEL = re.compile(r"([a-z0-9])([A-Z])")
+
+
 class _Secret:
     """search(name): is this an argument or dict key whose value must be hidden? Matches whole words in
-    snake_case or camelCase ("password", "apiKey", "access_token", "Authorization"), not "author"."""
-    @staticmethod
-    def search(name):
-        words = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", str(name)).replace("-", "_").lower()
-        return _SECRET_WORDS.search(words)
+    snake_case or camelCase ("password", "apiKey", "access_token", "Authorization"), not "author". The answer
+    for each name is kept: the same keys come up in every value recorded."""
+    def __init__(self):
+        self.known = {}
+
+    def search(self, name):
+        hit = self.known.get(name)
+        if hit is None:
+            hit = bool(_SECRET_WORDS.search(_CAMEL.sub(r"\1_\2", str(name)).replace("-", "_").lower()))
+            if len(self.known) < 20000 and isinstance(name, str):
+                self.known[name] = hit
+        return hit
 
 
 SECRET = _Secret()
 
 
+def _fingerprint(x, depth=2):
+    """What an object's repr is made of, cheaply: the identity of each attribute's value (and the length of a
+    list, dict or set among them, and one level deeper for an object), or None when it can't be told (no
+    __dict__, or a large one). The same fingerprint for the same object means its repr hasn't changed."""
+    if not type(x).__dictoffset__:  # no __dict__ (checked first: an exception for each would cost more than the repr)
+        return None
+    try:
+        d = object.__getattribute__(x, "__dict__")
+    except Exception:
+        return None
+    if type(d) is not dict or len(d) > 40:
+        return None
+    out = []
+    for v in list(d.values()):
+        t = type(v)
+        if t in _CONTAINERS:
+            out.append((id(v), len(v)))
+        elif depth > 1 and t.__dictoffset__ and t not in _IMMUTABLE:
+            out.append((id(v), _fingerprint(v, depth - 1)))
+        else:
+            out.append(id(v))
+    return tuple(out)
+
+
+_QUICK = {}  # type -> how its standard repr is made ("pydantic", "dataclass"), or False: see _quick_fields
+
+
+def _quick_fields(x):
+    """The (name, value) pairs a pydantic model's or a dataclass's own repr would show, when the class keeps that
+    repr, so SafeRepr can write the start of it without the whole repr (which it cuts to a few dozen characters
+    anyway); None otherwise (its own __repr__, computed or extra fields)."""
+    cls = type(x)
+    kind = _QUICK.get(cls)
+    if kind is None:
+        kind = False
+        try:
+            base = next((b for b in cls.__mro__ if b.__name__ == "BaseModel" and b.__module__.startswith("pydantic")), None)
+            if base is not None and cls.__repr__ is base.__repr__ and isinstance(getattr(cls, "__pydantic_fields__", None), dict) \
+                    and not getattr(cls, "__pydantic_computed_fields__", None):
+                kind = "pydantic"
+            elif getattr(getattr(cls, "__dataclass_params__", None), "repr", False) and hasattr(cls.__repr__, "__wrapped__"):
+                kind = "dataclass"  # the generated __repr__ (wrapped by reprlib.recursive_repr), not one the class defines
+        except Exception:
+            pass
+        if len(_QUICK) < 5000:
+            _QUICK[cls] = kind
+    try:
+        if kind == "pydantic":
+            if getattr(x, "__pydantic_extra__", None):
+                return None
+            info = cls.__pydantic_fields__
+            return cls.__name__, [(k, v) for k, v in object.__getattribute__(x, "__dict__").items() if k not in info or info[k].repr]
+        if kind == "dataclass":
+            return cls.__qualname__, [(f.name, getattr(x, f.name)) for f in sys.modules["dataclasses"].fields(x) if f.repr]
+    except Exception:
+        pass
+    return None
+
+
+_CONTAINERS = (list, dict, set)
+_IMMUTABLE = frozenset((str, int, float, bool, bytes, type(None), complex))
+
+
+def _value_fingerprint(v):
+    """_fingerprint for the value a variable holds, kept cheap since it's taken at every line: a list, dict, set or
+    tuple by its length and which items it holds first (those it shows), an object by its attributes. A change
+    deeper inside (an attribute of an item in a list) shows when that object is itself a variable, or the list
+    changes otherwise."""
+    t = type(v)
+    if t in _CONTAINERS or t is tuple:
+        return (len(v), tuple(map(id, itertools.islice(v, 11))), tuple(map(id, itertools.islice(v.values(), 11))) if t is dict else ())
+    return _fingerprint(v, 1)
+
+
 class SafeRepr(reprlib.Repr):
     """reprlib with dict values under secret-looking keys hidden, the same in text that holds JSON or a form
     ('{"token": "..."}', "password=..."), and WSGI environ dicts (which hold the server's environment variables)
-    never shown."""
+    never shown. The text of an object whose attributes haven't changed (_fingerprint), and of a long string, is
+    remembered: the debugger takes every variable at every line, and a loop filling a list of pydantic models
+    would otherwise repr each model again at each line. memo holds the objects (so their ids aren't reused); the
+    recorder empties it when a request ends."""
+
+    def __init__(self):
+        super().__init__()
+        self.memo = {}  # id(x) -> (x, fingerprint, text)
+
+    def _remembered(self, x, fp):
+        hit = self.memo.get(id(x))
+        return hit[2] if hit is not None and hit[0] is x and hit[1] == fp else None
+
+    def _remember(self, x, fp, text):
+        if len(self.memo) >= 4000:
+            self.memo.clear()
+        self.memo[id(x)] = (x, fp, text)
+        return text
 
     def repr_str(self, x, level):
         if (":" in x and '"' in x) or "=" in x:
-            x = hide_in_text(x[:5000])
+            if len(x) > 60:
+                hit = self._remembered(x, None)
+                if hit is not None:
+                    return hit
+                return self._remember(x, None, super().repr_str(hide_in_text(x[:5000]), level))
+            x = hide_in_text(x)
         return super().repr_str(x, level)
 
     def repr_bytes(self, x, level):
@@ -126,13 +232,31 @@ class SafeRepr(reprlib.Repr):
     def repr_instance(self, x, level):
         """Any other object: its repr, with name=value pairs under secret-looking names hidden (dataclasses,
         pydantic and Strawberry types: "User(name='bob', password='<hidden>')"), before it is cut short."""
+        fp = _fingerprint(x)
+        if fp is not None:
+            hit = self._remembered(x, fp)
+            if hit is not None:
+                return hit
+        quick = _quick_fields(x)
+        if quick is not None:  # a pydantic model or dataclass: as its repr would start, without the rest of it
+            name, pairs = quick
+            parts, size = [], len(name)
+            for k, v in pairs:
+                parts.append("%s=%s" % (k, "'<hidden>'" if SECRET.search(k) else self.repr1(v, level - 1)))
+                size += len(parts[-1]) + 2
+                if size > self.maxother * 3 and len(parts) < len(pairs):
+                    parts.append("...")
+                    break
+            s = self._cut("%s(%s)" % (name, ", ".join(parts)))
+            return self._remember(x, fp, s) if fp is not None else s
         try:
             s = repr(x)
         except Exception:
             return "<%s>" % type(x).__name__
         if "=" in s:
             s = _KW_PAIR.sub(lambda m: m.group(1) + m.group(2) + "'<hidden>'" if SECRET.search(m.group(1)) else m.group(0), s[:5000])
-        return self._cut(s)
+        s = self._cut(s)
+        return self._remember(x, fp, s) if fp is not None else s
 
     def _cut(self, s):
         if len(s) > self.maxother:
@@ -233,7 +357,7 @@ class Request:
         self.sql_count, self.sql_skipped = 0, 0  # SQL queries recorded as hops, and those past MAX_SQL
         self.steps = []                   # --lines: {c: call id, l: line, v?: changed variables, x?: raised, r?/p?: returned or paused}
         self.sources = {}                 # --lines: file -> {line: its text}: each function that ran, whole (see Recorder.fn_lines)
-        self.fns = set()                  # --lines: the code objects whose source is in sources already
+        self.fns = {}                     # --lines: id(code) -> code, for the functions whose source is in sources already
         self.steps_truncated = False
         self.bodies = None                # asgi: [request body tap, response body tap]
         self.headers = None               # asgi: [request headers, response headers], as [[name, value], ...]
@@ -338,12 +462,15 @@ class Recorder:
     def __init__(self, root, max_calls, main_file, service, requests=False, on_request=None, lines=False, max_steps=20000):
         self.root = os.path.realpath(root)
         self._packages, self._alias = None, {}  # your packages installed into site-packages: see installed_copy
+        self._rel = {}  # filename -> its path relative to root, as recordings name it
         self._root_case = os.path.normcase(os.path.join(self.root, ""))  # normcase: C: and c: are the same folder on Windows
         self.max_calls = max_calls
         self.lines = lines
         self.max_steps = max_steps
-        self.fn_cache = {}  # code -> its lines, [(line, text)]: the debugger shows the whole function even without the file
-        self.asgi_codes = {}  # code of the ASGI servers' receive and send -> "receive" or "send"; WSGI's start_response and write
+        self.fn_cache = {}  # id(code) -> (code, its lines [(line, text)]): the debugger shows the whole function even without the file
+        # id(code) of the ASGI servers' receive and send -> (that code, "receive" or "send"); WSGI's start_response and write.
+        # By id: hashing a code object hashes its bytecode and constants every time, and this is looked up on every call.
+        self.asgi_codes = {}
         self.wsgi_writers = {}  # id(the object a WSGI server's write belongs to) -> (that object, its request)
         self.c_streams = {}     # thread id -> the WSGI request whose streamed body a server in C (uWSGI) is sending
         self.main_file = os.path.realpath(main_file) if main_file else None
@@ -431,8 +558,11 @@ class Recorder:
         return found
 
     def rel(self, filename):
-        real = os.path.realpath(filename)
-        return os.path.relpath(self._alias.get(real, real), self.root).replace(os.sep, "/")
+        hit = self._rel.get(filename)
+        if hit is None:
+            real = os.path.realpath(filename)
+            hit = self._rel[filename] = os.path.relpath(self._alias.get(real, real), self.root).replace(os.sep, "/")
+        return hit
 
     @staticmethod
     def code_line(filename, line):
@@ -517,8 +647,8 @@ class Recorder:
                     wrapper = asgi_wrapper(name, fn)
                     set_local(frame, name, wrapper)
                     code = wrapper.__code__
-                if code is not None and code not in self.asgi_codes:
-                    self.asgi_codes[code] = name
+                if code is not None:
+                    self.asgi_codes.setdefault(id(code), (code, name))
         except Exception:
             pass
 
@@ -539,8 +669,8 @@ class Recorder:
                     env["wsgi.input"] = TeeReader(env["wsgi.input"], req.bodies[0])
             fn = loc.get("start_response")
             code = getattr(getattr(fn, "__func__", fn), "__code__", None)
-            if code is not None and code not in self.asgi_codes:
-                self.asgi_codes[code] = "start_response"
+            if code is not None:
+                self.asgi_codes.setdefault(id(code), (code, "start_response"))
             elif code is None and callable(fn) and not getattr(fn, "_untangle_wrapped", False):
                 set_local(frame, "start_response", self.c_start_response(req, fn))  # a server in C (uWSGI): nothing to trace
         except Exception:
@@ -674,7 +804,7 @@ class Recorder:
                 owner = dict(zip(code.co_freevars, (c.cell_contents for c in fn.__closure__))).get("self")
             if code is None or owner is None or code.co_argcount < 1:
                 return
-            self.asgi_codes.setdefault(code, "wsgi_write")
+            self.asgi_codes.setdefault(id(code), (code, "wsgi_write"))
             self.wsgi_writers[id(owner)] = (owner, req)
         except Exception:
             pass
@@ -842,7 +972,8 @@ class Recorder:
                 if not self.inside(code.co_filename):
                     return self.follow(frame, req, req)  # the server's own frame
         if self.asgi_codes:  # the server's receive or send (ASGI), start_response (WSGI): the response's status, headers, body
-            which = self.asgi_codes.get(code)
+            hit = self.asgi_codes.get(id(code))
+            which = hit[1] if hit is not None and hit[0] is code else None
             if which is not None:
                 if which == "start_response":
                     return self.wsgi_started(frame)
@@ -923,18 +1054,35 @@ class Recorder:
         return rec
 
     # ---- lines (--lines) ----
-    def variables(self, frame):
-        """The frame's local variables as text (and self's attributes as "self.name"); secrets hidden."""
+    def variables(self, frame, seen=None):
+        """The frame's local variables as text (and self's attributes as "self.name"); secrets hidden. seen
+        (name -> (value, fingerprint, text), kept per call) gives the text of a value that is the same object as
+        at the call's previous line and hasn't changed (_value_fingerprint), without its repr again."""
         module = frame.f_code.co_name == "<module>"
         out = {}
         try:
             items = list(frame.f_locals.items())
         except Exception:
             return out
+
+        def text(name, value):
+            if SECRET.search(name.rpartition(".")[2]):
+                return "<hidden>"
+            if seen is None:
+                return var_text(value)
+            plain = type(value) in _IMMUTABLE
+            fp = None if plain else _value_fingerprint(value)
+            hit = seen.get(name)
+            if hit is not None and hit[0] is value and (plain or (fp is not None and fp == hit[1])):
+                return hit[2]
+            t = var_text(value)
+            seen[name] = (value, fp, t)
+            return t
+
         for name, value in items:
             if name.startswith("__") or not name.isidentifier() or (module and (isinstance(value, (types.ModuleType, type)) or callable(value))):
                 continue  # at a script's top level: imports, functions and classes aren't variables to watch
-            out[name] = "<hidden>" if SECRET.search(name) else var_text(value)
+            out[name] = text(name, value)
             if name == "self" and not module:
                 try:
                     attrs = list(vars(value).items())[:20]
@@ -942,7 +1090,7 @@ class Recorder:
                     attrs = []
                 for a, v in attrs:
                     if not a.startswith("__") and not (callable(v) and not isinstance(v, type)):
-                        out["self." + a] = "<hidden>" if SECRET.search(a) else var_text(v)
+                        out["self." + a] = text("self." + a, v)
         return out
 
     def step(self, frame, m, kind=None, value=None):
@@ -957,7 +1105,10 @@ class Recorder:
             return
         line = frame.f_lineno
         s = {"c": m["id"], "l": line}
-        now = self.variables(frame)  # what the previous line changed (at a return: what the last line did)
+        seen = m.get("_seen")
+        if seen is None:
+            seen = m["_seen"] = {}
+        now = self.variables(frame, seen)  # what the previous line changed (at a return: what the last line did)
         prev = m.get("_vars") or {}
         changed = {k: v for k, v in now.items() if prev.get(k, MISSING) != v}
         changed.update({k: None for k in prev if k not in now})  # deleted (del x)
@@ -969,8 +1120,8 @@ class Recorder:
         req.steps.append(s)
         src = req.sources.setdefault(m["file"], {})
         code = frame.f_code
-        if code not in req.fns:
-            req.fns.add(code)
+        if id(code) not in req.fns:
+            req.fns[id(code)] = code
             for n, t in self.fn_lines(code):
                 src.setdefault(n, t)
         if line not in src:
@@ -980,7 +1131,8 @@ class Recorder:
         """The source of the function code is, from its decorators to its last line (blank lines and comments
         inside it too), at most MAX_FN_LINES lines: so the debugger can show the whole function when the file
         isn't where it runs (code in a container that isn't mounted). Nothing for a module or class body."""
-        got = self.fn_cache.get(code)
+        hit = self.fn_cache.get(id(code))
+        got = hit[1] if hit is not None and hit[0] is code else None
         if got is None:
             got = []
             try:
@@ -1006,7 +1158,7 @@ class Recorder:
                     got = [(k, text(k)[:240]) for k in range(first, last + 1)]
             except Exception:
                 got = []
-            self.fn_cache[code] = got
+            self.fn_cache[id(code)] = (code, got)
         return got
 
     def local(self, frame, event, arg):
@@ -1051,6 +1203,7 @@ class Recorder:
                         self.step(frame, m, "p" if gen else "r", None if m["name"] == "<script>" else var_text(arg))
                 if not gen:
                     m.pop("_raised", None)
+                    m.pop("_seen", None)  # the values it held, to tell what changed
                     self.frames.pop(frame, None)
                     req = self.current()
                     if self.requests and req is not None and m is req.root_rec:
@@ -1083,6 +1236,8 @@ class Recorder:
         for f in req.frames:
             self.frames.pop(f, None)
         req.frames = []
+        for r in (_repr, _var_repr, _payload_repr):
+            r.memo.clear()  # the objects it held, for repr texts, go back to the program
         if req.method is None and not req.calls:
             return  # not a request after all (a connection that sent nothing)
         if self.on_request:
@@ -1348,6 +1503,7 @@ class Recorder:
             c.pop("_raised", None)
             c.pop("_parent", None)
             c.pop("_vars", None)
+            c.pop("_seen", None)
             c["start"] = req.since(c["start"])
             c["end"] = req.since(c.get("end", end))
         return {"format": "untangle-code-trace", "version": 2, "language": "python", "python": sys.version.split()[0],
@@ -6304,9 +6460,12 @@ def install_grpc_hooks(rec):
 
 
 def write_json(path, doc):
+    # json.dumps without indent runs in C; json.dump with indent=1 was the pure-Python encoder, which took longer
+    # than the request it recorded (0.6 s for a thousand calls)
+    text = json.dumps(doc, ensure_ascii=False, separators=(",", ":"))
     tmp = "%s.%d.tmp" % (path, os.getpid())
     with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(doc, f, indent=1)
+        f.write(text)
     os.replace(tmp, path)
 
 

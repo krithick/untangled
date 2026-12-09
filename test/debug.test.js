@@ -45,6 +45,20 @@ test("--lines records every line of your functions, with the variables that chan
   for (const c of doc.calls) assert.ok(!("_vars" in c), "no internal state in the recording");
 });
 
+test("--lines still sees a change inside a value it remembered: an attribute set, a list item replaced or added", { skip: !python && "python3 isn't installed" }, () => {
+  const dir = tmp("changes"), out = path.join(dir, "run.json");
+  fs.writeFileSync(path.join(dir, "app.py"), [
+    "from dataclasses import dataclass, field", "", "", "@dataclass", "class Box:", "    n: int = 0", "    tags: list = field(default_factory=list)", "", "",
+    "def main():", "    b = Box()", "    items = [1, 2]", "    b.n = 5", "    b.tags.append('x')", "    items[0] = 9", "    items.append(3)", "    same = 1", "    return b, items", "", "", "main()", ""].join("\n"));
+  const r = spawnSync(py, [tracer, "--out", out, "--lines", "--root", dir, path.join(dir, "app.py")], { encoding: "utf8" });
+  assert.equal(r.status, 0, r.stderr);
+  const doc = JSON.parse(fs.readFileSync(out, "utf8"));
+  const main = doc.calls.find((c) => c.name === "main");
+  const vs = doc.steps.filter((x) => x.c === main.id && x.v).map((x) => x.v);
+  assert.deepEqual(vs.filter((v) => "b" in v).map((v) => v.b), ["Box(n=0, tags=[])", "Box(n=5, tags=[])", "Box(n=5, tags=['x'])"]);
+  assert.deepEqual(vs.filter((v) => "items" in v).map((v) => v.items), ["[1, 2]", "[9, 2]", "[9, 2, 3]"]);
+});
+
 test("the debugger model steps over, into and out, back, to breakpoints and exceptions, with variables and the call stack", { skip: !python && "python3 isn't installed" }, () => {
   const m = D.prepare(recordShop());
   assert.equal(m.callsOnly, false);
