@@ -9,7 +9,7 @@ import net from "node:net";
 import path from "node:path";
 import { spawn, spawnSync } from "node:child_process";
 import { stitchRecordings, codeFlowToMermaid, gqlLabels, gqlSse } from "../public/js/trace.js";
-import { writeStitched } from "../server/runs.js";
+import { writeStitched, placeRoot, withRoot } from "../server/runs.js";
 
 const root = path.join(import.meta.dirname, "..");
 const win = process.platform === "win32";
@@ -1235,4 +1235,27 @@ for msg in KafkaConsumer("time.weeks", group_id="billing"):
   const all = stitchRecordings(docs);
   assert.equal(all.length, 1, "one flow: the request and its consumer");
   assert.match(all[0].source, /time__Weeks-\)event_outbox__time_db_: event WeekSubmitted → time\.weeks\n\s+event_outbox__time_db_-\)billing: consume from time\.weeks \(group billing\)( · [\d.]+ m?s later)?\n\s+billing->>billing__Invoices: add_week\(payload=/);
+});
+
+test("a recording made where its code isn't in this folder (a container's /app) finds the same files here, unchanged", () => {
+  const served = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "untangle-place-")));
+  const code = "def charge(amount):\n    if amount <= 0:\n        raise ValueError(amount)\n    return 'paid'\n";
+  const put = (rel, text) => { fs.mkdirSync(path.dirname(path.join(served, rel)), { recursive: true }); fs.writeFileSync(path.join(served, rel), text); };
+  put("old/src/payments/api.py", code.replace("'paid'", "'ok'"));      // nearer, but not as recorded
+  put("node_modules/x/src/payments/api.py", code);                     // dependencies aren't looked in
+  put(".git/x/src/payments/api.py", code);                             // nor hidden folders
+  put("services/payments/src/payments/api.py", code.replace(/\n/g, "\r\n")); // Windows line endings are the same lines
+  const doc = { root: "/app", calls: [{ file: "src/payments/api.py" }], sources: { "src/payments/api.py": { 1: "def charge(amount):", 4: "    return 'paid'" } } };
+  assert.equal(placeRoot(served, doc), path.join(served, "services/payments"));
+  const moved = withRoot(served, doc);
+  assert.equal(moved.root, path.join(served, "services/payments"));
+  assert.equal(moved.recordedRoot, "/app");
+  assert.equal(doc.root, "/app", "the recording itself isn't changed");
+  assert.equal(placeRoot(served, { ...doc, sources: { "src/payments/api.py": { 4: "    return 'declined'" } } }), null, "no copy as it was recorded");
+  assert.equal(placeRoot(served, { root: "/app", calls: [{ file: "src/nowhere.py" }] }), null);
+  const inside = { root: path.join(served, "old"), calls: [{ file: "src/payments/api.py" }], sources: {} };
+  assert.equal(placeRoot(served, inside), inside.root, "a root in this folder is kept");
+  assert.equal(withRoot(served, inside), inside);
+  // without --lines there's nothing to compare: the first folder holding the files
+  assert.equal(placeRoot(served, { root: "/app", calls: [{ file: "src/payments/api.py" }] }), path.join(served, "old"));
 });

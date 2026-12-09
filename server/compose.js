@@ -141,7 +141,7 @@ export function planCompose(config, { runs, images = {}, record = [], skip = [],
     if (!root || root === "/") { plan.why = "its working directory is / (set working_dir, so only your code is recorded)"; continue; }
     const hostRoot = hostPath(svc, root);
     Object.assign(plan, { recorded: true, workdir: root, hostRoot, notes: parsed.notes });
-    if (!hostRoot) plan.notes.push("its code isn't mounted from this folder, so the code view can't show it");
+    if (!hostRoot) plan.notes.push("its code isn't mounted from this folder: the debugger shows the same files here if it finds them, else what the recording kept");
     const recArgs = ["/untangled/flowtrace.py", "--requests", ...(lines ? ["--lines"] : []), "--runs", "/untangled/runs", "--service", name, "--root", root,
       ...(hostRoot ? ["--host-root", hostRoot] : []), ...parsed.args];
     const python = PY.test(program[0]) && program[0].includes("/") ? program[0] : null; // an explicit interpreter (a venv's) is kept

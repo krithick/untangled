@@ -195,7 +195,7 @@ On Windows, a virtualenv's python.exe is a launcher: giving its process id attac
     }
     attachCmd = () => run("attach", ["--runs", inRuns, "--root", cwd, ...(hostRoot ? ["--host-root", hostRoot] : []), ...common]);
     detachAll = () => run("detach", ["--children"]);
-    if (!hostRoot) console.log(`Note: the code in ${cwd} isn't mounted from this machine, so the debugger shows only the lines that ran.`);
+    if (!hostRoot) console.log(`Note: the code in ${cwd} isn't mounted from this machine. The debugger shows the same files from this folder if it finds them, else the functions as recorded.`);
   } else {
     const pid = opts.pids;
     const pyOf = (p) => { // the program's own Python, to attach with

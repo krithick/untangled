@@ -42,7 +42,8 @@
 .src .now.err{background:color-mix(in srgb,var(--danger) 14%,transparent)}
 .src .now.err code{border-left-color:var(--danger)}
 .src .caller{background:color-mix(in srgb,var(--accent) 7%,transparent)}
-.src .ln.out{display:none}
+.src .ln.out,.src .skip.out{display:none}
+.src .skip{display:block;min-width:max-content;font:12px/1.5 var(--ui);color:var(--muted);padding:3px 12px 3px 88px;border-block:1px dashed var(--line);background:color-mix(in srgb,var(--head) 60%,transparent)}
 .src .fold{display:block;width:100%;min-width:max-content;text-align:left;font:12px/1.5 var(--ui);color:var(--muted);background:var(--head);border:0;padding:5px 12px 5px 88px;cursor:pointer}
 .src .fold.top{border-bottom:1px dashed var(--line)}
 .src .fold.bot{border-top:1px dashed var(--line)}

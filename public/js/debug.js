@@ -4,7 +4,7 @@
    into other services, breakpoints; the source focused on the function that's running. The Trace view shows the
    whole request at once: every call in every service, nested, with what it returned and how long it took; a call
    opens in the Panel view at that point. The model (steps, stepping, variables, the trace tree) is in debugmodel.js. Source files come from GET /api/source; when a
-   file isn't in this folder, the lines the recording kept are shown instead. */
+   file isn't in this folder, or isn't as it was recorded, what the recording kept of it (each function that ran) is shown instead. */
 import { api, esc } from "/js/api.js";
 import { TASK_SYSTEMS, gqlLabels, gqlSse, hitTitle, hopSpans, hopSystem, mongoPretty } from "/js/trace.js";
 import * as D from "/js/debugmodel.js";
@@ -409,11 +409,18 @@ async function sourceOf(rec, file) {
   const key = `${rec.base}|${file}`;
   if (!srcCache.has(key)) {
     srcCache.set(key, (async () => {
+      let changed = false;
       if (rec.base !== null) {
-        try { const r = await api(`/api/source/${encodeURIComponent(rec.base ? `${rec.base}/${file}` : file)}`); return { lines: r.lines, full: true, abs: r.abs }; } catch { /* not here: use what was recorded */ }
+        try {
+          const r = await api(`/api/source/${encodeURIComponent(rec.base ? `${rec.base}/${file}` : file)}`);
+          // only the file as it was recorded: a line out of place would point at the wrong code
+          const kept = rec.m.sources[file] || {};
+          if (Object.entries(kept).every(([n, t]) => (r.lines[n - 1] ?? "").slice(0, 240) === t)) return { lines: r.lines, full: true, abs: r.abs };
+          changed = true;
+        } catch { /* not here: use what was recorded */ }
       }
       const kept = rec.m.sources[file] || {}, max = Math.max(0, ...Object.keys(kept).map(Number));
-      return { lines: Array.from({ length: max }, (_, n) => kept[n + 1] ?? null), full: false };
+      return { lines: Array.from({ length: max }, (_, n) => kept[n + 1] ?? null), full: false, changed };
     })());
   }
   return srcCache.get(key);
@@ -421,7 +428,7 @@ async function sourceOf(rec, file) {
 
 async function drawSource(f, ev, stack) {
   const rec = cur, file = f.call.file, line = f.line;
-  const { lines, full, abs } = await sourceOf(rec, file);
+  const { lines, full, abs, changed } = await sourceOf(rec, file);
   if (rec !== cur) return;
   const ext = $("vscode"); // the same line in VS Code on this computer
   ext.hidden = !abs;
@@ -429,13 +436,21 @@ async function drawSource(f, ev, stack) {
   const box = $("src"), counts = rec.m.counts[file] || {};
   if (shownFile !== `${rec.n}|${file}`) {
     shownFile = `${rec.n}|${file}`;
-    $("file").textContent = file + (full ? "" : " (the lines that ran: the file isn't in this folder)");
-    const hl = highlighter();
-    box.innerHTML = lines.map((t, n) => {
-      const l = n + 1, hits = counts[l];
-      if (t === null) { hl.reset(); return `<div class="ln gap" data-l="${l}"><button class="gut" tabindex="-1">${l}</button><span class="hits"></span><code></code></div>`; }
-      return `<div class="ln${hits ? " ran" : ""}" data-l="${l}"><button class="gut" title="Breakpoint on line ${l}" aria-label="Breakpoint on line ${l}">${l}</button><span class="hits">${hits ? `×${hits}` : ""}</span><code>${hl.line(t)}</code></div>`;
-    }).join("");
+    $("file").textContent = file + (full ? "" : changed ? " (as recorded: the file here has changed since)" : " (as recorded: the file isn't in this folder)");
+    const hl = highlighter(), rows = [];
+    for (let n = 0; n < lines.length; n++) {
+      const l = n + 1, t = lines[n], hits = counts[l];
+      if (t === null) { // lines the recording doesn't have: one row for the lot
+        let e = n;
+        while (e + 1 < lines.length && lines[e + 1] === null) e++;
+        hl.reset();
+        rows.push(`<div class="skip">⋯ ${e > n ? `lines ${l}–${e + 1}` : `line ${l}`} not in the recording</div>`);
+        n = e;
+        continue;
+      }
+      rows.push(`<div class="ln${hits ? " ran" : ""}" data-l="${l}"><button class="gut" title="Breakpoint on line ${l}" aria-label="Breakpoint on line ${l}">${l}</button><span class="hits">${hits ? `×${hits}` : ""}</span><code>${hl.line(t)}</code></div>`);
+    }
+    box.innerHTML = rows.join("");
     box.querySelectorAll(".ln").forEach((el) => {
       const l = +el.dataset.l;
       el.querySelector(".gut").onclick = () => { const k = `${rec.base}|${file}:${l}`; breakpoints.has(k) ? breakpoints.delete(k) : breakpoints.add(k); el.classList.toggle("bp", breakpoints.has(k)); };
@@ -445,10 +460,10 @@ async function drawSource(f, ev, stack) {
     shownRange = null;
   }
   // focus: only the function that's running (or the caller picked in the call stack), the rest folded
-  let range = focusOn && full ? D.fnRange(lines, f.call.line) : null;
+  let range = focusOn ? D.fnRange(lines, f.call.line) : null;
   if (range && !(line >= range[0] && line <= range[1])) range = null;
   const rk = range ? range.join("-") : "all";
-  if (rk !== shownRange) { shownRange = rk; fold(box, range, lines); }
+  if (rk !== shownRange) { shownRange = rk; fold(box, range, lines, full); }
   box.querySelectorAll(".now,.caller").forEach((el) => el.classList.remove("now", "caller", "err"));
   const el = box.querySelector(`.ln[data-l="${line}"]`);
   if (el) {
@@ -461,9 +476,10 @@ async function drawSource(f, ev, stack) {
 }
 
 /* Hides the lines outside range ([first, last], or null for the whole file), with a row above and below saying
-   how many are folded (and in which class) that shows the whole file when clicked. */
-function fold(box, range, lines) {
+   how many are folded (and in which class) that shows the whole file (all that was recorded of it) when clicked. */
+function fold(box, range, lines, full) {
   box.querySelectorAll(".ln").forEach((el) => { const l = +el.dataset.l; el.classList.toggle("out", !!range && (l < range[0] || l > range[1])); });
+  box.querySelectorAll(".skip").forEach((el) => el.classList.toggle("out", !!range)); // a range has every line of its function
   let top = box.querySelector(".fold.top"), bot = box.querySelector(".fold.bot");
   if (!top) {
     top = Object.assign(document.createElement("button"), { className: "fold top", type: "button" });
@@ -471,15 +487,17 @@ function fold(box, range, lines) {
     box.prepend(top); box.append(bot);
     top.onclick = bot.onclick = () => setFocus(false);
   }
-  const above = range ? range[0] - 1 : 0, below = range ? lines.length - range[1] : 0;
+  const known = (a, b) => lines.slice(a, b).filter((t) => t !== null).length; // lines the recording has, without the file
+  const above = range ? (full ? range[0] - 1 : known(0, range[0] - 1)) : 0, below = range ? (full ? lines.length - range[1] : known(range[1])) : 0;
+  const all = full ? "show the whole file" : "show all that was recorded";
   let cls = "";
   if (range) {
     const indent = (t) => t.length - t.trimStart().length, def = lines.slice(range[0] - 1).find((t) => /^\s*(async\s+)?def\s/.test(t)) || "";
     for (let j = range[0] - 2; j >= 0; j--) { const t = lines[j]; if (t == null || !t.trim()) continue; if (indent(t) < indent(def)) { const mm = t.match(/^\s*class\s+(\w+)/); cls = mm ? mm[1] : ""; if (mm || indent(t) === 0) break; } }
   }
   top.hidden = !above; bot.hidden = !below;
-  top.textContent = `⋯ ${above} line${above === 1 ? "" : "s"} above${cls ? ` · in class ${cls}` : ""} · show the whole file`;
-  bot.textContent = `⋯ ${below} line${below === 1 ? "" : "s"} below · show the whole file`;
+  top.textContent = `⋯ ${above} line${above === 1 ? "" : "s"} above${cls ? ` · in class ${cls}` : ""} · ${all}`;
+  bot.textContent = `⋯ ${below} line${below === 1 ? "" : "s"} below · ${all}`;
   box.scrollTop = 0;
 }
 

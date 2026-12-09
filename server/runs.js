@@ -1,6 +1,7 @@
 /* The recordings folder (written by `untangled run --requests` or `untangled up`, from one service or several):
    - writeStitched: `untangled runs`, one sequence diagram file per API hit
    - listHits, listMethods, methodCalls, writeDiagram: the live "Recorded" page of local mode (server/local.js)
+   - placeRoot, withRoot: where a recording's code is in the folder local mode serves, when it was recorded elsewhere
    The joining itself is stitchRecordings in public/js/trace.js; this file only reads and writes the folder.
    No dependencies beyond Node itself. */
 import fs from "node:fs";
@@ -41,11 +42,75 @@ export function writeStitched(dir, out) {
   return lines;
 }
 
+/* ---- where a recording's code is ---- */
+const SKIP_DIRS = new Set(["node_modules", "dist", "build", "out", "target", "vendor", "coverage", "__pycache__", "venv", "site-packages", "untangled-runs"]);
+const MAX_DIRS = 5000, MAX_DEPTH = 6, TTL = 30_000;
+const inside = (served, r) => { const rel = path.relative(served, r); return !rel.startsWith("..") && !path.isAbsolute(rel) && fs.existsSync(path.resolve(served, rel)); };
+const dirsWith = new Map(); // served|file → { at, dirs }: the folders under served holding that file
+const texts = new Map();    // full path → { mtime, lines }
+const placedRoots = new WeakMap(); // recording → { at, root }
+
+function linesOf(full) {
+  try {
+    const st = fs.statSync(full);
+    if (!st.isFile() || st.size > 2_000_000) return null;
+    let hit = texts.get(full);
+    if (!hit || hit.mtime !== st.mtimeMs) texts.set(full, hit = { mtime: st.mtimeMs, lines: fs.readFileSync(full, "utf8").replace(/\r\n/g, "\n").split("\n") });
+    return hit.lines;
+  } catch { return null; }
+}
+
+/* The folders under served (itself first, then breadth first) that hold rel. Not hidden folders, dependencies or
+   build output; at most MAX_DIRS folders looked at, MAX_DEPTH deep. */
+function foldersHolding(served, rel) {
+  const key = `${served}|${rel}`, hit = dirsWith.get(key);
+  if (hit && Date.now() - hit.at < TTL) return hit.dirs;
+  const dirs = [], queue = [[served, 0]];
+  let seen = 0;
+  while (queue.length && seen < MAX_DIRS) {
+    const [dir, depth] = queue.shift();
+    seen++;
+    if (fs.existsSync(path.join(dir, rel))) dirs.push(dir);
+    if (depth >= MAX_DEPTH) continue;
+    let entries = [];
+    try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { /* unreadable */ }
+    for (const e of entries) if (e.isDirectory() && !e.name.startsWith(".") && !SKIP_DIRS.has(e.name)) queue.push([path.join(dir, e.name), depth + 1]);
+  }
+  dirsWith.set(key, { at: Date.now(), dirs });
+  return dirs;
+}
+
+/** Where a recording's code is in the served folder, when the root it was recorded in isn't there (a container's
+    /app whose code isn't mounted from here, a recording made on another computer): the folder under served that
+    holds its files as they were when it was recorded (every line the recording kept is the same), or null. A
+    root inside served is kept as it is. */
+export function placeRoot(served, doc) {
+  if (!served || !doc || !doc.root || inside(served, doc.root)) return doc && doc.root;
+  const hit = placedRoots.get(doc);
+  if (hit && Date.now() - hit.at < TTL) return hit.root;
+  const kept = doc.sources || {};
+  const ok = (f) => typeof f === "string" && f && !path.isAbsolute(f) && !f.split(/[\\/]/).includes("..");
+  let files = Object.keys(kept).filter(ok).sort((a, b) => Object.keys(kept[b]).length - Object.keys(kept[a]).length);
+  if (!files.length) files = [...new Set((doc.calls || []).map((c) => c && c.file).filter(ok))];
+  files = files.slice(0, 3);
+  const same = (dir) => files.every((f) => {
+    const lines = linesOf(path.join(dir, f));
+    return lines && Object.entries(kept[f] || {}).every(([n, t]) => (lines[n - 1] ?? "").slice(0, 240) === t);
+  });
+  const root = files.length ? foldersHolding(served, files[0]).find(same) || null : null;
+  placedRoots.set(doc, { at: Date.now(), root });
+  return root;
+}
+/** The recording with its root moved to where its code is in served (placeRoot), when that differs; the root it
+    was recorded in stays as recordedRoot. */
+export function withRoot(served, d) { const r = placeRoot(served, d); return r && r !== d.root ? { ...d, root: r, recordedRoot: d.root } : d; }
+
 /* ---- the live "Recorded" page ---- */
 const cache = new Map(); // file → { mtime, size, doc }: the folder is read again on every refresh, files only when they change
 
-/** Every recording in dir, newest first. Unchanged files aren't parsed again. */
-export function loadRecordings(dir) {
+/** Every recording in dir, newest first. Unchanged files aren't parsed again. With served (the folder local mode
+    serves), a recording whose code isn't where it was recorded gets the root where it is in served (placeRoot). */
+export function loadRecordings(dir, served = null) {
   if (!dir || !fs.existsSync(dir)) return [];
   const docs = [], seen = new Set();
   for (const f of fs.readdirSync(dir)) {
@@ -64,7 +129,8 @@ export function loadRecordings(dir) {
     } catch { /* half-written or not a recording: skip */ }
   }
   for (const k of cache.keys()) if (k.startsWith(dir + path.sep) && !seen.has(k)) cache.delete(k);
-  return linkOutbox(docs).sort((a, b) => (b.startedAt || 0) - (a.startedAt || 0)); // consumers of outbox events join their request
+  const all = linkOutbox(docs); // consumers of outbox events join their request
+  return (served ? all.map((d) => withRoot(served, d)) : all).sort((a, b) => (b.startedAt || 0) - (a.startedAt || 0));
 }
 
 /** One entry per API hit, newest first: { trace, title, startedAt, duration, services, recordings, calls, errors }. */
@@ -86,7 +152,7 @@ const methodKey = (d, c) => `${d.service || "service"}|${c.qualname || c.name}|$
 /** Every function that ran while serving a request, with how often and how it went, most recent first:
     [{ key, service, qualname, file, line, count, errors, avgMs, lastAt }]. */
 export function listMethods(dir, served = null) {
-  const docs = loadRecordings(dir), rel = relFile(docs, served), by = new Map();
+  const docs = loadRecordings(dir, served), rel = relFile(docs, served), by = new Map();
   for (const d of docs) for (const c of d.calls || []) {
     if (!c || c.name === "<script>") continue;
     const key = methodKey(d, c);
@@ -115,7 +181,7 @@ export function methodCalls(dir, key, limit = 200) {
 /** Draws one API hit (or, with span and call, one call in it and everything under it) and writes it to
     <dir>/diagrams/, so the editor can open it like any file. Returns the file's path relative to dir. */
 export function writeDiagram(dir, { trace, span, call }, served = null) {
-  const group = loadRecordings(dir).filter((d) => d.trace === trace);
+  const group = loadRecordings(dir, served).filter((d) => d.trace === trace);
   if (!group.length) throw Object.assign(new Error("That request isn't in the recordings any more."), { status: 404 });
   const focus = span && call != null ? { span: String(span), call: Number(call) } : null;
   const [r] = stitchRecordings(group, { ...(focus ? { focus } : {}), ...(served ? { base: served } : {}) });

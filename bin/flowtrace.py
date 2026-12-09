@@ -211,6 +211,9 @@ def now_ms():
     return round(time.time() * 1000, 3)
 
 
+MAX_FN_LINES = 400  # --lines: of each function that ran, the source kept in the recording (the file may not be where it is viewed)
+
+
 class Request:
     """One recording: an incoming HTTP request (--requests), or the whole run."""
 
@@ -229,7 +232,8 @@ class Request:
         self.status = self.error = None   # gRPC: its status code ("OK", "NOT_FOUND"...); Celery: the task's state; and what failed
         self.sql_count, self.sql_skipped = 0, 0  # SQL queries recorded as hops, and those past MAX_SQL
         self.steps = []                   # --lines: {c: call id, l: line, v?: changed variables, x?: raised, r?/p?: returned or paused}
-        self.sources = {}                 # --lines: file -> {line: its text}, for the lines that ran
+        self.sources = {}                 # --lines: file -> {line: its text}: each function that ran, whole (see Recorder.fn_lines)
+        self.fns = set()                  # --lines: the code objects whose source is in sources already
         self.steps_truncated = False
         self.bodies = None                # asgi: [request body tap, response body tap]
         self.headers = None               # asgi: [request headers, response headers], as [[name, value], ...]
@@ -338,6 +342,7 @@ class Recorder:
         self.max_calls = max_calls
         self.lines = lines
         self.max_steps = max_steps
+        self.fn_cache = {}  # code -> its lines, [(line, text)]: the debugger shows the whole function even without the file
         self.asgi_codes = {}  # code of the ASGI servers' receive and send -> "receive" or "send"; WSGI's start_response and write
         self.wsgi_writers = {}  # id(the object a WSGI server's write belongs to) -> (that object, its request)
         self.c_streams = {}     # thread id -> the WSGI request whose streamed body a server in C (uWSGI) is sending
@@ -963,8 +968,46 @@ class Recorder:
             s[kind] = value
         req.steps.append(s)
         src = req.sources.setdefault(m["file"], {})
+        code = frame.f_code
+        if code not in req.fns:
+            req.fns.add(code)
+            for n, t in self.fn_lines(code):
+                src.setdefault(n, t)
         if line not in src:
-            src[line] = linecache.getline(frame.f_code.co_filename, line).rstrip("\r\n")[:240]
+            src[line] = linecache.getline(code.co_filename, line).rstrip("\r\n")[:240]
+
+    def fn_lines(self, code):
+        """The source of the function code is, from its decorators to its last line (blank lines and comments
+        inside it too), at most MAX_FN_LINES lines: so the debugger can show the whole function when the file
+        isn't where it runs (code in a container that isn't mounted). Nothing for a module or class body."""
+        got = self.fn_cache.get(code)
+        if got is None:
+            got = []
+            try:
+                fname, first = code.co_filename, code.co_firstlineno
+                text = lambda n: linecache.getline(fname, n).rstrip("\r\n")
+                at = first
+                while text(at).lstrip().startswith("@"):
+                    at += 1
+                head = text(at)
+                if code.co_name != "<module>" and re.match(r"\s*(async\s+)?def\s", head):
+                    base = len(head) - len(head.lstrip())
+                    last, n = at, at + 1
+                    while n - first < MAX_FN_LINES:
+                        t = linecache.getline(fname, n)
+                        if not t:
+                            break  # the end of the file
+                        t = t.rstrip("\r\n")
+                        if t.strip() and len(t) - len(t.lstrip()) <= base and not re.match(r"\s*[)\]}]", t):
+                            break  # the next statement at the def's level: the function has ended
+                        if t.strip():
+                            last = n
+                        n += 1
+                    got = [(k, text(k)[:240]) for k in range(first, last + 1)]
+            except Exception:
+                got = []
+            self.fn_cache[code] = got
+        return got
 
     def local(self, frame, event, arg):
         """Local trace function of a frame we follow: exceptions and returns (for a coroutine, also its pauses),

@@ -511,6 +511,44 @@ const ISLANDS = "erDiagram\n" + ["A", "B", "C", "D", "E", "F"].map((p) => `  ${p
     await page.keyboard.press("f"); // F focuses again
     assert.deepEqual(await shown(), [5, 6, 7, 8, 9]);
   });
+  step("local mode: code recorded in a container is found in the folder, else the recording's own copy is shown, folded the same", async () => {
+    const app = fs.readFileSync(path.join(repo, "shop/app.py"), "utf8"), lines = app.split("\n");
+    for (const [dir, text] of [["deploy/rules/src/rules_service", app], ["other/src/rules_service", app.replace("t += price", "t -= price")]]) {
+      fs.mkdirSync(path.join(repo, dir), { recursive: true }); fs.writeFileSync(path.join(repo, dir, "api.py"), text);
+    }
+    fs.mkdirSync(path.join(repo, "recs"), { recursive: true });
+    const keep = (...ns) => Object.fromEntries(ns.map((n) => [n, lines[n - 1]]));
+    const rec = (name, root, file, sources) => fs.writeFileSync(path.join(repo, "recs", name), JSON.stringify({ format: "untangle-code-trace", version: 2, language: "python",
+      service: "rules", root, command: ["app.py"], trace: "e".repeat(32), span: "s9", parentSpan: null, request: null, startedAt: Date.now(), duration: 2, hops: [], stepsTruncated: false,
+      sources: { [file]: sources }, calls: [{ id: 1, parent: null, module: "api", name: "checkout", qualname: "checkout", file, line: 12, args: [], start: 0, end: 1 }],
+      steps: [{ c: 1, l: 13, v: { items: "[2]" } }, { c: 1, l: 14 }] }));
+    const shown = () => page.$$eval("#src .ln:not(.out)", (els) => els.map((e) => +e.dataset.l));
+    const skips = () => page.$$eval("#src .skip:not(.out)", (els) => els.map((e) => e.textContent));
+    // /app in a container, not mounted: the same file further down the folder (not the copy that differs)
+    rec("found.json", "/app", "src/rules_service/api.py", { ...keep(7, 8, 12, 13, 14) });
+    await page.goto(L + "/debug?file=recs/found.json&view=panel"); await page.waitForSelector("#src .ln.now");
+    assert.equal(await page.textContent("#file"), "src/rules_service/api.py");
+    assert.deepEqual(await shown(), [12, 13, 14, 15]);
+    assert.equal(await page.textContent("#src .fold.top"), "⋯ 11 lines above · show the whole file");
+    // not in the folder: each function as recorded, focused the same, the lines it doesn't have one row each
+    rec("gone.json", "/srv/x", "src/gone/api.py", keep(2, 3, 5, 6, 7, 8, 9, 12, 13, 14, 15));
+    await page.goto(L + "/debug?file=recs/gone.json&view=panel"); await page.waitForSelector("#src .ln.now");
+    assert.equal(await page.textContent("#file"), "src/gone/api.py (as recorded: the file isn't in this folder)");
+    assert.deepEqual(await shown(), [12, 13, 14, 15]);
+    assert.deepEqual(await skips(), []);
+    assert.equal(await page.textContent("#src .fold.top"), "⋯ 7 lines above · show all that was recorded");
+    assert.equal(await page.isHidden("#src .fold.bot"), true);
+    await page.keyboard.press("f");
+    assert.deepEqual(await shown(), [2, 3, 5, 6, 7, 8, 9, 12, 13, 14, 15]);
+    assert.deepEqual(await skips(), ["⋯ line 1 not in the recording", "⋯ line 4 not in the recording", "⋯ lines 10–11 not in the recording"]);
+    await page.keyboard.press("f");
+    // the file here has changed since: the recording's copy, not lines out of place
+    rec("changed.json", path.join(repo, "shop"), "app.py", { ...keep(12, 13, 14, 15), 13: "    cart = Cart(items, coupon)" });
+    await page.goto(L + "/debug?file=recs/changed.json&view=panel"); await page.waitForSelector("#src .ln.now");
+    assert.equal(await page.textContent("#file"), "app.py (as recorded: the file here has changed since)");
+    assert.equal(await page.textContent('#src .ln[data-l="13"] code'), "    cart = Cart(items, coupon)");
+    assert.deepEqual(await page.$$eval("#src .skip", (els) => els.map((e) => e.textContent)), ["⋯ lines 1–11 not in the recording"]);
+  });
   step("no script errors and no requests to other sites", async () => {
     assert.deepEqual(errors, [], `script errors: ${JSON.stringify(errors)}`);
     assert.deepEqual([...new Set(foreign)], [], `requests to other sites: ${JSON.stringify([...new Set(foreign)])}`);

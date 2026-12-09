@@ -12,7 +12,7 @@ import { fileURLToPath } from "node:url";
 import { createRequire } from "node:module";
 import { detectKind } from "./app.js";
 import { findMermaidBlocks, replaceBlock, blockHash, withPlaceholders } from "./markdown.js";
-import { listHits, listMethods, methodCalls, writeDiagram, loadRecordings } from "./runs.js";
+import { listHits, listMethods, methodCalls, writeDiagram, loadRecordings, withRoot } from "./runs.js";
 // On Windows the native one, which also turns 8.3 short names (C:\Users\RUNNER~1) into the long ones, as Python's
 // os.path.realpath does: recordings hold those, and are compared with the folders here.
 const realpath = process.platform === "win32" ? fs.realpathSync.native : fs.realpathSync;
@@ -264,14 +264,14 @@ export function createLocalApp({ root, runs, services = null }) {
     if (req.query.trace) {
       const trace = String(req.query.trace);
       if (!/^[0-9a-f]{32}$/.test(trace)) fail(400, "Which request?");
-      docs = loadRecordings(runs).filter((d) => d.trace === trace).sort((a, b) => (a.startedAt || 0) - (b.startedAt || 0));
+      docs = loadRecordings(runs, root).filter((d) => d.trace === trace).sort((a, b) => (a.startedAt || 0) - (b.startedAt || 0));
       if (!docs.length) fail(404, "That request isn't in the recordings any more.");
     } else {
       const full = resolveFile(String(req.query.file || ""), { json: true });
       let d = null;
       try { d = JSON.parse(readText(full).text); } catch { /* not JSON */ }
       if (!d || d.format !== "untangle-code-trace") fail(400, "That file isn't a recording made by untangled run.");
-      docs = [d];
+      docs = [withRoot(root, d)];
     }
     const base = (d) => {
       if (!d.root) return "";

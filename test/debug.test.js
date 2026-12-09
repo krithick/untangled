@@ -27,6 +27,8 @@ test("--lines records every line of your functions, with the variables that chan
   const of = (name) => doc.steps.filter((s) => calls.get(s.c).qualname === name);
   assert.equal(doc.stepsTruncated, false);
   assert.match(doc.sources["shop.py"]["62"], /^\s+for name, qty in cart\.items:$/, "the source of each line that ran, indentation kept");
+  assert.equal(doc.sources["shop.py"]["79"], '        raise CardDeclined("gave up")', "each function that ran is kept whole, so it can be read without the file");
+  assert.ok(!doc.steps.some((s) => s.l === 79), "a line kept that never ran");
   // Inventory.reserve: called three times; the stock goes down, and biscuits raise
   const reserve = of("Inventory.reserve");
   assert.deepEqual(reserve.filter((s) => s.v && s.v["self.stock"]).map((s) => s.v["self.stock"]), [
