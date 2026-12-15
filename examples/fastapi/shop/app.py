@@ -40,6 +40,11 @@ async def checkout(amount: int = 100, cart: list = Depends(get_cart)):
     return {"stock": stock, "total": total, "payment": payment}
 
 
+@app.get("/menu")
+def menu():  # a sync endpoint: FastAPI runs it in a thread pool
+    return {"items": ["tea", "milk"]}
+
+
 @app.get("/health")
-def health():  # a sync endpoint: FastAPI runs it in a thread pool
+def health():  # health checks aren't recorded (UNTANGLE_RECORD_HEALTH=1 records them)
     return {"ok": True}

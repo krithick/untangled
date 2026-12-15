@@ -58,6 +58,8 @@ What is skipped, on purpose:
 Only the standard library is used, so it works on any Python 3.8 or newer. The output format is described in
 docs/ARCHITECTURE.md ("Recorded Python runs"). """
 import argparse
+import atexit
+import collections
 import contextvars
 import dis
 import functools
@@ -112,27 +114,54 @@ class _Secret:
 SECRET = _Secret()
 
 
-def _fingerprint(x, depth=2):
-    """What an object's repr is made of, cheaply: the identity of each attribute's value (and the length of a
-    list, dict or set among them, and one level deeper for an object), or None when it can't be told (no
-    __dict__, or a large one). The same fingerprint for the same object means its repr hasn't changed."""
-    if not type(x).__dictoffset__:  # no __dict__ (checked first: an exception for each would cost more than the repr)
-        return None
-    try:
-        d = object.__getattribute__(x, "__dict__")
-    except Exception:
-        return None
-    if type(d) is not dict or len(d) > 40:
-        return None
+_DICTS = (dict,)
+_SEQS = (list, tuple, set, frozenset, collections.deque)
+
+
+def _fingerprint(x, budget=48):
+    """What the text of x is made of, as identities: the same fingerprint means the same text. It follows the
+    text: the insides of containers 3 levels down (maxlevel), 10 items of each list, dict or set and their
+    lengths (maxlist, maxdict), an object's attributes (its __dict__), in the order the text shows them, and
+    stops after budget values, about what the 300 characters of a variable's text show. A value that can't change (str, int...) by its identity. None when x can't be looked
+    into (no __dict__, or a large one): its text is made each time. Inside one, such an object counts by
+    identity alone; a change to its insides goes unseen."""
     out = []
-    for v in list(d.values()):
+    stack = [(x, 1)]
+    pop, add = stack.pop, out.append
+    while stack:
+        budget -= 1
+        if budget < 0:
+            break
+        v, level = pop()
         t = type(v)
-        if t in _CONTAINERS:
-            out.append((id(v), len(v)))
-        elif depth > 1 and t.__dictoffset__ and t not in _IMMUTABLE:
-            out.append((id(v), _fingerprint(v, depth - 1)))
+        if t in _IMMUTABLE:
+            add(id(v))
+        elif t is dict or (t not in _SEQS and isinstance(v, _DICTS)):
+            add((id(v), len(v)))
+            if level <= 3:  # as reprlib with maxlevel 3: what a container 3 down holds still shows
+                pairs = list(itertools.islice(v.items(), 10))
+                for k, _ in pairs:
+                    add(id(k))
+                stack.extend((item, level + 1) for _, item in reversed(pairs))  # popped in the order the text shows them
+        elif t in _SEQS or isinstance(v, _SEQS):
+            add((id(v), len(v)))
+            if level <= 3:  # as reprlib with maxlevel 3: what a container 3 down holds still shows
+                stack.extend((item, level + 1) for item in reversed(list(itertools.islice(v, 10))))
         else:
-            out.append(id(v))
+            d = None
+            if t.__dictoffset__:  # (checked first: an exception for each object without one would cost more)
+                try:
+                    d = object.__getattribute__(v, "__dict__")
+                except Exception:
+                    d = None
+            if type(d) is not dict or len(d) > 40:
+                if level == 1:
+                    return None
+                add(id(v))
+                continue
+            add((t, id(v), len(d)))
+            if level <= 3:  # as reprlib with maxlevel 3: what a container 3 down holds still shows
+                stack.extend((item, level + 1) for item in reversed(list(itertools.islice(d.values(), 20))))
     return tuple(out)
 
 
@@ -171,25 +200,14 @@ def _quick_fields(x):
     return None
 
 
-_CONTAINERS = (list, dict, set)
 _IMMUTABLE = frozenset((str, int, float, bool, bytes, type(None), complex))
-
-
-def _value_fingerprint(v):
-    """_fingerprint for the value a variable holds, kept cheap since it's taken at every line: a list, dict, set or
-    tuple by its length and which items it holds first (those it shows), an object by its attributes. A change
-    deeper inside (an attribute of an item in a list) shows when that object is itself a variable, or the list
-    changes otherwise."""
-    t = type(v)
-    if t in _CONTAINERS or t is tuple:
-        return (len(v), tuple(map(id, itertools.islice(v, 11))), tuple(map(id, itertools.islice(v.values(), 11))) if t is dict else ())
-    return _fingerprint(v, 1)
+_BY_VALUE = frozenset((str, int, bool, bytes, type(None)))  # equal values have the same text (not float: -0.0 == 0.0)
 
 
 class SafeRepr(reprlib.Repr):
     """reprlib with dict values under secret-looking keys hidden, the same in text that holds JSON or a form
     ('{"token": "..."}', "password=..."), and WSGI environ dicts (which hold the server's environment variables)
-    never shown. The text of an object whose attributes haven't changed (_fingerprint), and of a long string, is
+    never shown. The text of an object whose insides haven't changed (_fingerprint), and of a long string, is
     remembered: the debugger takes every variable at every line, and a loop filling a list of pydantic models
     would otherwise repr each model again at each line. memo holds the objects (so their ids aren't reused); the
     recorder empties it when a request ends."""
@@ -234,6 +252,7 @@ class SafeRepr(reprlib.Repr):
         pydantic and Strawberry types: "User(name='bob', password='<hidden>')"), before it is cut short."""
         fp = _fingerprint(x)
         if fp is not None:
+            fp = (level, fp)  # deeper inside a value, fewer of its own insides are shown
             hit = self._remembered(x, fp)
             if hit is not None:
                 return hit
@@ -335,6 +354,17 @@ def now_ms():
     return round(time.time() * 1000, 3)
 
 
+def _int_env(name, default):
+    try:
+        return max(0, int(os.environ.get(name, "").strip() or default))
+    except ValueError:
+        return default
+
+
+# --lines: how many times a line's variables are taken in one request (in one call, or across calls of a function
+# called in a loop). Later runs are steps without them: taking them costs about ten times the step, and a permission
+# check looping over grants runs thousands of lines. 0: always.
+VARS_PER_LINE = _int_env("UNTANGLE_VARS_PER_LINE", 50)
 MAX_FN_LINES = 400  # --lines: of each function that ran, the source kept in the recording (the file may not be where it is viewed)
 
 
@@ -358,6 +388,8 @@ class Request:
         self.steps = []                   # --lines: {c: call id, l: line, v?: changed variables, x?: raised, r?/p?: returned or paused}
         self.sources = {}                 # --lines: file -> {line: its text}: each function that ran, whole (see Recorder.fn_lines)
         self.fns = {}                     # --lines: id(code) -> code, for the functions whose source is in sources already
+        self.hits = {}                    # --lines: id(code) -> {line: times it ran} (Recorder.vars_per_line; the code is in fns)
+        self.var_memo = {}                # --lines: (id(code), variable) -> (fingerprint, text) (Recorder.variables)
         self.steps_truncated = False
         self.bodies = None                # asgi: [request body tap, response body tap]
         self.headers = None               # asgi: [request headers, response headers], as [[name, value], ...]
@@ -467,10 +499,15 @@ class Recorder:
         self.max_calls = max_calls
         self.lines = lines
         self.max_steps = max_steps
+        self.vars_per_line = VARS_PER_LINE  # with --lines: take a line's variables this many times a request (0: always)
         self.fn_cache = {}  # id(code) -> (code, its lines [(line, text)]): the debugger shows the whole function even without the file
         # id(code) of the ASGI servers' receive and send -> (that code, "receive" or "send"); WSGI's start_response and write.
         # By id: hashing a code object hashes its bytecode and constants every time, and this is looked up on every call.
         self.asgi_codes = {}
+        # id(code) -> code of library code (outside root) that is never the start of a request nor one of the codes
+        # above: Python calls the trace function for each of its calls, and it can return at once. The code is kept,
+        # so its id isn't reused for code of yours compiled later.
+        self.lib_codes = {}
         self.wsgi_writers = {}  # id(the object a WSGI server's write belongs to) -> (that object, its request)
         self.c_streams = {}     # thread id -> the WSGI request whose streamed body a server in C (uWSGI) is sending
         self.main_file = os.path.realpath(main_file) if main_file else None
@@ -588,6 +625,13 @@ class Recorder:
         return self.local
 
     @staticmethod
+    def could_be_entry(code):
+        """Could a call of this code start a request (entry)? Decided from the code alone, as entry first does."""
+        names = code.co_varnames[:code.co_argcount]
+        return ("scope" in names and "receive" in names and "send" in names) or \
+            ("start_response" in names and ("environ" in names or "env" in names)) or code.co_name == "handle_one_request"
+
+    @staticmethod
     def entry(frame, code):
         """Is this frame the start of an HTTP request? Returns a Request, or None."""
         names = code.co_varnames[:code.co_argcount]
@@ -649,6 +693,7 @@ class Recorder:
                     code = wrapper.__code__
                 if code is not None:
                     self.asgi_codes.setdefault(id(code), (code, name))
+                    self.lib_codes.pop(id(code), None)
         except Exception:
             pass
 
@@ -671,6 +716,7 @@ class Recorder:
             code = getattr(getattr(fn, "__func__", fn), "__code__", None)
             if code is not None:
                 self.asgi_codes.setdefault(id(code), (code, "start_response"))
+                self.lib_codes.pop(id(code), None)
             elif code is None and callable(fn) and not getattr(fn, "_untangle_wrapped", False):
                 set_local(frame, "start_response", self.c_start_response(req, fn))  # a server in C (uWSGI): nothing to trace
         except Exception:
@@ -805,6 +851,7 @@ class Recorder:
             if code is None or owner is None or code.co_argcount < 1:
                 return
             self.asgi_codes.setdefault(id(code), (code, "wsgi_write"))
+            self.lib_codes.pop(id(code), None)
             self.wsgi_writers[id(owner)] = (owner, req)
         except Exception:
             pass
@@ -932,6 +979,8 @@ class Recorder:
             req = self.c_streams.get(threading.get_ident())
             if req is not None:
                 return self.c_stream_frame(req, frame, self._tracer(frame, event, arg))
+        if id(frame.f_code) in self.lib_codes:
+            return None  # most calls in a request are into libraries (pydantic, starlette, httpx): nothing to do
         return self._tracer(frame, event, arg)
 
     def _tracer(self, frame, event, arg):
@@ -979,6 +1028,8 @@ class Recorder:
                     return self.wsgi_started(frame)
                 return self.wsgi_write(frame) if which == "wsgi_write" else self.asgi_message(frame, which)
         if not self.inside(code.co_filename):
+            if not self.could_be_entry(code) and len(self.lib_codes) < 200000:
+                self.lib_codes[id(code)] = code
             return None
         req = self.current()
         if req is None or req.done:  # --requests: code outside a request isn't recorded
@@ -1054,30 +1105,43 @@ class Recorder:
         return rec
 
     # ---- lines (--lines) ----
-    def variables(self, frame, seen=None):
-        """The frame's local variables as text (and self's attributes as "self.name"); secrets hidden. seen
-        (name -> (value, fingerprint, text), kept per call) gives the text of a value that is the same object as
-        at the call's previous line and hasn't changed (_value_fingerprint), without its repr again."""
-        module = frame.f_code.co_name == "<module>"
+    def variables(self, frame, memo=None):
+        """The frame's local variables as text (and self's attributes as "self.name"); secrets hidden. memo
+        ((id(code), name) -> (fingerprint, text), kept for the request) gives the text of a value that is the
+        same as the last time this function's variable of that name was taken, at this call's previous line or
+        in an earlier call (a function called in a loop), without making it again: a str or int that is equal,
+        anything else that is the same object with the same insides (_fingerprint)."""
+        code = frame.f_code
+        module = code.co_name == "<module>"
         out = {}
         try:
             items = list(frame.f_locals.items())
         except Exception:
             return out
+        cid = id(code)
 
         def text(name, value):
             if SECRET.search(name.rpartition(".")[2]):
                 return "<hidden>"
-            if seen is None:
+            if memo is None:
                 return var_text(value)
-            plain = type(value) in _IMMUTABLE
-            fp = None if plain else _value_fingerprint(value)
-            hit = seen.get(name)
-            if hit is not None and hit[0] is value and (plain or (fp is not None and fp == hit[1])):
-                return hit[2]
-            t = var_text(value)
-            seen[name] = (value, fp, t)
-            return t
+            t = type(value)
+            if t in _BY_VALUE:
+                fp = (t, value) if (t is not str and t is not bytes) or len(value) <= 1000 else None
+            elif t in _IMMUTABLE:
+                fp = None
+            else:
+                f = _fingerprint(value)
+                fp = (t, id(value), f) if f is not None else None
+            if fp is None:
+                return var_text(value)
+            key = (cid, name)
+            hit = memo.get(key)
+            if hit is not None and hit[0] == fp:
+                return hit[1]
+            out_text = var_text(value)
+            memo[key] = (fp, out_text)
+            return out_text
 
         for name, value in items:
             if name.startswith("__") or not name.isidentifier() or (module and (isinstance(value, (types.ModuleType, type)) or callable(value))):
@@ -1105,10 +1169,23 @@ class Recorder:
             return
         line = frame.f_lineno
         s = {"c": m["id"], "l": line}
-        seen = m.get("_seen")
-        if seen is None:
-            seen = m["_seen"] = {}
-        now = self.variables(frame, seen)  # what the previous line changed (at a return: what the last line did)
+        code = frame.f_code
+        if self.vars_per_line:
+            hits = req.hits.get(id(code))
+            if hits is None:
+                hits = req.hits[id(code)] = {}
+            hits[line] = n = hits.get(line, 0) + 1
+            if n > self.vars_per_line:
+                # A loop: this line has run vars_per_line times in this request already (in one call, or in a
+                # function called that often). The step is kept (stepping still goes through every turn) but without
+                # taking the variables again, which costs ten times more than the step. They're taken again at the
+                # first line that isn't one of these (after the loop), as what changed since they last were.
+                s["q"] = 1
+                if kind is not None:
+                    s[kind] = value
+                req.steps.append(s)
+                return
+        now = self.variables(frame, req.var_memo)  # what the previous line changed (at a return: what the last line did)
         prev = m.get("_vars") or {}
         changed = {k: v for k, v in now.items() if prev.get(k, MISSING) != v}
         changed.update({k: None for k in prev if k not in now})  # deleted (del x)
@@ -1119,7 +1196,6 @@ class Recorder:
             s[kind] = value
         req.steps.append(s)
         src = req.sources.setdefault(m["file"], {})
-        code = frame.f_code
         if id(code) not in req.fns:
             req.fns[id(code)] = code
             for n, t in self.fn_lines(code):
@@ -1203,7 +1279,6 @@ class Recorder:
                         self.step(frame, m, "p" if gen else "r", None if m["name"] == "<script>" else var_text(arg))
                 if not gen:
                     m.pop("_raised", None)
-                    m.pop("_seen", None)  # the values it held, to tell what changed
                     self.frames.pop(frame, None)
                     req = self.current()
                     if self.requests and req is not None and m is req.root_rec:
@@ -1240,6 +1315,8 @@ class Recorder:
             r.memo.clear()  # the objects it held, for repr texts, go back to the program
         if req.method is None and not req.calls:
             return  # not a request after all (a connection that sent nothing)
+        if not RECORD_HEALTH and req.method in ("GET", "HEAD") and HEALTH_PATH.match((req.path or "").split("?", 1)[0]):
+            return  # a health check (Docker's, a load balancer's, every few seconds): not worth a recording
         if self.on_request:
             try:
                 self.on_request(req)
@@ -1503,7 +1580,6 @@ class Recorder:
             c.pop("_raised", None)
             c.pop("_parent", None)
             c.pop("_vars", None)
-            c.pop("_seen", None)
             c["start"] = req.since(c["start"])
             c["end"] = req.since(c.get("end", end))
         return {"format": "untangle-code-trace", "version": 2, "language": "python", "python": sys.version.split()[0],
@@ -1513,7 +1589,7 @@ class Recorder:
                 "startedAt": req.wall, "duration": req.since(end), "truncated": req.truncated,
                 "messaging": req.messaging, "hops": req.hops, "calls": req.calls,
                 **({"sqlSkipped": req.sql_skipped} if req.sql_skipped else {}),
-                **({"steps": req.steps, "sources": req.sources, "stepsTruncated": req.steps_truncated} if self.lines else {})}
+                **({"steps": req.steps, "sources": req.sources, "stepsTruncated": req.steps_truncated, "varsPerLine": self.vars_per_line} if self.lines else {})}
 
 
 # Query parameters whose values are hidden, besides secret-looking names: API keys (?key=), signatures, OAuth codes.
@@ -1562,6 +1638,10 @@ _FORM_PAIR = re.compile(r"(?<![\w.-])([\w.-]+)=([^&\s]+)")
 
 # Headers of HTTP calls and requests (UNTANGLE_HEADERS=0 turns them off); values of secret-looking ones are hidden
 # (Authorization, Cookie, Set-Cookie, X-Api-Key...), keeping an Authorization header's scheme ("Bearer <hidden>").
+# Health checks aren't recorded: GET /health, /healthz, /ready, /livez, /ping, /metrics... (also under one prefix,
+# /api/health). UNTANGLE_RECORD_HEALTH=1 records them too.
+HEALTH_PATH = re.compile(r"^(/[\w.-]+)?/(health|healthz|healthcheck|health-check|ready|readyz|readiness|live|livez|liveness|ping|metrics)/?$", re.I)
+RECORD_HEALTH = os.environ.get("UNTANGLE_RECORD_HEALTH", "").strip().lower() in ("1", "true", "yes", "on")
 HEADERS = os.environ.get("UNTANGLE_HEADERS", "1").strip().lower() not in ("0", "false", "no", "off")
 MAX_HEADERS, MAX_HEADER_VALUE = 60, 300
 _AUTH_SCHEME = re.compile(r"^([A-Za-z][\w-]*)\s+\S")
@@ -6459,14 +6539,101 @@ def install_grpc_hooks(rec):
     when_imported("grpc", grpc_hooks)
 
 
-def write_json(path, doc):
+def json_text(doc):
     # json.dumps without indent runs in C; json.dump with indent=1 was the pure-Python encoder, which took longer
     # than the request it recorded (0.6 s for a thousand calls)
-    text = json.dumps(doc, ensure_ascii=False, separators=(",", ":"))
-    tmp = "%s.%d.tmp" % (path, os.getpid())
+    return json.dumps(doc, ensure_ascii=False, separators=(",", ":"))
+
+
+def write_text(path, text):
+    tmp = "%s.%d.%d.tmp" % (path, os.getpid(), threading.get_ident())
     with open(tmp, "w", encoding="utf-8") as f:
         f.write(text)
     os.replace(tmp, path)
+
+
+def write_json(path, doc):
+    write_text(path, json_text(doc))
+
+
+def green_threads():
+    """Has gevent or eventlet replaced threading with green threads (gunicorn's gevent and eventlet workers)? Then a
+    thread of our own is a greenlet, and a lock made before they did (at fork) a real one, which would block them all."""
+    try:
+        g = sys.modules.get("gevent.monkey")
+        if g is not None and g.is_module_patched("threading"):
+            return True
+        e = sys.modules.get("eventlet.patcher")
+        if e is not None and e.is_monkey_patched("thread"):
+            return True
+    except Exception:
+        pass
+    return False
+
+
+class Writer:
+    """Writes each request's recording in a thread of its own, so the request, and in an asyncio server every other
+    request on its event loop, doesn't wait for the file: the recordings folder of `untangled up` with Docker is
+    bind-mounted from the host, and on Docker Desktop (Windows, macOS) writing there is slow. The JSON is made
+    before it's queued, so nothing changes under it. What's queued is written before the program exits (atexit);
+    in a multiprocessing child, which ends with os._exit and runs no atexit, it's written at once."""
+
+    def __init__(self):
+        self._reset()
+        if hasattr(os, "register_at_fork"):
+            os.register_at_fork(after_in_child=self._reset)  # the parent's queue is the parent's to write
+        atexit.register(self.flush)
+
+    def _reset(self):
+        self.lock = threading.Condition()
+        self.queue = collections.deque()
+        self.thread = None
+        self.writing = False
+
+    def put(self, path, doc):
+        text = json_text(doc)
+        mp = sys.modules.get("multiprocessing")
+        try:
+            child = mp is not None and mp.parent_process() is not None
+        except Exception:
+            child = False
+        if child or green_threads():
+            return write_text(path, text)
+        with self.lock:
+            if self.thread is None or not self.thread.is_alive():
+                self.thread = threading.Thread(target=self._run, name="untangled-writer", daemon=True)
+                self.thread.start()
+            self.queue.append((path, text))
+            self.lock.notify_all()
+
+    def _run(self):
+        sys.settrace(None)  # its own frames aren't the program's
+        while True:
+            with self.lock:
+                while not self.queue:
+                    self.lock.wait()
+                path, text = self.queue.popleft()
+                self.writing = True
+            try:
+                write_text(path, text)
+            except Exception:
+                traceback.print_exc()
+            finally:
+                with self.lock:
+                    self.writing = False
+                    self.lock.notify_all()
+
+    def flush(self, timeout=15):
+        deadline = time.monotonic() + timeout
+        with self.lock:
+            while (self.queue or self.writing) and self.thread is not None and self.thread.is_alive():
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    break
+                self.lock.wait(left)
+
+
+WRITER = Writer()
 
 
 # ---- untangled attach: recording a program that is already running (Python 3.14+, sys.remote_exec) ----
@@ -6496,11 +6663,13 @@ def start_attached(o):
 
         def save(req):
             doc = rec.to_doc(req, command)
-            write_json(os.path.join(runs, "%s-%s-%s.json" % (doc["trace"], re.sub(r"[^\w.-]+", "-", service), req.span)), doc)
+            WRITER.put(os.path.join(runs, "%s-%s-%s.json" % (doc["trace"], re.sub(r"[^\w.-]+", "-", service), req.span)), doc)
             if o.get("log"):
                 sys.stderr.write("untangled: recorded %s %s (%d calls)\n" % (req.method or "?", req.path or "", len(req.calls)))
 
         rec = Recorder(root, o.get("max_calls") or 3000, None, service, True, save, bool(o.get("lines")), o.get("max_steps") or 20000)
+        if o.get("vars_per_line") is not None:
+            rec.vars_per_line = o["vars_per_line"]
         rec.host_root = o.get("host_root")
         rec.set_entries(o.get("entries"))
         install_http_hooks(rec)
@@ -6520,6 +6689,7 @@ def start_attached(o):
         install_db_driver_hooks(rec)
         follow_spawned({"runs": os.path.abspath(runs), "service": service, "root": os.path.abspath(root), "host_root": o.get("host_root"),
                         "lines": o.get("lines"), "max_steps": o.get("max_steps"), "max_calls": o.get("max_calls"), "log": o.get("log"), "command": command,
+                        "vars_per_line": rec.vars_per_line,
                         "entries": o.get("entries")})
         threading.settrace(rec.tracer)              # threads started from now on
         if hasattr(threading, "settrace_all_threads"):
@@ -6704,6 +6874,7 @@ def stop_attached(o):
     threading.settrace_all_threads(None)
     rec.frames.clear()
     ATTACHED = None
+    WRITER.flush(10)  # the recordings it still had to write are on disk before `untangled attach` copies them out
     _ack(o.get("ack"), "detached")
 
 
@@ -6720,6 +6891,7 @@ def attach_command(argv):
     p.add_argument("--children", action="store_true", help="also the program's child processes running Python (gunicorn, Celery workers)")
     p.add_argument("--lines", action="store_true")
     p.add_argument("--max-steps", type=int, default=20000)
+    p.add_argument("--vars-per-line", type=int)
     p.add_argument("--max-calls", type=int, default=3000)
     p.add_argument("--wait", type=float, default=20, help="how long to wait for the program to confirm")
     opts = p.parse_args(argv[1:])
@@ -6865,7 +7037,7 @@ def run_uwsgi(opts):
         return 1
     root = os.path.abspath(opts.root)
     o = {"runs": os.path.abspath(opts.runs), "service": opts.service, "root": root, "host_root": opts.host_root, "lines": opts.lines,
-         "max_steps": opts.max_steps, "max_calls": opts.max_calls, "log": True}
+         "max_steps": opts.max_steps, "max_calls": opts.max_calls, "vars_per_line": VARS_PER_LINE, "log": True}
     tmp = tempfile.mkdtemp(prefix="untangled-uwsgi-")
     with open(os.path.join(tmp, "untangled_uwsgi.py"), "w") as f:
         f.write("import importlib.util, sys\n"
@@ -6894,7 +7066,8 @@ def attach_one(what, pid, opts):
         except OSError:
             pass
         o.update(runs=runs, service=opts.service, root=os.path.abspath(opts.root) if opts.root else None, host_root=opts.host_root,
-                 lines=opts.lines, max_steps=opts.max_steps, max_calls=opts.max_calls)
+                 lines=opts.lines, max_steps=opts.max_steps, max_calls=opts.max_calls,
+                 vars_per_line=VARS_PER_LINE if opts.vars_per_line is None else max(0, opts.vars_per_line))
         call = "start_attached"
     else:
         call = "stop_attached"
@@ -6969,6 +7142,8 @@ def main(argv):
     p.add_argument("--max-calls", type=int, default=3000, help="stop recording after this many calls (per request with --requests)")
     p.add_argument("--lines", action="store_true", help="also record every line your functions run, with their local variables (for the debugger)")
     p.add_argument("--max-steps", type=int, default=20000, help="with --lines: stop recording lines after this many (per request with --requests)")
+    p.add_argument("--vars-per-line", type=int, help="with --lines: take a line's variables at most this many times a request; "
+                                                      "a loop's later turns are steps without them (default 50, or UNTANGLE_VARS_PER_LINE; 0: always)")
     p.add_argument("--entry", action="append", default=[], metavar="MODULE:FUNCTION",
                    help="with --requests: record each call of this function (outside a request) on its own, like a request: "
                         "a job a loop runs, a handler of your own. module:function, module:Class.method, or the name alone. Repeatable")
@@ -6978,7 +7153,7 @@ def main(argv):
     # Everything after "-m module" belongs to that module (celery -A tasks worker...), as with python -m.
     own, passthrough = list(argv), None
     for i, a in enumerate(argv):
-        if i > 0 and argv[i - 1] in ("--out", "--runs", "--service", "--root", "--max-calls", "--host-root", "--max-steps", "--entry"):
+        if i > 0 and argv[i - 1] in ("--out", "--runs", "--service", "--root", "--max-calls", "--host-root", "--max-steps", "--vars-per-line", "--entry"):
             continue
         if a == "-m" and i + 1 < len(argv):
             own, passthrough = argv[:i + 2], argv[i + 2:]
@@ -6988,6 +7163,10 @@ def main(argv):
     opts = p.parse_args(own)
     if passthrough is not None:
         opts.target, opts.args = None, passthrough
+    if opts.vars_per_line is not None:
+        global VARS_PER_LINE
+        VARS_PER_LINE = max(0, opts.vars_per_line)
+        os.environ["UNTANGLE_VARS_PER_LINE"] = str(VARS_PER_LINE)  # the processes it starts (workers, a reloader's server)
     if not opts.module and not opts.target:
         p.error("give a script to run, or -m module")
     if not opts.module and is_uwsgi(opts.target) and not opts.requests:
@@ -7030,7 +7209,7 @@ def main(argv):
     def save_request(req):
         doc = rec.to_doc(req, command)
         path = os.path.join(opts.runs, "%s-%s-%s.json" % (doc["trace"], re.sub(r"[^\w.-]+", "-", service), req.span))
-        write_json(path, doc)
+        WRITER.put(path, doc)
         count[0] += 1
         sys.stderr.write("untangled: recorded %s %s (%d calls)\n" % (req.method or "?", req.path or "", len(req.calls)))
 

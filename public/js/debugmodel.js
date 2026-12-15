@@ -142,16 +142,23 @@ export function stackAt(m, i) {
 }
 
 /* The variables of one call as they are at step i: { vars: {name: text}, changed: Set of names changed by the
-   step before (only for the step's own call) }. */
+   step before (only for the step's own call), stale }. stale, when the call's latest step is a turn of a loop the
+   recorder took no variables at (q: its line had run varsPerLine times in the request), is { since: the step they
+   were last taken at, line: the line that ran too often }: vars are as they were then. */
 export function variablesAt(m, i, callId) {
   const vars = {}, idx = m.byCall.get(callId) || [];
+  let last = -1, full = -1;
   for (const j of idx) {
     if (j > i) break;
+    last = j;
+    if (m.steps[j].q) continue;
+    full = j;
     for (const [k, v] of Object.entries(m.steps[j].v || {})) { if (v === null) delete vars[k]; else vars[k] = v; }
   }
   const s = m.steps[i];
   const changed = new Set(s && s.c === callId ? Object.keys(s.v || {}).filter((k) => s.v[k] !== null) : []);
-  return { vars, changed };
+  const stale = last >= 0 && m.steps[last].q ? { since: full, line: m.steps[last].l } : null;
+  return { vars, changed, stale };
 }
 
 /* What the step is, besides a line: { kind: "raise" | "leave" | "return" | "pause" | null, text }. */

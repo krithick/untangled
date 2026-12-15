@@ -161,12 +161,15 @@ function draw() {
     : ev.kind === "pause" ? `<div class="event">paused (await or yield)${ev.text && ev.text !== "None" ? `: ${esc(ev.text)}` : ""}</div>` : "";
   $("now").innerHTML = `<div class="fn">${esc(D.callText(f.call))}</div><div class="sub">${esc(f.call.file)}, line ${f.line ?? "?"}${frame ? " · a caller of the current step" : ""}${m.callsOnly ? (ev.kind ? " · its end" : " · its start") : ""}</div>${frame ? "" : returnedHtml(D.returnedBefore(m, idx)) + evHtml}`;
   // variables of the selected frame
-  const { vars, changed } = D.variablesAt(m, idx, f.call.id);
+  const { vars, changed, stale } = D.variablesAt(m, idx, f.call.id);
   const names = Object.keys(vars).sort((a, b) => (a === "self" ? -1 : b === "self" ? 1 : 0) || (a.startsWith("self.") - b.startsWith("self.")) || 0);
   const ordered = [...names.filter((n) => n === "self"), ...names.filter((n) => n.startsWith("self.")), ...names.filter((n) => n !== "self" && !n.startsWith("self."))];
   $("vars-of").textContent = f.call.qualname || f.call.name;
   $("vars").innerHTML = ordered.length ? ordered.map((k) => `<li class="${k.startsWith("self.") ? "self " : ""}${changed.has(k) ? "changed" : ""}"><span class="k">${esc(k.startsWith("self.") ? "." + k.slice(5) : k)}</span><span class="v">${esc(vars[k])}</span></li>`).join("")
     : `<li><span class="none">${m.callsOnly ? "No variables recorded (calls only)." : "No variables yet."}</span></li>`;
+  $("vars").classList.toggle("stale", !!stale);
+  if (stale) $("vars").insertAdjacentHTML("afterbegin", `<li class="note">Line ${stale.line} ran more than ${esc(String(cur.doc.varsPerLine || 50))} times in this request (a loop, or a function called in one), so its later runs were recorded without variables. ${stale.since >= 0 ? `These are from step ${stale.since + 1}. <button class="link" data-goto="${stale.since}">Go there</button>` : ""}<br><small>Record more turns: <code>--vars-per-line 500</code> (0: every turn)</small></li>`);
+  $("vars").querySelectorAll("[data-goto]").forEach((b) => (b.onclick = () => go(+b.dataset.goto)));
   // call stack
   $("stack").innerHTML = stack.map((x, n) => `<li><button data-n="${n}" class="${n === frame ? "on" : ""}"><span class="m">${esc(x.call.qualname || x.call.name)}</span><small>${esc(x.call.file)}:${x.line ?? "?"}</small></button></li>`).join("");
   $("stack").querySelectorAll("button").forEach((b) => (b.onclick = () => { frame = +b.dataset.n; draw(); }));

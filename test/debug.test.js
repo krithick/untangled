@@ -59,6 +59,48 @@ test("--lines still sees a change inside a value it remembered: an attribute set
   assert.deepEqual(vs.filter((v) => "items" in v).map((v) => v.items), ["[1, 2]", "[9, 2]", "[9, 2, 3]"]);
 });
 
+test("--lines sees a change deep inside a value, made through another variable, in a function called again", { skip: !python && "python3 isn't installed" }, () => {
+  const dir = tmp("deep"), out = path.join(dir, "run.json");
+  fs.writeFileSync(path.join(dir, "app.py"), [
+    "def grant(nodes, node, cap):", "    here = nodes.setdefault(node, {})", "    here[cap] = 'all'", "    return len(nodes)", "", "",
+    "def main():", "    nodes = {}", "    grant(nodes, 'n1', 'read')", "    here = nodes['n1']", "    here['read'] = 'own'", "    here['write'] = 'team'",
+    "    grant(nodes, 'n1', 'admin')", "    done = True", "    return nodes", "", "", "main()", ""].join("\n"));
+  const r = spawnSync(py, [tracer, "--out", out, "--lines", "--root", dir, path.join(dir, "app.py")], { encoding: "utf8" });
+  assert.equal(r.status, 0, r.stderr);
+  const doc = JSON.parse(fs.readFileSync(out, "utf8"));
+  const main = doc.calls.find((c) => c.name === "main");
+  const nodesIn = (c) => doc.steps.filter((x) => x.c === c.id && x.v && "nodes" in x.v).map((x) => x.v.nodes);
+  assert.deepEqual(nodesIn(main), ["{}", "{'n1': {'read': 'all'}}", "{'n1': {'read': 'own'}}", "{'n1': {'read': 'own', 'write': 'team'}}",
+    "{'n1': {'admin': 'all', 'read': 'own', 'write': 'team'}}"], "changes to the inner dict, through here or another call, show in nodes");
+  const second = doc.calls.filter((c) => c.name === "grant")[1];
+  assert.equal(nodesIn(second)[0], "{'n1': {'read': 'own', 'write': 'team'}}", "a second call of grant starts from the value as it is then");
+});
+
+test("--lines takes a line's variables at most --vars-per-line times a request; later turns are steps without them", { skip: !python && "python3 isn't installed" }, () => {
+  const dir = tmp("loops"), out = path.join(dir, "run.json");
+  fs.writeFileSync(path.join(dir, "app.py"), [
+    "def double(n):", "    return n * 2", "", "", "def main():", "    total = 0", "    for i in range(30):", "        total += double(i)", "    after = total", "    return after", "", "", "main()", ""].join("\n"));
+  const r = spawnSync(py, [tracer, "--out", out, "--lines", "--vars-per-line", "5", "--root", dir, path.join(dir, "app.py")], { encoding: "utf8" });
+  assert.equal(r.status, 0, r.stderr);
+  const doc = JSON.parse(fs.readFileSync(out, "utf8"));
+  assert.equal(doc.varsPerLine, 5);
+  const main = doc.calls.find((c) => c.name === "main"), doubles = doc.calls.filter((c) => c.name === "double");
+  assert.equal(doubles.length, 30, "every call is still recorded");
+  const loop = doc.steps.filter((x) => x.c === main.id && x.l === 8);
+  assert.equal(loop.length, 30, "every turn is still a step");
+  assert.deepEqual([loop.filter((x) => !x.q).length, loop.filter((x) => x.q && !x.v).length], [5, 25], "variables at the first 5 turns only");
+  assert.equal(doc.steps.filter((x) => x.c === doubles[29].id && !x.q).length, 0, "the 30th call of double: no variables (its lines ran 5 times already)");
+  const after = doc.steps.find((x) => x.c === main.id && x.l === 9);
+  assert.deepEqual([after.q, after.v], [undefined, { total: "870", i: "29" }], "after the loop: everything that changed since they were last taken");
+  // the debugger model: at a turn without variables, the values from when they were last taken, and where
+  const m = D.prepare(doc), i = m.steps.indexOf(loop[20]);
+  const { vars, stale } = D.variablesAt(m, i, main.id);
+  assert.equal(stale.line, 8);
+  assert.equal(m.steps[stale.since].q, undefined);
+  assert.equal(vars.i, m.steps.slice(0, stale.since + 1).filter((x) => x.c === main.id && x.v && "i" in x.v).pop().v.i);
+  assert.equal(D.variablesAt(m, m.steps.indexOf(after), main.id).stale, null);
+});
+
 test("the debugger model steps over, into and out, back, to breakpoints and exceptions, with variables and the call stack", { skip: !python && "python3 isn't installed" }, () => {
   const m = D.prepare(recordShop());
   assert.equal(m.callsOnly, false);

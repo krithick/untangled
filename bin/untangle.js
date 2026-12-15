@@ -76,7 +76,7 @@ const stamp = () => new Date().toISOString().replace(/[-:]/g, "").replace("T", "
 if (args[0] === "debug") {
   // untangled debug <script.py | -m module | recording.json> [args...]: record with every line, then step through it
   const rest = args.slice(1), opts = {};
-  while (rest.length && ["--python", "--port", "--max-steps", "--max-calls", "--no-open"].includes(rest[0])) {
+  while (rest.length && ["--python", "--port", "--max-steps", "--max-calls", "--vars-per-line", "--no-open"].includes(rest[0])) {
     if (rest[0] === "--no-open") { opts.noOpen = true; rest.shift(); } else opts[rest.shift()] = rest.shift();
   }
   if (!rest.length || rest[0] === "--help" || rest[0] === "-h") {
@@ -95,6 +95,8 @@ Examples:
 
   --python /path/to/python   the Python to use (default: python3; a virtualenv's for your project)
   --max-steps 20000          stop recording lines after this many
+  --vars-per-line 50         take a line's variables this many times per call; later turns of a loop are
+                             steps without them (0: every turn, slower)
   --port 4747 / --no-open`);
     process.exit(rest.length ? 0 : 1);
   }
@@ -109,7 +111,8 @@ Examples:
     fs.mkdirSync("untangled-runs", { recursive: true });
     const tracer = TRACER;
     const run = cp.spawnSync(python, [tracer, "--out", file, "--lines", "--root", root,
-      ...(opts["--max-steps"] ? ["--max-steps", opts["--max-steps"]] : []), ...(opts["--max-calls"] ? ["--max-calls", opts["--max-calls"]] : []), ...rest], { stdio: "inherit" });
+      ...(opts["--max-steps"] ? ["--max-steps", opts["--max-steps"]] : []), ...(opts["--max-calls"] ? ["--max-calls", opts["--max-calls"]] : []),
+      ...(opts["--vars-per-line"] ? ["--vars-per-line", opts["--vars-per-line"]] : []), ...rest], { stdio: "inherit" });
     if (run.error) { console.error(run.error.code === "ENOENT" ? `Couldn't find ${python}. Install Python 3.8 or newer, or pass --python /path/to/python.` : run.error.message); process.exit(1); }
     if (!fs.existsSync(file)) { console.error("The program didn't produce a recording (see the output above)."); process.exit(run.status || 1); }
     const d = JSON.parse(fs.readFileSync(file, "utf8"));
@@ -131,7 +134,7 @@ if (args[0] === "attach") {
   const rest = args.slice(1), opts = { pids: [] };
   while (rest.length) {
     const a = rest.shift();
-    if (["--container", "--runs", "--service", "--python", "--port", "--root"].includes(a)) opts[a] = rest.shift();
+    if (["--container", "--runs", "--service", "--python", "--port", "--root", "--vars-per-line"].includes(a)) opts[a] = rest.shift();
     else if (a === "--no-lines" || a === "--no-open" || a === "--no-children" || a === "--help" || a === "-h") opts[a] = true;
     else if (/^\d+$/.test(a)) opts.pids.push(a);
     else { console.error(`Unknown option ${a}. See: untangled attach --help`); process.exit(1); }
@@ -155,6 +158,7 @@ On Windows, a virtualenv's python.exe is a launcher: giving its process id attac
   --root dir             only record code inside this folder (default: the program's working directory)
   --no-children          only that process, not its worker processes (gunicorn, Celery)
   --no-lines             calls only, not every line
+  --vars-per-line 50     take a line's variables this many times per call (later turns of a loop: without)
   --python path          the Python that attaches (default: the program's own)
   --port 4747 / --no-open`);
     process.exit(opts.pids.length || opts["--container"] ? 0 : 1);
@@ -165,7 +169,8 @@ On Windows, a virtualenv's python.exe is a launcher: giving its process id attac
   const runs = path.resolve(opts["--runs"] || "untangled-runs");
   fs.mkdirSync(runs, { recursive: true });
   try { fs.chmodSync(runs, 0o777); } catch { /* the program may not be able to write: it says so */ }
-  const common = [...(opts["--no-lines"] ? [] : ["--lines"]), ...(opts["--no-children"] ? [] : ["--children"]), ...(opts["--service"] ? ["--service", opts["--service"]] : [])];
+  const common = [...(opts["--no-lines"] ? [] : ["--lines"]), ...(opts["--no-children"] ? [] : ["--children"]), ...(opts["--service"] ? ["--service", opts["--service"]] : []),
+    ...(opts["--vars-per-line"] ? ["--vars-per-line", opts["--vars-per-line"]] : [])];
   let attachCmd, detachAll, sync = null, syncNow = null;
   if (opts["--container"]) {
     const sh = (argv) => cp.spawnSync("docker", argv, { encoding: "utf8" });
@@ -239,7 +244,7 @@ if (args[0] === "run") {
     if (rest[0] === "--requests") { opts.requests = true; rest.shift(); }
     else if (rest[0] === "--no-lines") { opts.noLines = true; rest.shift(); }
     else if (rest[0] === "--entry") { rest.shift(); (opts.entries ||= []).push(rest.shift()); }
-    else if (["-o", "--out", "--python", "--max-calls", "--keep-json", "--runs", "--service"].includes(rest[0])) opts[rest.shift()] = rest.shift();
+    else if (["-o", "--out", "--python", "--max-calls", "--keep-json", "--runs", "--service", "--vars-per-line"].includes(rest[0])) opts[rest.shift()] = rest.shift();
     else break;
   }
   if (!rest.length || rest[0] === "--help" || rest[0] === "-h") {
@@ -274,7 +279,8 @@ Examples:
   const python = await pythonFor(opts["--python"]);
   const json = opts["--keep-json"] || path2.join(fs2.mkdtempSync(path2.join(os2.tmpdir(), "untangle-run-")), "run.json");
   const tracer = TRACER;
-  const extra = [...(opts.noLines ? [] : ["--lines"]), ...(opts["--max-calls"] ? ["--max-calls", opts["--max-calls"]] : []), ...(opts["--service"] ? ["--service", opts["--service"]] : [])];
+  const extra = [...(opts.noLines ? [] : ["--lines"]), ...(opts["--max-calls"] ? ["--max-calls", opts["--max-calls"]] : []), ...(opts["--service"] ? ["--service", opts["--service"]] : []),
+    ...(opts["--vars-per-line"] ? ["--vars-per-line", opts["--vars-per-line"]] : [])];
   if (opts.entries && !opts.requests) { console.error("--entry goes with --requests: each call is recorded like a request."); process.exit(1); }
   for (const e of opts.entries || []) extra.push("--entry", e);
   if (opts.requests) {
@@ -354,6 +360,8 @@ To record or skip particular services: { "compose": { "record": ["name"], "skip"
   --only orders,catalog   start just these services (with Compose: record just these; the others still run)
   --compose / --local     use the compose file, or untangled.json's services, when both are there
   --no-lines              record calls only, not every line and its variables (faster, smaller recordings)
+  --vars-per-line 50      take a line's variables this many times per call; later turns of a loop are steps
+                          without them, which keeps loops cheap (0: every turn, much slower in loop-heavy code)
   --dry-run               show what would be started (with Compose: the override file too), and stop`);
     process.exit(0);
   }
@@ -362,6 +370,11 @@ To record or skip particular services: { "compose": { "record": ["name"], "skip"
   const composeFile = take("--compose-file");
   const root = realpath(path.resolve(rest[0] || "."));
   const useCompose = has("--compose") || !!composeFile, useLocal = has("--local"), noLines = has("--no-lines");
+  const varsPerLine = take("--vars-per-line");
+  if (varsPerLine != null) {
+    if (!/^\d+$/.test(varsPerLine)) { console.error("--vars-per-line takes a number (0: every turn of a loop)."); process.exit(1); }
+    process.env.UNTANGLE_VARS_PER_LINE = varsPerLine; // the services inherit it; with Compose it goes into their containers
+  }
   let cfg;
   try { cfg = readConfig(root); } catch (e) { console.error(e.message); process.exit(1); }
   if (cfg && !cfg.services.length && !cfg.compose) { console.error(`${CONFIG} lists no services.`); process.exit(1); }

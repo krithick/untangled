@@ -140,6 +140,7 @@ test("FastAPI: five concurrent checkouts stay separate, each linked to its own p
     const amounts = [101, 202, 303, 404, 505];
     const results = await Promise.all(amounts.map((a) => fetch(`http://127.0.0.1:${shop}/checkout?amount=${a}`, { method: "POST" }).then((r) => r.json())));
     assert.deepEqual(results.map((r) => r.payment.amount), amounts.map((a) => a * 2));
+    assert.deepEqual(await (await fetch(`http://127.0.0.1:${shop}/menu`)).json(), { items: ["tea", "milk"] });
     assert.deepEqual(await (await fetch(`http://127.0.0.1:${shop}/health`)).json(), { ok: true });
   } finally {
     await stopAll(procs);
@@ -174,8 +175,9 @@ test("FastAPI: five concurrent checkouts stay separate, each linked to its own p
     assert.equal(hdr(d.hops[0].responseHeaders, "content-length"), hdr(charge.request.responseHeaders, "content-length"));
     assert.match(hdr(d.hops[0].requestHeaders, "user-agent"), /python-httpx/);
   }
-  const health = docs.find((d) => d.request.path === "/health");
-  assert.deepEqual(health.calls.map((c) => c.qualname), ["health"], "a sync endpoint, run in FastAPI's thread pool, is recorded");
+  const menu = docs.find((d) => d.request.path === "/menu");
+  assert.deepEqual(menu.calls.map((c) => c.qualname), ["menu"], "a sync endpoint, run in FastAPI's thread pool, is recorded");
+  assert.ok(!docs.some((d) => d.request.path === "/health"), "health checks aren't recorded");
   writeStitched(runs);
   const one = fs.readFileSync(path.join(runs, fs.readdirSync(runs).find((f) => /POST-checkout/.test(f) && f.endsWith(".mmd"))), "utf8");
   assert.match(one, /shop__PaymentsClient->>payments: POST \/charge\n\s+payments->>payments__app: charge\(body=Charge\(amount=\d+\)\)\n\s+payments__app->>payments__FraudCheck: score/);

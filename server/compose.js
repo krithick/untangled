@@ -80,6 +80,13 @@ export function dockerfileInfo(svc) {
 
 const asList = (v) => (v == null ? null : Array.isArray(v) ? v.map(String) : splitCommand(String(v)).tokens);
 /** Is this command a Python program? Its first word: python, a .py file, or a known Python server or worker. */
+/** The recorder's settings from Untangle's own environment (UNTANGLE_VARS_PER_LINE=200 untangled up, or --vars-per-line),
+    passed on into each recorded container, which doesn't otherwise see them. */
+const RECORDER_ENV = ["UNTANGLE_VARS_PER_LINE", "UNTANGLE_BODIES", "UNTANGLE_HEADERS", "UNTANGLE_RECORD_HEALTH"];
+function recorderEnv() {
+  return Object.fromEntries(RECORDER_ENV.filter((k) => process.env[k] != null && process.env[k] !== "").map((k) => [k, process.env[k]]));
+}
+
 function looksPython(tokens) {
   if (!tokens || !tokens.length) return false;
   const first = tokens[0], base = first.split("/").pop();
@@ -148,7 +155,7 @@ export function planCompose(config, { runs, images = {}, record = [], skip = [],
     const command = uv ? [...uv.prefix, "python", ...recArgs] // uv run python: the project's environment, as uv would run it
       : python ? [python, ...recArgs]
       : ["sh", "-c", 'exec "$(command -v python || command -v python3)" "$@"', "untangled", ...recArgs];
-    const env = { ...parsed.env, PYTHONUNBUFFERED: "1" };
+    const env = { ...recorderEnv(), ...parsed.env, PYTHONUNBUFFERED: "1" };
     override.services[name] = {
       ...(fold ? { entrypoint: [] } : {}),
       command,
