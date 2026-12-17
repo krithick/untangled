@@ -421,8 +421,8 @@ const ISLANDS = "erDiagram\n" + ["A", "B", "C", "D", "E", "F"].map((p) => `  ${p
     assert.doesNotMatch(await page.textContent("#files"), /untangled-runs|untangled-diagrams/, "recordings and drawn requests don't clutter the file list");
   });
   step("local mode: Debug opens a recorded request in the debugger and steps through it across services", async () => {
-    await page.goto(L + "/runs"); await page.waitForSelector("#list .dbg-link");
-    await Promise.all([page.waitForURL(/\/debug\?trace=c{32}/), page.click("#list .dbg-link")]);
+    await page.goto(L + "/runs"); await page.waitForSelector("#list a.dbg-link");
+    await Promise.all([page.waitForURL(/\/debug\?trace=c{32}/), page.click("#list a.dbg-link")]);
     await page.waitForSelector("#bar:not([hidden])");
     assert.match(await page.textContent("#msg"), /calls only/);
     assert.equal(await page.textContent("#pos"), "step 1 of 4");
