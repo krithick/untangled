@@ -39,6 +39,7 @@ const ISLANDS = "erDiagram\n" + ["A", "B", "C", "D", "E", "F"].map((p) => `  ${p
   const email = `e2e${Date.now()}@example.com`;
 
   /* local mode: a folder of .mmd files, as the `untangled` command serves it */
+  process.env.UNTANGLE_HOME = fs.mkdtempSync(path.join(os.tmpdir(), "untangle-e2e-home-")); // the recordings store, not ~/.untangled
   const { createLocalApp } = await import(pathToFileURL(path.join(root, "server/local.js")));
   const repo = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "untangle-e2e-")));
   fs.mkdirSync(path.join(repo, "docs"));
@@ -412,12 +413,12 @@ const ISLANDS = "erDiagram\n" + ["A", "B", "C", "D", "E", "F"].map((p) => `  ${p
     assert.equal(await page.locator("[data-key]").count(), 3);
     await page.click("text=PaymentsClient.charge"); await page.waitForSelector("li.sub");
     assert.match(await page.textContent("li.sub"), /charge\(amount=240\)\s*returned 'paid' · in POST \/checkout/);
-    await Promise.all([page.waitForURL(/\/f\/untangled-runs\/diagrams\//), page.click("li.sub button")]);
+    await Promise.all([page.waitForURL(/\/f\/untangled-diagrams\//), page.click("li.sub button")]);
     await page.waitForSelector(".node");
     const text = await page.textContent("#world");
     assert.match(text, /orders: PaymentsClient/); assert.match(text, /payments: Charges/);
     await page.goto(L + "/"); await page.waitForSelector("#files li");
-    assert.doesNotMatch(await page.textContent("#files"), /untangled-runs/, "drawn recordings don't clutter the file list");
+    assert.doesNotMatch(await page.textContent("#files"), /untangled-runs|untangled-diagrams/, "recordings and drawn requests don't clutter the file list");
   });
   step("local mode: Debug opens a recorded request in the debugger and steps through it across services", async () => {
     await page.goto(L + "/runs"); await page.waitForSelector("#list .dbg-link");

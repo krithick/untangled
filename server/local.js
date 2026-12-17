@@ -12,7 +12,9 @@ import { fileURLToPath } from "node:url";
 import { createRequire } from "node:module";
 import { detectKind } from "./app.js";
 import { findMermaidBlocks, replaceBlock, blockHash, withPlaceholders } from "./markdown.js";
-import { listHits, listMethods, methodCalls, writeDiagram, loadRecordings, withRoot } from "./runs.js";
+import crypto from "node:crypto";
+import { withRoot, storeMethods, storeMethodCalls, drawHit } from "./runs.js";
+import { RecordingStore, storeDir, projectLimits } from "./store.js";
 // On Windows the native one, which also turns 8.3 short names (C:\Users\RUNNER~1) into the long ones, as Python's
 // os.path.realpath does: recordings hold those, and are compared with the folders here.
 const realpath = process.platform === "win32" ? fs.realpathSync.native : fs.realpathSync;
@@ -80,13 +82,52 @@ export function listDiagramFiles(root, skip = []) {
   return out.sort((a, b) => b.mtime - a.mtime);
 }
 
-/* root: the folder. runs: the recordings folder (default <root>/untangled-runs), browsed on /runs.
-   services: when started by `untangled up`, a function giving the services' status. */
-export function createLocalApp({ root, runs, services = null }) {
-  root = realpath(path.resolve(root));
-  runs = path.resolve(root, runs || "untangled-runs");
+/** The handler of POST /api/ingest: a recorder sending one recording (gzipped JSON) with the token it was given. */
+function ingestHandler(getStore, token) {
+  const expected = Buffer.from(String(token));
+  return [
+    (req, res, next) => { // the token first, so nothing is read from whoever doesn't have it
+      const got = Buffer.from(String(req.get("X-Untangle-Token") || ""));
+      return got.length === expected.length && crypto.timingSafeEqual(got, expected) ? next() : res.status(401).json({ error: "Wrong or missing token." });
+    },
+    express.raw({ type: () => true, limit: "256mb", inflate: false }),
+    (req, res) => {
+      try { const r = getStore().add(req.body); res.json({ ok: true, added: r.added }); }
+      catch (e) { res.status(e.status || 400).json({ error: e.message }); }
+    },
+  ];
+}
+
+/** An app that only takes recordings (POST /api/ingest with the token): what containers reach on Linux, where they
+    can't reach this machine's 127.0.0.1 (untangled up listens for them on the other addresses, for this alone). */
+export function createIngestApp(store, token) {
   const app = express();
   app.disable("x-powered-by");
+  app.post("/api/ingest", ...ingestHandler(() => store, token));
+  app.use((req, res) => res.status(404).json({ error: "Not found." }));
+  return app;
+}
+
+/* root: the folder. services: when started by `untangled up`, a function giving the services' status.
+   store: the recordings store (server/store.js); by default the project's, opened the first time recordings are
+   asked for. token: with one, recorders may send recordings to POST /api/ingest (untangled up, untangled attach).
+   runs: a folder of recordings from before the store (default <root>/untangled-runs, the old place), read into
+   the store, and again as files appear in it (untangled run --requests --runs writes there). */
+export function createLocalApp({ root, runs, services = null, store = null, token = null }) {
+  root = realpath(path.resolve(root));
+  runs = path.resolve(root, runs || "untangled-runs");
+  const diagramsDir = path.join(root, "untangled-diagrams"); // a request drawn to open in the editor ("Open as diagram")
+  let opened = store;
+  const getStore = () => opened || (opened = new RecordingStore(storeDir(root), projectLimits(root)));
+  const sync = () => { const s = getStore(); s.importFolder(s.inbox, { remove: true }); if (runs !== s.inbox) s.importFolder(runs); return s; };
+  if (store || token) { // recorders may write to the inbox when they can't reach this server: it's emptied every second
+    const timer = setInterval(() => { try { const s = getStore(); s.importFolder(s.inbox, { remove: true }); } catch { /* next time */ } }, 1000);
+    timer.unref();
+  }
+  const app = express();
+  app.disable("x-powered-by");
+  app.locals.getStore = getStore;
+  if (token) app.post("/api/ingest", ...ingestHandler(getStore, token)); // before the localhost check: a container calls it by another name
 
   // Only answer requests addressed to this machine, so no outside website can reach the files.
   app.use((req, res, next) => (LOCAL_HOST.test(req.headers.host || "") ? next() : res.status(403).send("Untangle local mode only answers on localhost.")));
@@ -165,13 +206,14 @@ export function createLocalApp({ root, runs, services = null }) {
 
   api.get("/session", (req, res) => res.json({ user: null, local: true, root }));
   api.get("/diagrams", wrap((req, res) => {
-    const diagrams = listDiagramFiles(root, [runs]).map((f) => {
+    const diagrams = listDiagramFiles(root, [runs, diagramsDir]).map((f) => {
       let kind = "unknown";
       if (!f.block) try { if (f.size <= MAX_SIZE) kind = detectKind(fs.readFileSync(path.join(root, f.rel), "utf8").slice(0, 4000)); } catch { /* keep unknown */ }
       if (f.block) return { id: id(f.rel), path: f.rel, title: f.title, file: f.file, block: f.block, kind: detectKind(f.source.slice(0, 4000)), shared: false, has_thumb: false, created_at: f.mtime, updated_at: f.mtime };
       return { id: id(f.rel), path: f.rel, title: f.rel, kind, shared: false, has_thumb: false, created_at: f.mtime, updated_at: f.mtime };
     });
-    res.json({ diagrams, root, name: path.basename(root), recordings: fs.existsSync(runs) && fs.readdirSync(runs).some((f) => f.endsWith(".json")) });
+    const recordings = opened ? opened.rows.size > 0 : fs.existsSync(path.join(storeDir(root), "recordings.db")) || (fs.existsSync(runs) && fs.readdirSync(runs).some((f) => f.endsWith(".json")));
+    res.json({ diagrams, root, name: path.basename(root), recordings });
   }));
   api.post("/diagrams", wrap((req, res) => {
     let rel = String(req.body.title || "").trim().replace(/\\/g, "/").replace(/^\/+/, "");
@@ -242,21 +284,22 @@ export function createLocalApp({ root, runs, services = null }) {
     const { text } = readText(full);
     res.json({ path: req.params.id, abs: full, lines: text.replace(/\r\n/g, "\n").split("\n") }); // abs: for "Open in VS Code"
   }));
-  /* The "Recorded" page (/runs): requests and methods from the recordings folder, and diagrams of them. */
-  const runsRel = path.relative(root, runs).split(path.sep).join("/");
-  api.get("/runs", wrap((req, res) => res.json({ dir: runsRel || ".", inside: !!runsRel && !runsRel.startsWith(".."), name: path.basename(root),
-    services: services ? services() : null, hits: listHits(runs) })));
-  api.get("/runs/methods", wrap((req, res) => res.json({ methods: listMethods(runs, root) })));
-  api.get("/runs/calls", wrap((req, res) => res.json({ calls: methodCalls(runs, String(req.query.key || "")) })));
+  /* The "Recorded" page (/runs): requests and methods from the recordings store, and diagrams of them. */
+  const hitId = (trace) => { if (typeof trace !== "string" || !/^[0-9a-f]{32}$/.test(trace)) fail(400, "Which request?"); return trace; };
+  api.get("/runs", wrap((req, res) => { const s = sync(); res.json({ name: path.basename(root), store: s.stats(), services: services ? services() : null, hits: s.hits() }); }));
+  api.get("/runs/methods", wrap((req, res) => res.json({ methods: storeMethods(sync(), root) })));
+  api.get("/runs/calls", wrap((req, res) => res.json({ calls: storeMethodCalls(getStore(), String(req.query.key || "")) })));
   api.post("/runs/open", wrap((req, res) => {
-    if (!runsRel || runsRel.startsWith("..")) fail(400, "The recordings folder is outside this folder, so its diagrams can't be opened here.");
     const { trace, span, call } = req.body || {};
-    if (typeof trace !== "string" || !/^[0-9a-f]{32}$/.test(trace)) fail(400, "Which request?");
+    const docs = getStore().docsOf(hitId(trace)).map((d) => withRoot(root, d));
     let file;
-    try { file = writeDiagram(runs, { trace, span: span ? String(span) : null, call: call != null ? Number(call) : null }, root); }
+    try { file = drawHit(docs, diagramsDir, { span: span ? String(span) : null, call: call != null ? Number(call) : null }, root); }
     catch (e) { fail(e.status || 400, e.message); }
-    res.json({ path: `${runsRel}/${file}` });
+    res.json({ path: `untangled-diagrams/${file}` });
   }));
+  /* Pinned requests are kept whatever the store's limits; Clear removes every recording. */
+  api.post("/runs/pin", wrap((req, res) => { getStore().pin(hitId((req.body || {}).trace), (req.body || {}).pinned !== false); res.json({ ok: true }); }));
+  api.post("/runs/clear", wrap((req, res) => { getStore().clear(); res.json({ ok: true }); }));
   /* The debugger (/debug): one recording (?file=, a recording's .json inside this folder), or every recording
      of one API hit (?trace=), each with base: where its root is in this folder, for GET /api/source. */
   api.get("/debug", wrap((req, res) => {
@@ -264,7 +307,7 @@ export function createLocalApp({ root, runs, services = null }) {
     if (req.query.trace) {
       const trace = String(req.query.trace);
       if (!/^[0-9a-f]{32}$/.test(trace)) fail(400, "Which request?");
-      docs = loadRecordings(runs, root).filter((d) => d.trace === trace).sort((a, b) => (a.startedAt || 0) - (b.startedAt || 0));
+      docs = sync().docsOf(trace).map((d) => withRoot(root, d));
       if (!docs.length) fail(404, "That request isn't in the recordings any more.");
     } else {
       const full = resolveFile(String(req.query.file || ""), { json: true });

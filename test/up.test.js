@@ -6,11 +6,13 @@ import os from "node:os";
 import path from "node:path";
 import { spawn, spawnSync } from "node:child_process";
 import { splitCommand, recorderArgs, detectServices, readConfig, winQuote } from "../server/up.js";
-import { createLocalApp } from "../server/local.js";
+import { createLocalApp, createIngestApp } from "../server/local.js";
+import { RecordingStore, storeDir } from "../server/store.js";
 
 const root = path.join(import.meta.dirname, "..");
 const win = process.platform === "win32", PY3 = win ? "python" : "python3";
 const tmp = (name) => fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), `untangle-${name}-`)));
+process.env.UNTANGLE_HOME = tmp("home"); // the recordings stores of these tests, not the real ~/.untangled
 const write = (dir, files) => { for (const [f, text] of Object.entries(files)) { fs.mkdirSync(path.dirname(path.join(dir, f)), { recursive: true }); fs.writeFileSync(path.join(dir, f), text); } };
 
 test("on Windows, a service that isn't Python gets one command line, each argument quoted as programs read it back", () => {
@@ -90,7 +92,7 @@ const recording = (service, span, parentSpan, request, calls, hops = [], started
   service, root: `/repo/${service}`, command: ["app.py"], trace: "a".repeat(32), span, parentSpan, request, startedAt, duration: 30, hops, calls });
 const call = (id, parent, name, cls, o = {}) => ({ id, parent, module: "app", cls, name, qualname: cls ? `${cls}.${name}` : name, file: "app.py", line: id * 10, args: [], start: id, end: id + 2, ...o });
 
-test("the Recorded page lists requests and methods, and draws a request or one call of a method", async () => {
+test("the Recorded page lists requests and methods (an old untangled-runs folder read into the store), draws one, pins and clears", async () => {
   const dir = tmp("recorded"), runs = path.join(dir, "untangled-runs");
   write(dir, { "docs/flow.mmd": "flowchart TD\n  a --> b\n" });
   fs.mkdirSync(runs);
@@ -109,8 +111,10 @@ test("the Recorded page lists requests and methods, and draws a request or one c
     const list = await get("/api/runs");
     assert.deepEqual(list.services, [{ name: "orders", state: "running" }]);
     assert.equal(list.hits.length, 1);
-    assert.deepEqual({ ...list.hits[0], startedAt: undefined }, { trace: "a".repeat(32), title: "POST /checkout", startedAt: undefined, duration: 34, services: ["orders", "payments"], recordings: 2, calls: 3, errors: 1 },
+    assert.deepEqual({ ...list.hits[0], startedAt: undefined }, { trace: "a".repeat(32), title: "POST /checkout", startedAt: undefined, duration: 34, services: ["orders", "payments"], recordings: 2, calls: 3, errors: 1, pinned: false },
       "services in the order the request reached them; a half-written file is skipped");
+    assert.equal(list.store.count, 2);
+    assert.ok(list.store.dir.includes(path.join("projects", "untangle-recorded-")), "kept in the project's own store, outside it");
     assert.equal((await get("/api/diagrams")).recordings, true);
     assert.ok(!(await get("/api/diagrams")).diagrams.some((d) => d.path.startsWith("untangled-runs/")), "drawn recordings stay out of the file list");
 
@@ -125,7 +129,7 @@ test("the Recorded page lists requests and methods, and draws a request or one c
     assert.equal((await post("/api/runs/open", { trace: "../../etc" })).status, 400);
     assert.equal((await post("/api/runs/open", { trace: "b".repeat(32) })).status, 404);
     const whole = await post("/api/runs/open", { trace: "a".repeat(32) });
-    assert.match(whole.body.path, /^untangled-runs\/diagrams\/\d{8}-\d{6}-POST-checkout\.mmd$/);
+    assert.match(whole.body.path, /^untangled-diagrams\/\d{8}-\d{6}-POST-checkout\.mmd$/);
     const opened = await get(`/api/diagrams/${encodeURIComponent(whole.body.path)}`);
     assert.match(opened.diagram.source, /Client->>orders: POST \/checkout/, "the drawn request opens in the editor like any file");
     const one = await post("/api/runs/open", { trace: "a".repeat(32), span: "o1", call: 2 });
@@ -135,6 +139,15 @@ test("the Recorded page lists requests and methods, and draws a request or one c
       "one call, from the function that made it, and into the next service");
     assert.doesNotMatch(src, /^\s+Client->>/m, "only that call, not the whole request");
     assert.equal((await post("/api/runs/open", { trace: "a".repeat(32), span: "o1", call: 99 })).status, 400);
+
+    assert.equal((await post("/api/runs/pin", { trace: "a".repeat(32) })).status, 200);
+    assert.equal((await get("/api/runs")).hits[0].pinned, true);
+    assert.equal((await post("/api/runs/pin", { trace: "a".repeat(32), pinned: false })).status, 200);
+    assert.equal((await get("/api/runs")).hits[0].pinned, false);
+    assert.equal((await post("/api/runs/clear", {})).status, 200);
+    assert.deepEqual([(await get("/api/runs")).hits, (await get("/api/runs")).store.count], [[], 0], "cleared; the old folder's files aren't read in again");
+    assert.equal(fs.readdirSync(runs).length, 3, "the old folder is left as it was");
+    assert.equal((await fetch(base + "/api/ingest", { method: "POST", body: "{}" })).status, 403, "no ingest without a token (untangled . alone)");
   } finally { server.close(); }
 });
 
@@ -178,14 +191,21 @@ test("untangled up starts every service, records a checkout across them, and sto
   if (!win) {
     assert.equal(up.exitCode, 0, out);
     assert.match(out, /Stopping the services/);
-    assert.match(out, /recordings? in untangled-runs/);
+    assert.match(out, /\d+ recordings? kept in .*projects/);
+    assert.match(out, /orders +\| untangled: \d+ requests? sent to Untangle/, "sent to the server, not written to files");
   }
   for (const port of [pay, ord]) await assert.rejects(fetch(`http://127.0.0.1:${port}/`), "the services were stopped too");
-  const files = fs.readdirSync(path.join(dir, "untangled-runs")).filter((f) => f.endsWith(".json"));
-  assert.ok(files.length >= 3, "the readiness checks and the checkout, from both services");
-  const docs = files.map((f) => JSON.parse(fs.readFileSync(path.join(dir, "untangled-runs", f), "utf8")));
-  assert.ok(docs.every((d) => d.root === dir), "recorded with the whole folder as the root, so shared code counts");
-  assert.ok(docs.find((d) => d.service === "orders" && d.request.path === "/checkout").calls.some((c) => c.file === "orders/app.py"));
+  assert.deepEqual(fs.readdirSync(dir).sort(), ["orders", "payments", "untangled.json"], "nothing written into the project");
+  const store = new RecordingStore(storeDir(dir));
+  try {
+    assert.deepEqual(fs.readdirSync(store.inbox), [], "every recording reached the server (none fell back to the inbox)");
+    const docs = store.summaries().map((s) => store.doc(s.rowId));
+    assert.ok(docs.length >= 3, "the readiness checks and the checkout, from both services");
+    assert.ok(docs.every((d) => d.root === dir), "recorded with the whole folder as the root, so shared code counts");
+    const checkout = docs.find((d) => d.service === "orders" && d.request.path === "/checkout");
+    assert.ok(checkout.calls.some((c) => c.file === "orders/app.py"));
+    assert.ok(!docs.some((d) => (d.hops || []).some((h) => h.path === "/api/ingest")), "sending a recording is never recorded");
+  } finally { store.close(); }
 });
 
 /* ---- Docker Compose (server/compose.js) ---- */
@@ -319,4 +339,66 @@ test("Compose for real: an order is followed from the API container through Redi
   const states = spawnSync("docker", ["compose", "ps", "--all", "--format", "{{.Service}} {{.ExitCode}}"], { cwd: dir, encoding: "utf8" }).stdout.trim().split("\n").sort();
   assert.deepEqual(states, ["api 0", "redis 0", "worker 0"], "every container stopped cleanly");
   spawnSync("docker", ["compose", "down", "--rmi", "local"], { cwd: dir });
+});
+
+/* ---- recordings sent to the server (POST /api/ingest) instead of written to files ---- */
+import http from "node:http";
+import zlib from "node:zlib";
+
+test("POST /api/ingest takes a recording only with the token, whatever the Host (a container's host.docker.internal), and the ingest-only app nothing else", async () => {
+  const dir = tmp("ingest"), store = new RecordingStore(path.join(tmp("ingest-store"), "s")), token = "t".repeat(48);
+  const doc = { ...recording("api", "x1", null, { method: "GET", path: "/hello" }, [call(1, null, "hello", null)]), trace: "c".repeat(32) };
+  const app = createLocalApp({ root: dir, store, token });
+  const servers = await Promise.all([app, createIngestApp(store, token)].map((a) => new Promise((r) => { const s = http.createServer(a).listen(0, "127.0.0.1", () => r(s)); })));
+  const send = (server, { tok = token, host = "host.docker.internal:4747", body = zlib.gzipSync(JSON.stringify(doc)), path: p = "/api/ingest", method = "POST" } = {}) => new Promise((resolve, reject) => {
+    const req = http.request({ host: "127.0.0.1", port: server.address().port, path: p, method, headers: { Host: host, "Content-Type": "application/x-untangle-recording+gzip", ...(tok ? { "X-Untangle-Token": tok } : {}) } }, (res) => {
+      let text = ""; res.on("data", (d) => { text += d; }); res.on("end", () => resolve({ status: res.statusCode, text }));
+    });
+    req.on("error", reject); req.end(body);
+  });
+  try {
+    for (const server of servers) {
+      assert.equal((await send(server, { tok: null })).status, 401);
+      assert.equal((await send(server, { tok: "x".repeat(48) })).status, 401);
+      assert.equal((await send(server, { body: "not json" })).status, 400);
+    }
+    assert.deepEqual(JSON.parse((await send(servers[0])).text), { ok: true, added: true });
+    assert.deepEqual(JSON.parse((await send(servers[1])).text), { ok: true, added: false }, "the same store, the same recording");
+    assert.equal(store.hits()[0].title, "GET /hello");
+    assert.equal((await send(servers[0], { p: "/api/runs", method: "GET", body: "" })).status, 403, "everything else answers on localhost only");
+    assert.equal((await send(servers[1], { p: "/api/runs", method: "GET", body: "" })).status, 404, "the ingest-only app has nothing else");
+  } finally { for (const s of servers) s.close(); store.close(); }
+});
+
+test("the recorder sends to the collector, and when it can't reach it writes the file instead", { skip: !python && "python3 isn't installed", timeout: 60000 }, async () => {
+  const dir = tmp("fallback"), runs = path.join(dir, "inbox");
+  fs.cpSync(path.join(root, "examples/microservices/payments"), path.join(dir, "payments"), { recursive: true });
+  fs.mkdirSync(runs);
+  const port = 20000 + Math.floor(Math.random() * 20000);
+  const srv = spawn(PY3, [path.join(root, "bin/flowtrace.py"), "--requests", "--runs", runs, "--service", "payments", "--root", dir, "payments/app.py"],
+    { cwd: dir, env: { ...process.env, PORT: String(port), UNTANGLE_COLLECTOR: "http://127.0.0.1:9/api/ingest", UNTANGLE_TOKEN: "abc" }, stdio: ["ignore", "pipe", "pipe"] });
+  let out = "";
+  srv.stdout.on("data", (d) => { out += d; }); srv.stderr.on("data", (d) => { out += d; });
+  try {
+    for (let i = 0; i < 100; i++) { try { await fetch(`http://127.0.0.1:${port}/`); break; } catch { await new Promise((r) => setTimeout(r, 100)); } }
+    await fetch(`http://127.0.0.1:${port}/charge`, { method: "POST", body: JSON.stringify({ amount: 5 }), headers: { "content-type": "application/json" } });
+    for (let i = 0; i < 50 && fs.readdirSync(runs).filter((f) => f.endsWith(".json")).length < 2; i++) await new Promise((r) => setTimeout(r, 100));
+    const files = fs.readdirSync(runs).filter((f) => f.endsWith(".json"));
+    assert.ok(files.length >= 2, `written to the folder instead: ${out}`);
+    assert.match(out, /couldn't send a recording to Untangle at http:\/\/127\.0\.0\.1:9\/api\/ingest/);
+    assert.equal(out.match(/couldn't send a recording/g).length, 1, "said once");
+  } finally { srv.kill("SIGKILL"); }
+});
+
+test("Compose: each recorded service sends its recordings to the server, as host.docker.internal (told where that is on Linux)", () => {
+  const config = { name: "p", services: { api: { image: "python:3.12", command: ["uvicorn", "main:app"], working_dir: "/app" }, db: { image: "postgres:16" } } };
+  const collector = { url: "http://host.docker.internal:4747/api/ingest", token: "tok" };
+  const linux = planCompose(config, { runs: "/inbox", tracer: "/t.py", collector, hostGateway: true }).override.services;
+  assert.deepEqual(Object.keys(linux), ["api"]);
+  assert.equal(linux.api.environment.UNTANGLE_COLLECTOR, collector.url);
+  assert.equal(linux.api.environment.UNTANGLE_TOKEN, "tok");
+  assert.deepEqual(linux.api.extra_hosts, ["host.docker.internal:host-gateway"]);
+  assert.deepEqual(linux.api.volumes, ["/t.py:/untangled/flowtrace.py:ro", "/inbox:/untangled/runs"], "the inbox, for when it can't reach the server");
+  const desktop = planCompose(config, { runs: "/inbox", tracer: "/t.py", collector }).override.services;
+  assert.equal(desktop.api.extra_hosts, undefined, "Docker Desktop knows host.docker.internal");
 });

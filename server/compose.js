@@ -123,7 +123,7 @@ function hostPath(svc, dir) {
 /** Decides, for every service, whether and how it is recorded. images: name → imageInfo() (or null).
     record: names to record even if they don't look like Python; skip: names never to record.
     Returns { services: [{ name, recorded, why, notes, command?, entrypoint?, workdir, hostRoot }], override }. */
-export function planCompose(config, { runs, images = {}, record = [], skip = [], only = null, lines = true, tracer = TRACER }) {
+export function planCompose(config, { runs, images = {}, record = [], skip = [], only = null, lines = true, tracer = TRACER, collector = null, hostGateway = false }) {
   const services = [], override = { services: {} };
   for (const [name, svc] of Object.entries(config.services || {})) {
     const image = svc.image || `${config.name}-${name}`;
@@ -155,12 +155,16 @@ export function planCompose(config, { runs, images = {}, record = [], skip = [],
     const command = uv ? [...uv.prefix, "python", ...recArgs] // uv run python: the project's environment, as uv would run it
       : python ? [python, ...recArgs]
       : ["sh", "-c", 'exec "$(command -v python || command -v python3)" "$@"', "untangled", ...recArgs];
-    const env = { ...recorderEnv(), ...parsed.env, PYTHONUNBUFFERED: "1" };
+    // collector: { url, token }: where the recorder sends each recording (the Untangle server, reached from the
+    // container as host.docker.internal); /untangled/runs is the store's inbox, for when it can't reach it
+    const env = { ...recorderEnv(), ...parsed.env, ...(collector ? { UNTANGLE_COLLECTOR: collector.url, UNTANGLE_TOKEN: collector.token } : {}), PYTHONUNBUFFERED: "1" };
     override.services[name] = {
       ...(fold ? { entrypoint: [] } : {}),
       command,
       environment: env,
       volumes: [`${tracer}:/untangled/flowtrace.py:ro`, `${runs}:/untangled/runs`],
+      // Docker Desktop knows host.docker.internal; Docker on Linux, only when told (host-gateway: the host's address)
+      ...(collector && hostGateway ? { extra_hosts: ["host.docker.internal:host-gateway"] } : {}),
     };
     plan.command = command;
   }

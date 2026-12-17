@@ -6571,12 +6571,86 @@ def green_threads():
     return False
 
 
+class Collector:
+    """Sends recordings to the Untangle server that started the program (untangled up): POST to UNTANGLE_COLLECTOR,
+    gzipped JSON, with the token it was given (UNTANGLE_TOKEN), on one connection kept open. The server keeps them in
+    the project's store, outside the project. A recording it can't send is written to the folder instead (--runs:
+    the store's inbox, which the server empties); after a failure it tries again only 5 s later, so a server that
+    has gone doesn't hold up every recording. Its own calls are never recorded (UNDER_HOP, and no request)."""
+
+    def __init__(self, url, token):
+        u = urllib.parse.urlsplit(url)
+        self.url, self.host, self.port, self.path = url, u.hostname or "127.0.0.1", u.port or 80, u.path or "/"
+        self.token = token or ""
+        self.conn = None
+        self.down_until = 0.0
+        self.warned = False
+
+    def close(self):
+        try:
+            if self.conn is not None:
+                self.conn.close()
+        except Exception:
+            pass
+        self.conn = None
+
+    def send(self, text):
+        if time.monotonic() < self.down_until:
+            return False
+        c = zlib.compressobj(5, zlib.DEFLATED, 31)  # gzip
+        body = c.compress(text.encode("utf-8")) + c.flush()
+        hop, cur = UNDER_HOP.set(True), CURRENT.set(None)
+        try:
+            for attempt in (0, 1):  # a kept connection the server has closed: once more, on a new one
+                try:
+                    if self.conn is None:
+                        self.conn = http.client.HTTPConnection(self.host, self.port, timeout=10)
+                    self.conn.request("POST", self.path, body, {"Content-Type": "application/x-untangle-recording+gzip", "X-Untangle-Token": self.token})
+                    resp = self.conn.getresponse()
+                    resp.read()
+                    if resp.status == 200:
+                        return True
+                    self.close()
+                    self.trouble("it answered %d" % resp.status)
+                    return False
+                except (OSError, http.client.HTTPException) as e:
+                    self.close()
+                    if attempt:
+                        self.trouble(str(e) or type(e).__name__)
+                        return False
+        except Exception as e:  # never break the program over a recording
+            self.trouble(str(e) or type(e).__name__)
+            return False
+        finally:
+            CURRENT.reset(cur)
+            UNDER_HOP.reset(hop)
+
+    def trouble(self, why):
+        self.down_until = time.monotonic() + 5
+        if not self.warned:
+            self.warned = True
+            sys.stderr.write("untangled: couldn't send a recording to Untangle at %s (%s); until it answers they're written to the "
+                             "recordings folder instead\n" % (self.url, why))
+
+
+COLLECTOR = Collector(os.environ["UNTANGLE_COLLECTOR"], os.environ.get("UNTANGLE_TOKEN")) if os.environ.get("UNTANGLE_COLLECTOR") else None
+
+
+def deliver(path, text):
+    """One recording, to the Untangle server (COLLECTOR) or, without one or when it can't be reached, to its file."""
+    if COLLECTOR is not None and COLLECTOR.send(text):
+        return
+    try:
+        write_text(path, text)
+    except OSError as e:
+        sys.stderr.write("untangled: couldn't write %s: %s\n" % (path, e))
+
+
 class Writer:
-    """Writes each request's recording in a thread of its own, so the request, and in an asyncio server every other
-    request on its event loop, doesn't wait for the file: the recordings folder of `untangled up` with Docker is
-    bind-mounted from the host, and on Docker Desktop (Windows, macOS) writing there is slow. The JSON is made
-    before it's queued, so nothing changes under it. What's queued is written before the program exits (atexit);
-    in a multiprocessing child, which ends with os._exit and runs no atexit, it's written at once."""
+    """Sends or writes each request's recording (deliver) in a thread of its own, so the request, and in an asyncio
+    server every other request on its event loop, doesn't wait for it. The JSON is made before it's queued, so
+    nothing changes under it. What's queued is delivered before the program exits (atexit); in a multiprocessing
+    child, which ends with os._exit and runs no atexit, and under gevent or eventlet, at once."""
 
     def __init__(self):
         self._reset()
@@ -6598,7 +6672,7 @@ class Writer:
         except Exception:
             child = False
         if child or green_threads():
-            return write_text(path, text)
+            return deliver(path, text)
         with self.lock:
             if self.thread is None or not self.thread.is_alive():
                 self.thread = threading.Thread(target=self._run, name="untangled-writer", daemon=True)
@@ -6608,6 +6682,7 @@ class Writer:
 
     def _run(self):
         sys.settrace(None)  # its own frames aren't the program's
+        CURRENT.set(None)  # nor is what it does part of a request (a thread may start with its starter's context)
         while True:
             with self.lock:
                 while not self.queue:
@@ -6615,7 +6690,7 @@ class Writer:
                 path, text = self.queue.popleft()
                 self.writing = True
             try:
-                write_text(path, text)
+                deliver(path, text)
             except Exception:
                 traceback.print_exc()
             finally:
@@ -7277,7 +7352,8 @@ def main(argv):
 
     if opts.requests:
         if count[0] or os.getpid() == main_pid:  # a forked worker process (Celery's pool) says nothing at its exit
-            sys.stderr.write("untangled: %s recorded in %s\n" % ("%d request%s" % (count[0], "" if count[0] == 1 else "s") if count[0] else "recordings (from this program's worker processes, if any) are", opts.runs))
+            where = "sent to Untangle" if COLLECTOR is not None and not COLLECTOR.warned else "recorded in %s" % opts.runs
+            sys.stderr.write("untangled: %s %s\n" % ("%d request%s" % (count[0], "" if count[0] == 1 else "s") if count[0] else "recordings (from this program's worker processes, if any) are", where))
         return status
     doc = rec.to_doc(rec.run, command)
     doc.update(exitCode=status, failure=failure)

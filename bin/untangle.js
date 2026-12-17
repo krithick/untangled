@@ -9,6 +9,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { spawn } from "node:child_process";
+import crypto from "node:crypto";
 import { fileURLToPath } from "node:url";
 // On Windows the native one, which also turns 8.3 short names (C:\Users\RUNNER~1) into the long ones, as Python's
 // os.path.realpath does: recordings hold those, and are compared with the folders here.
@@ -95,7 +96,7 @@ Examples:
 
   --python /path/to/python   the Python to use (default: python3; a virtualenv's for your project)
   --max-steps 20000          stop recording lines after this many
-  --vars-per-line 50         take a line's variables this many times per call; later turns of a loop are
+  --vars-per-line 50         take a line's variables this many times a request; later turns of a loop are
                              steps without them (0: every turn, slower)
   --port 4747 / --no-open`);
     process.exit(rest.length ? 0 : 1);
@@ -153,12 +154,12 @@ Needs Python 3.14 or newer in the program (it uses sys.remote_exec). Run it as t
 On Windows, a virtualenv's python.exe is a launcher: giving its process id attaches to the Python it runs.
 
   --container api        a container (or a Docker Compose service, from this folder): its first process
-  --runs untangled-runs  where the recordings go
+  --runs folder          also write each recording there as a file (they're kept in Untangle's store either way)
   --service name         its name in the recordings (default: its folder's name)
   --root dir             only record code inside this folder (default: the program's working directory)
   --no-children          only that process, not its worker processes (gunicorn, Celery)
   --no-lines             calls only, not every line
-  --vars-per-line 50     take a line's variables this many times per call (later turns of a loop: without)
+  --vars-per-line 50     take a line's variables this many times a request (later turns of a loop: without)
   --python path          the Python that attaches (default: the program's own)
   --port 4747 / --no-open`);
     process.exit(opts.pids.length || opts["--container"] ? 0 : 1);
@@ -166,7 +167,11 @@ On Windows, a virtualenv's python.exe is a launcher: giving its process id attac
   const cp = await import("node:child_process");
   const root = realpath(process.cwd());
   const tracer = TRACER;
-  const runs = path.resolve(opts["--runs"] || "untangled-runs");
+  // The program writes each recording into the store's inbox (outside this folder), which the page server empties
+  // into the store; or into --runs, a folder of files, which it reads too
+  const { RecordingStore, storeDir, projectLimits } = await import("../server/store.js");
+  const store = new RecordingStore(storeDir(root), projectLimits(root));
+  const runs = opts["--runs"] ? path.resolve(opts["--runs"]) : store.inbox;
   fs.mkdirSync(runs, { recursive: true });
   try { fs.chmodSync(runs, 0o777); } catch { /* the program may not be able to write: it says so */ }
   const common = [...(opts["--no-lines"] ? [] : ["--lines"]), ...(opts["--no-children"] ? [] : ["--children"]), ...(opts["--service"] ? ["--service", opts["--service"]] : []),
@@ -217,7 +222,7 @@ On Windows, a virtualenv's python.exe is a launcher: giving its process id attac
   if (r.status !== 0) process.exit(r.status || 1);
   const timer = sync ? setInterval(sync, 2000) : null;
   const { createLocalApp } = await import("../server/local.js");
-  const app = createLocalApp({ root, runs });
+  const app = createLocalApp({ root, runs, store });
   listenAndOpen(app, Number(opts["--port"]) || 4747, "/runs", !opts["--no-open"], (url) => {
     console.log(`\nUse the program as usual. Every request it handles from now on shows up here, live:\n  ${url}\nPress Ctrl+C to stop recording (the program goes on running).`);
   });
@@ -228,8 +233,8 @@ On Windows, a virtualenv's python.exe is a launcher: giving its process id attac
     console.log("\nStopping the recording…");
     detachAll();
     if (syncNow) { clearInterval(timer); syncNow(); }
-    const n = fs.readdirSync(runs).filter((f) => f.endsWith(".json")).length;
-    console.log(`${n} recording${n === 1 ? "" : "s"} in ${path.relative(process.cwd(), runs) || runs}. Browse them again any time with: untangled .  (then "Recorded requests")`);
+    if (runs !== store.inbox) store.importFolder(runs, { now: Date.now() + 2000 });
+    keptLine(store, root);
     process.exit(0);
   };
   process.on("SIGINT", stop);
@@ -342,18 +347,20 @@ request steps through it line by line, with the variables at each line, from ser
 The services are listed in untangled.json in the folder. Without one, Untangle looks for them (a Procfile,
 a main.py or app.py that starts a server, a FastAPI or Flask app...) and writes what it found to
 untangled.json, to check and edit:
-  { "runs": "untangled-runs",
-    "services": [ { "name": "orders", "dir": "orders", "run": "uvicorn app:app --port 8000",
+  { "services": [ { "name": "orders", "dir": "orders", "run": "uvicorn app:app --port 8000",
                     "env": { "PAYMENTS_URL": "http://localhost:8001" } } ] }
 "run" is the command you'd type in that folder. A virtualenv in the service's folder or the main folder
 (.venv, venv) is used when there is one; or set "python". uvicorn's, hypercorn's, Flask's and Django's reloaders
 are followed (the server they restart is recorded too); other servers' --reload is left out while recording.
 
+The recordings are kept outside the folder, in ~/.untangled/projects/ (UNTANGLE_HOME moves it): the newest 2,000
+requests, for 7 days, up to 500 MB. Change that in untangled.json: "recordings": { "keep": 5000, "days": 3, "maxMB": 1000 }.
+
 With Docker Compose (a compose.yaml or docker-compose.yml in the folder, or up to two folders down such as
 deploy/compose/, or named with --compose-file; and no services in untangled.json),
 your containers run as usual with \`docker compose up\`, and the Python ones (python, uvicorn, gunicorn, celery,
-flask...) run under the recorder inside their container. Untangle adds an override file in the recordings
-folder; nothing in your project changes. Redis, Postgres and other services aren't touched. A service's code
+flask...) run under the recorder inside their container. Untangle adds an override file in its store
+(~/.untangled/projects/); nothing in your project changes. Redis, Postgres and other services aren't touched. A service's code
 should be in its working directory (WORKDIR or working_dir), and mounted from this folder for the code view.
 To record or skip particular services: { "compose": { "record": ["name"], "skip": ["name"] } } in untangled.json.
 
@@ -405,7 +412,6 @@ To record or skip particular services: { "compose": { "record": ["name"], "skip"
   if (!cfg) cfg = detected();
   const unknown = (names || []).filter((n) => !cfg.services.some((s) => s.name === n));
   if (unknown.length) { console.error(`No service named ${unknown.join(", ")}. The services are: ${cfg.services.map((s) => s.name).join(", ")}.`); process.exit(1); }
-  const runs = path.resolve(root, cfg.runs || "untangled-runs");
   if (dryRun) {
     for (const s of cfg.services.filter((x) => !names || names.includes(x.name))) {
       try { const r = recorderArgs(s.run); console.log(`${s.name}: in ${s.dir}, ${findPython(root, path.resolve(root, s.dir), s.python)} flowtrace.py ${r.args.join(" ")}${r.notes.length ? `\n  note: ${r.notes.join("\n  note: ")}` : ""}`); }
@@ -413,11 +419,17 @@ To record or skip particular services: { "compose": { "record": ["name"], "skip"
     }
     process.exit(0);
   }
-  fs.mkdirSync(runs, { recursive: true });
-  const running = startServices(root, cfg, { runs, only: names, lines: !noLines });
+  // The services send each recording to this server (POST /api/ingest), which keeps them in the project's store,
+  // outside the folder: so it listens first, and they start once its port is known
+  const { RecordingStore, storeDir } = await import("../server/store.js");
+  const store = new RecordingStore(storeDir(root), cfg.recordings || {});
+  const token = crypto.randomBytes(24).toString("hex");
+  let running = null;
   const { createLocalApp } = await import("../server/local.js");
-  const app = createLocalApp({ root, runs, services: running.services });
-  listenAndOpen(app, port, "/runs", !noOpen2, (url) => {
+  const app = createLocalApp({ root, runs: cfg.runs, services: () => (running ? running.services() : []), store, token });
+  await listenAndOpen(app, port, "/runs", !noOpen2, (url, actual) => {
+    running = startServices(root, cfg, { runs: store.inbox, only: names, lines: !noLines,
+      env: { UNTANGLE_COLLECTOR: `http://127.0.0.1:${actual}/api/ingest`, UNTANGLE_TOKEN: token } });
     console.log(`\nUntangle is recording ${running.services().length} service${running.services().length === 1 ? "" : "s"} in ${root}.`);
     console.log(`Use your app as usual. Every request and every method it runs shows up here, live:\n  ${url}\nPress Ctrl+C to stop everything.\n`);
   });
@@ -427,8 +439,7 @@ To record or skip particular services: { "compose": { "record": ["name"], "skip"
     stopping = true;
     console.log("\nStopping the services…");
     await running.stop();
-    const n = fs.readdirSync(runs).filter((f) => f.endsWith(".json")).length;
-    console.log(`${n} recording${n === 1 ? "" : "s"} in ${path.relative(process.cwd(), runs) || runs}. Browse them again any time with: untangled ${path.relative(process.cwd(), root) || "."}  (then "Recorded requests")`);
+    keptLine(store, root);
     process.exit(0);
   });
   process.on("SIGTERM", async () => { await running.stop(); process.exit(0); });
@@ -498,21 +509,31 @@ const { createLocalApp } = await import("../server/local.js");
 const app = createLocalApp({ root });
 listenAndOpen(app, wantPort, openPath, !noOpen, (url) => console.log(`Untangle is editing ${root}\n  ${url}\nPress Ctrl+C to stop.`));
 
-/** Serves app on localhost, on port or the next free one, and opens openPath in the browser. */
-function listenAndOpen(app, port, openPath, openBrowser, ready, triesLeft = 20) {
+/** Serves app on localhost, on port or the next free one, and opens openPath in the browser. Resolves with
+    { url, port } once it's listening (after ready(url, port)). */
+function listenAndOpen(app, port, openPath, openBrowser, ready, triesLeft = 20, done = null) {
+  if (!done) return new Promise((resolve) => listenAndOpen(app, port, openPath, openBrowser, ready, triesLeft, resolve));
   const server = app.listen(port, "127.0.0.1");
   server.once("listening", () => {
     const url = `http://localhost:${port}${openPath}`;
-    ready(url);
+    ready(url, port);
+    done({ url, port });
     if (openBrowser) {
       const cmd = process.platform === "darwin" ? ["open", [url]] : process.platform === "win32" ? ["cmd", ["/c", "start", "", url]] : ["xdg-open", [url]];
       try { spawn(cmd[0], cmd[1], { stdio: "ignore", detached: true }).on("error", () => {}).unref(); } catch { /* the address is printed */ }
     }
   });
   server.once("error", (e) => {
-    if (e.code === "EADDRINUSE" && triesLeft > 0) listenAndOpen(app, port + 1, openPath, openBrowser, ready, triesLeft - 1);
+    if (e.code === "EADDRINUSE" && triesLeft > 0) listenAndOpen(app, port + 1, openPath, openBrowser, ready, triesLeft - 1, done);
     else { console.error(`Couldn't start on port ${port}: ${e.message}`); process.exit(1); }
   });
+}
+
+/** At the end of up and attach: how many recordings the store keeps, where, and how to browse them again. */
+function keptLine(store, root) {
+  store.importFolder(store.inbox, { remove: true, now: Date.now() + 2000 }); // what came in at the last moment
+  const { count, dir } = store.stats();
+  console.log(`${count} recording${count === 1 ? "" : "s"} kept in ${dir}. Browse them again any time with: untangled ${path.relative(process.cwd(), root) || "."}  (then "Recorded requests")`);
 }
 
 /** `untangled up` for a Docker Compose project: the Python services run in their containers, recorded (server/compose.js). */
@@ -527,7 +548,6 @@ async function upCompose({ root, cfg, files, set, names, dryRun, open, port, com
   const all = Object.keys(config.services || {});
   const unknown = (names || []).filter((n) => !all.includes(n));
   if (unknown.length) fail(`No service named ${unknown.join(", ")} in ${files.join(", ")}. The services are: ${all.join(", ")}.`);
-  const runs = path.resolve(root, (cfg && cfg.runs) || "untangled-runs");
   const fileArgs = files.flatMap((f) => ["-f", f]);
   const imageOf = (name) => config.services[name].image || `${config.name}-${name}`;
   // Each service's command and working folder may be in its image: build or pull the missing ones first (as `up` would).
@@ -538,7 +558,30 @@ async function upCompose({ root, cfg, files, set, names, dryRun, open, port, com
     if (pull.length) { console.log(`Pulling ${pull.join(", ")}…`); if (spawnSync("docker", ["compose", ...fileArgs, "pull", ...pull], { cwd: root, stdio: "inherit" }).status !== 0) fail("docker compose pull failed."); }
   }
   const images = Object.fromEntries(all.map((n) => [imageOf(n), compose.imageInfo(imageOf(n))]));
-  const plan = compose.planCompose(config, { runs, images, record: set.record || [], skip: set.skip || [], only: names, lines });
+  // Each container sends its recordings to this server, as host.docker.internal: on Docker Desktop (Windows, macOS)
+  // that reaches this machine's 127.0.0.1; Docker on Linux reaches the machine's other addresses, so there the
+  // server also takes recordings (and nothing else) on a port of its own on those
+  const { RecordingStore, storeDir } = await import("../server/store.js");
+  const linux = process.platform === "linux";
+  const planWith = (runs, collector) => compose.planCompose(config, { runs, images, record: set.record || [], skip: set.skip || [], only: names, lines, collector, hostGateway: linux });
+  let plan, store = null, token = null, running = null, url = null;
+  const { createLocalApp, createIngestApp } = await import("../server/local.js");
+  if (dryRun) plan = planWith(path.join(storeDir(root), "inbox"), { url: `http://host.docker.internal:${port}/api/ingest`, token: "(a new one each time)" });
+  else {
+    store = new RecordingStore(storeDir(root), (cfg && cfg.recordings) || {});
+    token = crypto.randomBytes(24).toString("hex");
+    const app = createLocalApp({ root, runs: cfg && cfg.runs, services: () => (running ? running.services() : []), store, token });
+    const listening = await listenAndOpen(app, port, "/runs", open, () => {});
+    url = listening.url;
+    let ingestPort = listening.port;
+    if (linux) {
+      const http = await import("node:http");
+      const ingest = http.createServer(createIngestApp(store, token));
+      await new Promise((resolve, reject) => { ingest.once("error", reject); ingest.listen(0, "0.0.0.0", resolve); });
+      ingestPort = ingest.address().port;
+    }
+    plan = planWith(store.inbox, { url: `http://host.docker.internal:${ingestPort}/api/ingest`, token });
+  }
   console.log(`Docker Compose project ${config.name} (${files.join(", ")}):`);
   for (const s of plan.services) {
     console.log(`  ${s.name.padEnd(16)} ${s.recorded ? `recorded (code in ${s.workdir}${s.hostRoot ? `, here ${path.relative(root, s.hostRoot) || "."}` : ""})` : `runs as usual: ${s.why}`}`);
@@ -546,26 +589,19 @@ async function upCompose({ root, cfg, files, set, names, dryRun, open, port, com
   }
   if (auto) console.log(`(To start the services without Docker instead: untangled up --local)`);
   if (!plan.services.some((s) => s.recorded)) console.log(`No service looks like Python. To record one anyway, list it in ${path.join(root, "untangled.json")}: { "compose": { "record": ["name"] } }`);
-  const overrideFile = path.join(runs, "compose.untangled.yml");
+  const overrideFile = path.join(storeDir(root), "compose.untangled.yml");
   if (dryRun) {
     console.log(`\nThe override Untangle adds (${path.relative(process.cwd(), overrideFile)}):\n${JSON.stringify(plan.override, null, 2)}`);
     process.exit(0);
   }
-  fs.mkdirSync(runs, { recursive: true });
-  try { fs.chmodSync(runs, 0o777); } catch { /* containers running as another user then can't write: they say so */ }
-  fs.writeFileSync(overrideFile, `# Written by untangled up: runs the Python services under the recorder. Safe to delete.\n${JSON.stringify(plan.override, null, 2)}\n`);
-  const running = compose.startCompose(root, files, overrideFile, plan);
-  const { createLocalApp } = await import("../server/local.js");
-  const app = createLocalApp({ root, runs, services: running.services });
+  fs.writeFileSync(overrideFile, `# Written by untangled up: runs the Python services under the recorder. Safe to delete.\n${JSON.stringify(plan.override, null, 2)}\n`, { mode: 0o600 });
+  running = compose.startCompose(root, files, overrideFile, plan);
   const n = plan.services.filter((s) => s.recorded).length;
-  listenAndOpen(app, port, "/runs", open, (url) => {
-    console.log(`\nUntangle is recording ${n} of ${plan.services.length} services, in their containers.`);
-    console.log(`Use your app as usual. Every request, task and method shows up here, live:\n  ${url}\nPress Ctrl+C to stop everything.\n`);
-  });
+  console.log(`\nUntangle is recording ${n} of ${plan.services.length} services, in their containers.`);
+  console.log(`Use your app as usual. Every request, task and method shows up here, live:\n  ${url}\nPress Ctrl+C to stop everything.\n`);
   const done = async (code) => {
     await running.stop();
-    const count = fs.readdirSync(runs).filter((f) => f.endsWith(".json")).length;
-    console.log(`${count} recording${count === 1 ? "" : "s"} in ${path.relative(process.cwd(), runs) || runs}. Browse them again any time with: untangled ${path.relative(process.cwd(), root) || "."}  (then "Recorded requests")`);
+    keptLine(store, root);
     process.exit(code);
   };
   let stopping = false;

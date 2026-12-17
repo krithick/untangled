@@ -13,6 +13,7 @@ const tracer = path.join(root, "bin/flowtrace.py");
 const py = process.env.UNTANGLE_TEST_PYTHON || (process.platform === "win32" ? "python" : "python3");
 const python = spawnSync(py, ["--version"]).status === 0;
 const tmp = (name) => fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), `untangle-${name}-`)));
+process.env.UNTANGLE_HOME = tmp("home"); // the recordings stores of these tests, not the real ~/.untangled
 
 function recordShop() {
   const dir = tmp("lines"), out = path.join(dir, "run.json");

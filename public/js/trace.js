@@ -743,7 +743,11 @@ export function hitTitle(d) {
 }
 
 /* A short summary of each API hit (trace) without drawing it, for lists: newest first.
-   [{ trace, title, startedAt, duration, services, recordings, calls, errors }] */
+   [{ trace, title, startedAt, duration, services, recordings, calls, errors }]
+   Takes whole recordings, or the summaries the recordings store keeps of them (recordingSummary). */
+const failedHop = (h) => !!h.error || (h.kind === "grpc" ? !!h.status && h.status !== "OK" : h.status >= 500);
+const callCount = (d) => (d.summary ? d.nCalls : (d.calls || []).length);
+const errorCount = (d) => (d.summary ? d.nErrors : (d.calls || []).filter((c) => c.error).length + (d.hops || []).filter(failedHop).length);
 export function summarizeRecordings(input) {
   const docs = linkOutbox((Array.isArray(input) ? input : [input]).filter((d) => d && d.format === "untangle-code-trace" && d.trace));
   const groups = new Map();
@@ -753,14 +757,40 @@ export function summarizeRecordings(input) {
     const hops = new Set(group.flatMap((d) => (d.hops || []).map((h) => h.span)));
     const roots = group.filter((d) => !d.parentSpan || !hops.has(d.parentSpan)).sort((a, b) => (a.startedAt || 0) - (b.startedAt || 0));
     const root = roots[0] || group[0];
-    const failedHop = (h) => !!h.error || (h.kind === "grpc" ? !!h.status && h.status !== "OK" : h.status >= 500);
     const end = Math.max(...group.map((d) => (d.startedAt || 0) + (d.duration || 0)));
-    out.push({ trace, title: hitTitle(root), startedAt: root.startedAt || 0, duration: Math.max(0, end - (root.startedAt || 0)),
+    out.push({ trace, title: root.summary ? root.title : hitTitle(root), startedAt: root.startedAt || 0, duration: Math.max(0, end - (root.startedAt || 0)),
       services: [...new Set([...group].sort((a, b) => (a.startedAt || 0) - (b.startedAt || 0)).map((d) => d.service || "service"))], recordings: group.length,
-      calls: group.reduce((t, d) => t + (d.calls || []).length, 0),
-      errors: group.reduce((t, d) => t + (d.calls || []).filter((c) => c.error).length + (d.hops || []).filter(failedHop).length, 0) });
+      calls: group.reduce((t, d) => t + callCount(d), 0), errors: group.reduce((t, d) => t + errorCount(d), 0) });
   }
   return out.sort((a, b) => b.startedAt - a.startedAt);
+}
+
+/* What the Recorded page needs of one recording, so the recordings store reads the recording itself only when
+   it's opened: where it sits in its trace, its title and counts, the hops other recordings can join (summarizeRecordings
+   and linkOutbox work on it as on the recording), and each method that ran ([qualname, file, line, count, errors,
+   total ms, last ran at]). SQL hops are left out, but those that wrote outbox events: nothing else joins them, and
+   a request can make hundreds. */
+export function recordingSummary(d) {
+  const methods = new Map();
+  for (const c of d.calls || []) {
+    if (!c || c.name === "<script>") continue;
+    const k = `${c.qualname || c.name}|${c.file}|${c.line}`;
+    let m = methods.get(k);
+    if (!m) methods.set(k, (m = [c.qualname || c.name, c.file, c.line, 0, 0, 0, 0]));
+    m[3]++;
+    if (c.error) m[4]++;
+    m[5] += Math.max(0, (c.end || 0) - (c.start || 0));
+    m[6] = Math.max(m[6], (d.startedAt || 0) + (c.start || 0));
+  }
+  const hops = (d.hops || []).filter((h) => h.kind !== "sql" || h.outbox).map((h) => ({ span: h.span,
+    ...(h.outbox ? { outbox: { events: ((h.outbox && h.outbox.events) || []).map((e) => ({ id: e.id, span: e.span })) } } : {}),
+    ...(h.kind === "message" ? { kind: h.kind, system: h.system, topic: h.topic, messageId: h.messageId } : {}) }));
+  const m = d.messaging || null, r = d.request || null;
+  return { format: "untangle-code-trace", summary: true, trace: d.trace, span: d.span, parentSpan: d.parentSpan || null,
+    service: d.service || "service", root: d.root || null, startedAt: d.startedAt || 0, duration: d.duration || 0,
+    title: hitTitle(d), nCalls: callCount(d), nErrors: errorCount(d), hops,
+    messaging: m ? { system: m.system, topic: m.topic, messageId: m.messageId, eventId: m.eventId } : null,
+    request: r ? { method: r.method, path: r.path, status: r.status } : null, methods: [...methods.values()] };
 }
 
 /* ---------- shared by single runs and stitched runs ---------- */

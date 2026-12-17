@@ -137,7 +137,7 @@ export function loadRecordings(dir, served = null) {
 export const listHits = (dir) => summarizeRecordings(loadRecordings(dir));
 
 /* A call's file relative to the services' common folder ("orders/app.py"), as the code view expects. */
-function relFile(docs, served = null) {
+export function relFile(docs, served = null) {
   const roots = [...new Set(docs.map((d) => d.root).filter(Boolean))];
   const inServed = served && roots.every((r) => r === served || r.startsWith(served + path.sep));
   if (inServed) return (d, f) => (f && d.root ? [path.relative(served, d.root).split(path.sep).join("/"), f].filter(Boolean).join("/") : f);
@@ -148,6 +148,53 @@ function relFile(docs, served = null) {
   return (d, f) => { if (!f || !d.root) return f; const pre = path.relative(baseDir, d.root).split(path.sep).join("/"); return pre ? `${pre}/${f}` : f; };
 }
 const methodKey = (d, c) => `${d.service || "service"}|${c.qualname || c.name}|${c.file}|${c.line}`;
+
+/* ---- the same from the recordings store (server/store.js), which keeps a summary of each recording ---- */
+
+/** listMethods from the store's summaries (recordingSummary's methods). */
+export function storeMethods(store, served = null) {
+  const sums = store.summaries(), rel = relFile(sums, served), by = new Map();
+  for (const d of sums) for (const [qualname, file, line, count, errors, totalMs, lastAt] of d.methods || []) {
+    const key = `${d.service || "service"}|${qualname}|${file}|${line}`;
+    let m = by.get(key);
+    if (!m) by.set(key, m = { key, service: d.service || "service", qualname, file: rel(d, file), line, count: 0, errors: 0, totalMs: 0, lastAt: 0 });
+    m.count += count; m.errors += errors; m.totalMs += totalMs; m.lastAt = Math.max(m.lastAt, lastAt);
+  }
+  return [...by.values()].map(({ totalMs, ...m }) => ({ ...m, avgMs: Math.round((totalMs / m.count) * 100) / 100 })).sort((a, b) => b.lastAt - a.lastAt);
+}
+
+/** methodCalls from the store: reads the newest recordings that ran the method (at most 100 of them). */
+export function storeMethodCalls(store, key, limit = 200) {
+  const sums = store.summaries();
+  const titles = new Map(summarizeRecordings(sums).map((h) => [h.trace, h.title]));
+  const linked = new Map(linkOutbox(sums.map((s) => ({ ...s }))).map((s) => [s.rowId, s.trace]));
+  const rows = sums.filter((d) => (d.methods || []).some(([q, f, l]) => `${d.service || "service"}|${q}|${f}|${l}` === key))
+    .sort((a, b) => (b.startedAt || 0) - (a.startedAt || 0)).slice(0, 100);
+  const out = [];
+  for (const s of rows) {
+    const d = store.doc(s.rowId);
+    if (!d) continue;
+    const trace = linked.get(s.rowId) || d.trace;
+    for (const c of d.calls || []) {
+      if (!c || methodKey(d, c) !== key) continue;
+      out.push({ trace, span: d.span, call: c.id, hit: titles.get(trace) || "", at: (d.startedAt || 0) + (c.start || 0),
+        ms: Math.round(Math.max(0, (c.end || 0) - (c.start || 0)) * 100) / 100, args: c.args || [], ...(c.error ? { error: c.error } : { returns: c.returns }) });
+    }
+  }
+  return out.sort((a, b) => b.at - a.at).slice(0, limit);
+}
+
+/** writeDiagram for the recordings of one API hit (docs): writes it into outDir and returns the file's name. */
+export function drawHit(docs, outDir, { span, call }, served = null) {
+  if (!docs.length) throw Object.assign(new Error("That request isn't in the recordings any more."), { status: 404 });
+  const focus = span && call != null ? { span: String(span), call: Number(call) } : null;
+  const [r] = stitchRecordings(docs, { ...(focus ? { focus } : {}), ...(served ? { base: served } : {}) });
+  const when = new Date(r.startedAt || Date.now()).toISOString().replace(/[-:]/g, "").replace("T", "-").slice(0, 15);
+  const name = `${when}-${r.slug}${focus ? `-${String(span).slice(0, 6)}-${focus.call}` : ""}.mmd`;
+  fs.mkdirSync(outDir, { recursive: true });
+  fs.writeFileSync(path.join(outDir, name), r.source);
+  return name;
+}
 
 /** Every function that ran while serving a request, with how often and how it went, most recent first:
     [{ key, service, qualname, file, line, count, errors, avgMs, lastAt }]. */

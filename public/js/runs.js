@@ -1,6 +1,7 @@
-/* The "Recorded" page of local mode (/runs): every API hit and every method recorded in the folder's
-   recordings (written by `untangled up` or `untangled run --requests`), searchable and refreshed while open.
-   Picking a request or one call of a method draws it (POST /api/runs/open) and opens it in the editor. */
+/* The "Recorded" page of local mode (/runs): every API hit and every method in the project's recordings store
+   (server/store.js: what `untangled up` and `untangled attach` record, kept outside the project), searchable and
+   refreshed while open. Picking a request or one call of a method draws it (POST /api/runs/open) and opens it in
+   the editor. A pinned request is kept whatever the store's limits; Clear empties the store. */
 import { api, esc } from "/js/api.js";
 const $ = (id) => document.getElementById(id);
 let tab = "hits", hits = [], methods = null, services = null, open = null, calls = [], busy = false;
@@ -17,6 +18,13 @@ const ms = (v) => (v >= 1000 ? `${(v / 1000).toFixed(1)} s` : v >= 10 ? `${Math.
 const plural = (n, w) => `${n} ${w}${n === 1 ? "" : "s"}`;
 const failed = (n) => (n ? ` · <span class="bad">${n} failed</span>` : "");
 const argText = (args) => args.map(([n, v]) => `${n}=${v}`).join(", ");
+const size = (b) => (b >= 1024 * 1024 ? `${(b / 1024 / 1024).toFixed(b >= 100 * 1024 * 1024 ? 0 : 1)} MB` : `${Math.max(1, Math.round(b / 1024))} KB`);
+function storeText(st) {
+  if (!st) return "";
+  const { keep, days, maxMB } = st.limits;
+  return `${plural(st.count, "recording")} · ${size(st.bytes)} · kept in ${st.dir}, the newest ${keep.toLocaleString()}` +
+    `${days ? ` for ${plural(days, "day")}` : ""}, up to ${maxMB.toLocaleString()} MB${st.pinned ? ` (and ${plural(st.pinned, "pinned request")})` : ""}`;
+}
 
 function render() {
   const q = $("search").value.trim().toLowerCase(), has = (...xs) => !q || xs.some((x) => String(x || "").toLowerCase().includes(q));
@@ -33,6 +41,7 @@ function render() {
     const list = useful.filter((h) => has(h.title, ...h.services));
     rows = list.map((h) => `<li class="with-dbg"><button class="row" data-trace="${esc(h.trace)}" title="Open its flow as a diagram"><span class="fname"><b>${esc(h.title)}</b><span class="svc">${esc(h.services.join(" → "))}</span></span>` +
       `<span class="fmeta">${plural(h.calls, "call")}${failed(h.errors)} · ${ms(h.duration)} · ${ago(h.startedAt)}</span></button>` +
+      `<button class="dbg-link pin" data-pin="${esc(h.trace)}" aria-pressed="${!!h.pinned}" title="${h.pinned ? "Pinned: kept whatever the limits. Click to unpin" : "Keep it whatever the limits"}">${h.pinned ? "Pinned" : "Pin"}</button>` +
       `<a class="dbg-link" href="/debug?trace=${encodeURIComponent(h.trace)}" title="Step through it line by line">Debug</a></li>`);
   } else {
     const list = (methods || []).filter((m) => has(m.qualname, m.file, m.service));
@@ -56,7 +65,8 @@ async function refresh() {
   try {
     const r = await api("/api/runs");
     hits = r.hits; services = r.services;
-    $("where").textContent = `Recorded in ${r.name}`; $("dir").textContent = r.dir;
+    $("where").textContent = `Recorded in ${r.name}`; $("dir").textContent = storeText(r.store);
+    $("clear").hidden = !r.store || !r.store.count;
     document.title = `Recorded · ${r.name} · Untangle`;
     $("live").textContent = services && services.some((s) => s.state === "running") ? "Live: new requests appear as they happen" : "";
     if (tab === "methods" || methods) methods = (await api("/api/runs/methods")).methods;
@@ -68,6 +78,13 @@ async function refresh() {
 }
 
 $("list").addEventListener("click", async (e) => {
+  const pin = e.target.closest("button.pin");
+  if (pin) {
+    const on = pin.getAttribute("aria-pressed") !== "true";
+    try { await api("/api/runs/pin", { method: "POST", body: { trace: pin.dataset.pin, pinned: on } }); await refresh(); }
+    catch (err) { $("msg").className = "msg err"; $("msg").textContent = err.message; }
+    return;
+  }
   const b = e.target.closest("button.row");
   if (!b) return;
   if (b.dataset.key) { // a method: show (or hide) each time it ran
@@ -86,6 +103,11 @@ $("list").addEventListener("click", async (e) => {
 $("tab-hits").onclick = () => { tab = "hits"; render(); };
 $("tab-methods").onclick = async () => { tab = "methods"; render(); if (!methods) await refresh(); };
 $("search").oninput = render;
+$("clear").onclick = async () => {
+  if (!confirm("Remove every recording of this project, pinned ones too?")) return;
+  try { await api("/api/runs/clear", { method: "POST", body: {} }); methods = null; open = null; await refresh(); }
+  catch (err) { $("msg").className = "msg err"; $("msg").textContent = err.message; }
+};
 document.addEventListener("visibilitychange", refresh);
 setInterval(refresh, 2000);
 refresh();
