@@ -103,5 +103,52 @@ test("each project has its own store, under UNTANGLE_HOME; its limits come from 
   assert.deepEqual(projectLimits(a), { keep: 50, days: 1 });
   assert.deepEqual(projectLimits(b), {});
   const store = new RecordingStore(path.join(tmp("lim"), "s"), { keep: 50, days: -1, maxMB: "x" });
-  try { assert.deepEqual(store.limits, { keep: 50, days: 7, maxMB: 500 }, "nonsense is ignored"); } finally { store.close(); }
+  try { assert.deepEqual(store.limits, { keep: 50, days: 7, maxMB: 500, repeats: 3 }, "nonsense is ignored"); } finally { store.close(); }
+});
+
+test("a request repeated as it was (polling) keeps its newest 3; the older ones are folded with everything they called, and counted", () => {
+  const dir = path.join(tmp("fold"), "s");
+  let store = new RecordingStore(dir);
+  const t0 = Date.parse("2026-12-01T10:00:00Z");
+  const poll = (i, o = {}) => {
+    const trace = `f${String(i).padStart(31, "0")}`, at = t0 + i * 15_000;
+    const root = rec({ service: "views", trace, span: `v${i}`, request: { method: "GET", path: "/v1/w/w1/inbox", status: 200 }, startedAt: at,
+      hops: [{ span: `h${i}`, method: "POST", host: "access:80", path: "/authz/check", at: 1, end: 2, status: 200 }], ...o });
+    const child = rec({ service: "access", trace, span: `a${i}`, parentSpan: `h${i}`, request: { method: "POST", path: "/authz/check", status: 200 }, startedAt: at + 1 });
+    return { root, child, at };
+  };
+  try {
+    const polls = Array.from({ length: 10 }, (_, i) => poll(i));
+    for (const p of polls) {
+      store.add(p.child, { now: p.at + 2 }); // the service called answers first
+      store.add(p.root, { now: p.at + 3 });
+    }
+    store.settle(t0 + 10 * 15_000 + 60_000);
+    const inbox = store.hits(t0 + 10 * 15_000 + 60_000).filter((h) => h.title === "GET /v1/w/w1/inbox");
+    assert.deepEqual(inbox.map((h) => h.trace), [9, 8, 7].map((i) => polls[i].root.trace), "the newest 3 kept");
+    assert.deepEqual(inbox.map((h) => h.services), [["views", "access"], ["views", "access"], ["views", "access"]], "with what they called");
+    assert.deepEqual(inbox[0].folded, { count: 7, every: 15_000 }, "the newest says how many were folded, and how often it comes");
+    assert.equal(inbox[1].folded, undefined);
+    assert.equal(store.stats().count, 6, "the folded ones' recordings are gone, the called service's too");
+    assert.equal(store.stats().folded, 7);
+    assert.deepEqual(store.add(polls[0].child, { now: t0 + 10 * 15_000 + 61_000 }), { added: false, folded: true }, "a late recording of a folded request is dropped");
+
+    // not folded: another answer (an error), a pinned one, a POST repeated, a different path
+    store.add(poll(20, { request: { method: "GET", path: "/v1/w/w1/inbox", status: 500 } }).root, { now: t0 + 400_000 });
+    for (let i = 0; i < 5; i++) store.add(rec({ service: "views", request: { method: "POST", path: "/v1/w/w1/inbox", status: 200 }, startedAt: t0 + 500_000 + i }), { now: t0 + 500_000 + i });
+    store.pin(polls[7].root.trace);
+    for (const i of [30, 31, 32]) store.add(poll(i).root, { now: t0 + i * 15_000 });
+    const hits = store.hits(t0 + 40 * 15_000);
+    assert.equal(hits.filter((h) => h.title === "GET /v1/w/w1/inbox").length, 5, "the 500, the pinned one and the newest 3");
+    assert.ok(hits.some((h) => h.trace === polls[7].root.trace && h.pinned), "pinned: kept, and not one of the 3");
+    assert.equal(hits.filter((h) => h.title === "POST /v1/w/w1/inbox").length, 5, "a POST changes things: never folded");
+    assert.equal(store.stats().folded, 9);
+  } finally { store.close(); }
+  store = new RecordingStore(dir);
+  try { assert.equal(store.stats().folded, 9, "the counts are kept"); } finally { store.close(); }
+  store = new RecordingStore(path.join(tmp("nofold"), "s"), { repeats: 0 });
+  try {
+    for (let i = 0; i < 6; i++) store.add(rec({ request: { method: "GET", path: "/same", status: 200 } }), { now: t0 + i });
+    assert.equal(store.hits(t0 + 60_000).length, 6, "repeats: 0 folds nothing");
+  } finally { store.close(); }
 });

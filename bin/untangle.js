@@ -354,7 +354,8 @@ untangled.json, to check and edit:
 are followed (the server they restart is recorded too); other servers' --reload is left out while recording.
 
 The recordings are kept outside the folder, in ~/.untangled/projects/ (UNTANGLE_HOME moves it): the newest 2,000
-requests, for 7 days, up to 500 MB. Change that in untangled.json: "recordings": { "keep": 5000, "days": 3, "maxMB": 1000 }.
+requests, for 7 days, up to 500 MB; a request polled again and again as it was keeps its newest 3. Change that in
+untangled.json: "recordings": { "keep": 5000, "days": 3, "maxMB": 1000, "repeats": 3 }.
 
 With Docker Compose (a compose.yaml or docker-compose.yml in the folder, or up to two folders down such as
 deploy/compose/, or named with --compose-file; and no services in untangled.json),

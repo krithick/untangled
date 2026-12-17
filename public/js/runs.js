@@ -23,7 +23,14 @@ function storeText(st) {
   if (!st) return "";
   const { keep, days, maxMB } = st.limits;
   return `${plural(st.count, "recording")} · ${size(st.bytes)} · kept in ${st.dir}, the newest ${keep.toLocaleString()}` +
-    `${days ? ` for ${plural(days, "day")}` : ""}, up to ${maxMB.toLocaleString()} MB${st.pinned ? ` (and ${plural(st.pinned, "pinned request")})` : ""}`;
+    `${days ? ` for ${plural(days, "day")}` : ""}, up to ${maxMB.toLocaleString()} MB${st.pinned ? ` (and ${plural(st.pinned, "pinned request")})` : ""}` +
+    `${st.folded ? ` · ${st.folded.toLocaleString()} repeated ${st.folded === 1 ? "request" : "requests"} folded` : ""}`;
+}
+/* "· 182 more like it folded, about every 15 s": a request repeated as it was (polling), whose older ones were folded. */
+function foldedText(f) {
+  if (!f) return "";
+  const every = f.every == null ? "" : f.every < 1500 ? ", about every second" : f.every < 90_000 ? `, about every ${Math.round(f.every / 1000)} s` : `, about every ${Math.round(f.every / 60_000)} min`;
+  return ` · <span class="folded" title="The same request, answered the same way: only the newest are kept">${f.count.toLocaleString()} more like it folded${every}</span>`;
 }
 
 function render() {
@@ -40,7 +47,7 @@ function render() {
   if (tab === "hits") {
     const list = useful.filter((h) => has(h.title, ...h.services));
     rows = list.map((h) => `<li class="with-dbg"><button class="row" data-trace="${esc(h.trace)}" title="Open its flow as a diagram"><span class="fname"><b>${esc(h.title)}</b><span class="svc">${esc(h.services.join(" → "))}</span></span>` +
-      `<span class="fmeta">${plural(h.calls, "call")}${failed(h.errors)} · ${ms(h.duration)} · ${ago(h.startedAt)}</span></button>` +
+      `<span class="fmeta">${plural(h.calls, "call")}${failed(h.errors)} · ${ms(h.duration)} · ${ago(h.startedAt)}${foldedText(h.folded)}</span></button>` +
       `<button class="dbg-link pin" data-pin="${esc(h.trace)}" aria-pressed="${!!h.pinned}" title="${h.pinned ? "Pinned: kept whatever the limits. Click to unpin" : "Keep it whatever the limits"}">${h.pinned ? "Pinned" : "Pin"}</button>` +
       `<a class="dbg-link" href="/debug?trace=${encodeURIComponent(h.trace)}" title="Step through it line by line">Debug</a></li>`);
   } else {

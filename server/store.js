@@ -9,7 +9,9 @@
    gzip-compressed, read only when one is opened (a diagram, the debugger, one method's calls).
 
    It keeps the newest `keep` recordings (2,000), none older than `days` (7) and no more than `maxMB` (500) in all;
-   the requests a person pinned are kept whatever their age. No dependencies beyond Node itself. */
+   the requests a person pinned are kept whatever their age. A request repeated as it was (polling: the same GET,
+   HEAD or OPTIONS of the same path from the same service, answered with the same status) is kept `repeats` times
+   (3), the newest; the older ones are folded: their recordings removed, and counted. No dependencies beyond Node itself. */
 import { DatabaseSync } from "node:sqlite";
 import fs from "node:fs";
 import os from "node:os";
@@ -18,7 +20,17 @@ import zlib from "node:zlib";
 import crypto from "node:crypto";
 import { recordingSummary, summarizeRecordings, linkOutbox } from "../public/js/trace.js";
 
-export const DEFAULT_LIMITS = { keep: 2000, days: 7, maxMB: 500 };
+export const DEFAULT_LIMITS = { keep: 2000, days: 7, maxMB: 500, repeats: 3 };
+const SETTLE_MS = 5000;        // a request is judged (repeated or not) once nothing new came for it in this long
+const FOLDED_MEMORY_MS = 600_000; // how long a folded request's late recordings are still recognised and dropped
+const POLLED = new Set(["GET", "HEAD", "OPTIONS"]);
+
+/** What makes a request the repeat of another (repeatKey), from the summary of its first recording, or null. */
+export function repeatKey(s) {
+  const r = s && s.request;
+  if (!r || !POLLED.has(String(r.method || "").toUpperCase())) return null;
+  return `${s.service || "service"}|${String(r.method).toUpperCase()}|${r.path || "/"}|${r.status ?? ""}`;
+}
 
 /** Where the store of the project in root lives: its own folder under ~/.untangled/projects. */
 export function storeDir(root) {
@@ -67,6 +79,7 @@ export class RecordingStore {
       CREATE INDEX IF NOT EXISTS recordings_added ON recordings(added_at);
       CREATE TABLE IF NOT EXISTS pins (trace TEXT PRIMARY KEY);
       CREATE TABLE IF NOT EXISTS imported (file TEXT PRIMARY KEY, mtime REAL NOT NULL);
+      CREATE TABLE IF NOT EXISTS folds (key TEXT PRIMARY KEY, count INTEGER NOT NULL, first_at REAL NOT NULL, last_at REAL NOT NULL);
     `);
     this.q = {
       insert: this.db.prepare("INSERT OR IGNORE INTO recordings (trace, span, service, added_at, size, summary, doc) VALUES (?, ?, ?, ?, ?, ?, ?)"),
@@ -76,6 +89,8 @@ export class RecordingStore {
       unpin: this.db.prepare("DELETE FROM pins WHERE trace = ?"),
       imported: this.db.prepare("SELECT mtime FROM imported WHERE file = ?"),
       markImported: this.db.prepare("INSERT OR REPLACE INTO imported (file, mtime) VALUES (?, ?)"),
+      fold: this.db.prepare("INSERT INTO folds (key, count, first_at, last_at) VALUES (?, 1, ?, ?) ON CONFLICT(key) DO UPDATE SET " +
+        "count = count + 1, first_at = MIN(first_at, excluded.first_at), last_at = MAX(last_at, excluded.last_at)"),
     };
     this.rows = new Map(); // id → { id, addedAt, size, summary }: what the page lists, without reading the recordings
     for (const r of this.db.prepare("SELECT id, added_at, size, summary FROM recordings").iterate()) {
@@ -85,6 +100,94 @@ export class RecordingStore {
     this.bytes = [...this.rows.values()].reduce((t, r) => t + r.size, 0);
     this.removedSinceVacuum = 0;
     this.version = 0; // goes up with every change, for the page to know when to ask again
+    // Repeats: the recordings of each trace (as it came, before any linking), the traces still being judged
+    // (trace → when its last recording came), each judged trace's repeat key, the traces kept for each key (oldest
+    // first), what was folded per key, and the traces folded lately (trace → until when its late recordings are dropped)
+    this.byTrace = new Map(); this.pending = new Map(); this.keyOf = new Map(); this.kept = new Map(); this.folded = new Map();
+    this.folds = new Map(this.db.prepare("SELECT key, count, first_at, last_at FROM folds").all().map((r) => [r.key, { count: r.count, firstAt: r.first_at, lastAt: r.last_at }]));
+    for (const r of this.rows.values()) {
+      this.index(r);
+      this.pending.set(r.summary.trace, Math.max(this.pending.get(r.summary.trace) || 0, r.addedAt));
+    }
+    this.settle(Infinity);
+  }
+
+  index(r) {
+    const t = r.summary.trace;
+    if (!this.byTrace.has(t)) this.byTrace.set(t, new Set());
+    this.byTrace.get(t).add(r.id);
+  }
+
+  /** Removes one recording, from the database (the caller's transaction) and from memory. */
+  drop(id) {
+    const r = this.rows.get(id);
+    if (!r) return;
+    this.q.del.run(id);
+    this.rows.delete(id);
+    this.bytes -= r.size;
+    const t = r.summary.trace, ids = this.byTrace.get(t);
+    if (ids) { ids.delete(id); if (!ids.size) this.forget(t); }
+  }
+
+  /** A trace with no recordings left: out of the repeat bookkeeping too. */
+  forget(trace) {
+    this.byTrace.delete(trace); this.pending.delete(trace);
+    const key = this.keyOf.get(trace);
+    if (key) { this.keyOf.delete(trace); const list = this.kept.get(key) || []; const i = list.findIndex((k) => k.trace === trace); if (i >= 0) list.splice(i, 1); }
+  }
+
+  /** The first recording of a trace: the one no other recording of it called (the earliest, if several). */
+  rootOf(trace) {
+    const sums = [...(this.byTrace.get(trace) || [])].map((id) => this.rows.get(id).summary);
+    const spans = new Set(sums.flatMap((s) => (s.hops || []).map((h) => h.span)));
+    return sums.filter((s) => !s.parentSpan || !spans.has(s.parentSpan)).sort((a, b) => (a.startedAt || 0) - (b.startedAt || 0))[0] || null;
+  }
+
+  /** Judges the traces nothing new came for in SETTLE_MS (all of them with Infinity): a repeated request keeps its
+      newest `repeats` (pinned ones aside), and the older ones are folded. Returns how many were folded. */
+  settle(now = Date.now()) {
+    for (const [t, until] of this.folded) if (until < now && now !== Infinity) this.folded.delete(t);
+    const ready = [...this.pending].filter(([, at]) => now === Infinity || at <= now - SETTLE_MS).map(([t]) => t);
+    if (!ready.length) return 0;
+    const touched = new Set();
+    for (const t of ready) {
+      this.pending.delete(t);
+      if (this.keyOf.has(t) || !this.byTrace.has(t)) continue;
+      const root = this.rootOf(t), key = root && repeatKey(root);
+      if (!key) continue;
+      this.keyOf.set(t, key);
+      if (!this.kept.has(key)) this.kept.set(key, []);
+      this.kept.get(key).push({ trace: t, startedAt: root.startedAt || 0 });
+      touched.add(key);
+    }
+    const max = this.limits.repeats;
+    if (!max) return 0;
+    let folded = 0;
+    for (const key of touched) {
+      const list = this.kept.get(key).sort((a, b) => a.startedAt - b.startedAt);
+      let unpinned = list.filter((k) => !this.pins.has(k.trace)).length;
+      for (const k of [...list]) {
+        if (unpinned <= max) break;
+        if (this.pins.has(k.trace)) continue;
+        this.foldTrace(k.trace, key, k.startedAt, now);
+        unpinned--; folded++;
+      }
+    }
+    if (folded) { this.version++; this.vacuumSoon(folded); }
+    return folded;
+  }
+
+  foldTrace(trace, key, startedAt, now) {
+    this.db.exec("BEGIN");
+    try {
+      for (const id of [...(this.byTrace.get(trace) || [])]) this.drop(id);
+      this.q.fold.run(key, startedAt, startedAt);
+      this.db.exec("COMMIT");
+    } catch (e) { this.db.exec("ROLLBACK"); throw e; }
+    this.forget(trace);
+    const f = this.folds.get(key) || { count: 0, firstAt: startedAt, lastAt: startedAt };
+    this.folds.set(key, { count: f.count + 1, firstAt: Math.min(f.firstAt, startedAt), lastAt: Math.max(f.lastAt, startedAt) });
+    if (now !== Infinity) this.folded.set(trace, now + FOLDED_MEMORY_MS);
   }
 
   close() { try { this.db.close(); } catch { /* closed */ } }
@@ -97,13 +200,22 @@ export class RecordingStore {
     else if (Buffer.isBuffer(input) || typeof input === "string") { const text = String(input); doc = JSON.parse(text); gz = zlib.gzipSync(text, { level: 6 }); }
     else { doc = input; gz = zlib.gzipSync(JSON.stringify(doc), { level: 6 }); }
     if (!isRecording(doc)) throw Object.assign(new Error("That isn't a recording made by Untangle's recorder."), { status: 400 });
+    if (this.folded.has(doc.trace)) return { added: false, folded: true }; // a late recording of a request folded already
     const summary = recordingSummary(doc);
     const r = this.q.insert.run(doc.trace, String(doc.span || ""), summary.service, now, gz.length, JSON.stringify(summary), gz);
     if (!r.changes) return { added: false };
     const id = Number(r.lastInsertRowid);
-    this.rows.set(id, { id, addedAt: now, size: gz.length, summary });
+    const row = { id, addedAt: now, size: gz.length, summary };
+    this.rows.set(id, row);
+    this.index(row);
     this.bytes += gz.length;
     this.version++;
+    if (this.keyOf.has(summary.trace)) { // judged already, and now it has more: judged again, as it is now
+      const key = this.keyOf.get(summary.trace); this.keyOf.delete(summary.trace);
+      const list = this.kept.get(key) || []; const i = list.findIndex((k) => k.trace === summary.trace); if (i >= 0) list.splice(i, 1);
+    }
+    this.pending.set(summary.trace, now);
+    this.settle(now);
     this.prune(now);
     return { added: true };
   }
@@ -120,13 +232,11 @@ export class RecordingStore {
     try {
       for (const r of candidates) {
         if (!(count > keep || bytes > maxBytes || r.addedAt < tooOld)) break;
-        this.q.del.run(r.id);
-        this.rows.delete(r.id);
+        this.drop(r.id);
         count--; bytes -= r.size; removed++;
       }
       this.db.exec("COMMIT");
     } catch (e) { this.db.exec("ROLLBACK"); throw e; }
-    this.bytes = bytes;
     if (removed) { this.version++; this.vacuumSoon(removed); }
     return removed;
   }
@@ -161,8 +271,19 @@ export class RecordingStore {
     return linkOutbox(docs).filter((d) => d.trace === trace).sort((a, b) => (a.startedAt || 0) - (b.startedAt || 0));
   }
 
-  /** One entry per API hit, newest first, as summarizeRecordings makes them, each with pinned. */
-  hits() { return summarizeRecordings(this.summaries()).map((h) => ({ ...h, pinned: this.pins.has(h.trace) })); }
+  /** One entry per API hit, newest first, as summarizeRecordings makes them, each with pinned; the newest kept of
+      a repeated request has folded: { count, every } (how many older ones were folded, and about how often it
+      comes, in ms). */
+  hits(now = Date.now()) {
+    this.settle(now);
+    const newest = new Map([...this.kept].map(([key, list]) => [list.reduce((a, b) => (b.startedAt >= a.startedAt ? b : a), list[0])?.trace, key]));
+    return summarizeRecordings(this.summaries()).map((h) => {
+      const key = newest.get(h.trace), f = key && this.folds.get(key);
+      const all = f ? f.count + this.kept.get(key).length : 0;
+      const last = f ? Math.max(f.lastAt, ...this.kept.get(key).map((k) => k.startedAt)) : 0;
+      return { ...h, pinned: this.pins.has(h.trace), ...(f ? { folded: { count: f.count, every: all > 1 ? Math.round((last - f.firstAt) / (all - 1)) : null } } : {}) };
+    });
+  }
 
   pin(trace, on = true) {
     if (on) { this.q.pin.run(trace); this.pins.add(trace); } else { this.q.unpin.run(trace); this.pins.delete(trace); }
@@ -171,15 +292,17 @@ export class RecordingStore {
 
   /** Removes every recording, pinned ones too. */
   clear() {
-    this.db.exec("DELETE FROM recordings; DELETE FROM pins;");
+    this.db.exec("DELETE FROM recordings; DELETE FROM pins; DELETE FROM folds;");
     this.rows.clear(); this.pins.clear(); this.bytes = 0; this.version++;
+    for (const m of [this.byTrace, this.pending, this.keyOf, this.kept, this.folded, this.folds]) m.clear();
     try { this.db.exec("PRAGMA incremental_vacuum"); } catch { /* next time */ }
   }
 
   stats() {
     let oldest = null;
     for (const r of this.rows.values()) if (oldest === null || r.addedAt < oldest) oldest = r.addedAt;
-    return { count: this.rows.size, bytes: this.bytes, oldest, pinned: this.pins.size, limits: this.limits, dir: shortPath(this.dir) };
+    const folded = [...this.folds.values()].reduce((t, f) => t + f.count, 0);
+    return { count: this.rows.size, bytes: this.bytes, oldest, pinned: this.pins.size, folded, limits: this.limits, dir: shortPath(this.dir) };
   }
 
   /** Adds the recordings in a folder: the inbox (each file removed once it's in; one changed in the last second
