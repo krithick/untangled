@@ -352,6 +352,8 @@ untangled.json, to check and edit:
 "run" is the command you'd type in that folder. A virtualenv in the service's folder or the main folder
 (.venv, venv) is used when there is one; or set "python". uvicorn's, hypercorn's, Flask's and Django's reloaders
 are followed (the server they restart is recorded too); other servers' --reload is left out while recording.
+Node services (node, npm start, npx, nodemon...) are recorded too: their requests, calls out and the calls of your
+functions (loaded with NODE_OPTIONS=--import; Node 18.19 or newer).
 
 The recordings are kept outside the folder, in ~/.untangled/projects/ (UNTANGLE_HOME moves it): the newest 2,000
 requests, for 7 days, up to 500 MB; a request polled again and again as it was keeps its newest 3. Change that in

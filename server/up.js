@@ -16,9 +16,16 @@
 import fs from "node:fs";
 import path from "node:path";
 import { spawn } from "node:child_process";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 const TRACER = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "bin", "flowtrace.py");
+/* The Node recorder, loaded into a Node service with NODE_OPTIONS=--import (bin/untangle-node.mjs). */
+export const NODE_RECORDER = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "bin", "untangle-node.mjs");
+const NODE_PROGRAMS = new Set(["node", "nodejs", "npm", "npx", "yarn", "pnpm", "nodemon", "ts-node", "tsx", "nest", "next"]);
+/** Does this command start Node (node, npm start, npx, nodemon...)? Its first word, without a path or .cmd/.exe. */
+export const looksNode = (tokens) => !!tokens && !!tokens.length && NODE_PROGRAMS.has(String(tokens[0]).split(/[\\/]/).pop().replace(/\.(cmd|exe|ps1)$/i, "").toLowerCase());
+/** NODE_OPTIONS with the Node recorder added to what was there. */
+export const withNodeRecorder = (existing) => `${existing ? existing + " " : ""}--import=${pathToFileURL(NODE_RECORDER).href}`;
 export const CONFIG = "untangled.json";
 const SKIP = new Set(["node_modules", "venv", "env", "__pycache__", "site-packages", "dist", "build", "docs", "doc", "tests", "test",
   "untangled-runs", "migrations", "static", "templates", "scripts", "notebooks"]);
@@ -134,6 +141,22 @@ function detectIn(dir, port) {
     m = FLASK_APP.exec(text);
     if (m) return [{ run: `flask --app ${mod}:${m[1]} run --port ${port()}`, why: `Flask app in ${parts.join("/")}`, port: true }];
   }
+  return detectNode(dir);
+}
+
+/* A Node service: package.json's start script, else a file that starts a server. A frontend's dev server (Vite,
+   webpack, Create React App, Angular, Parcel) isn't one: recording it would mostly record files being served. */
+const FRONTEND_DEV = /\b(vite|react-scripts|webpack(-dev-server)?|ng serve|parcel|astro dev|nuxt dev|svelte-kit dev)\b/;
+const NODE_SERVES = /\b(createServer|\.listen\s*\(|fastify\s*\(|new Koa\b|NestFactory\.create)/;
+function detectNode(dir) {
+  let pkg = null;
+  try { pkg = JSON.parse(readSmall(path.join(dir, "package.json")) || "null"); } catch { /* not JSON */ }
+  const start = pkg && pkg.scripts && typeof pkg.scripts.start === "string" ? pkg.scripts.start : null;
+  if (start && !FRONTEND_DEV.test(start)) return [{ run: "npm start", why: "package.json start script" }];
+  if (start) return [];
+  for (const f of ["server.js", "server.mjs", "app.js", "app.mjs", "index.js", "index.mjs", "main.js", "main.mjs"]) {
+    if (fs.existsSync(path.join(dir, f)) && NODE_SERVES.test(readSmall(path.join(dir, f)))) return [{ run: `node ${f}`, why: `${f} starts a server` }];
+  }
   return [];
 }
 
@@ -205,9 +228,17 @@ export function startServices(root, cfg, { runs, only, lines: recordLines = true
     } else { // not Python (a Node gateway, a database...), or "record": false: started as it is, so the others can reach it
       const { tokens, env } = splitCommand(s.run);
       python = tokens[0];
-      st.recorded = false;
-      st.notes = ["not recorded: started as it is"];
-      const opts = { cwd: dir, env: { ...process.env, ...env, ...(s.env || {}) }, stdio: ["ignore", "pipe", "pipe"] };
+      const base = { ...process.env, ...env, ...(s.env || {}) };
+      let runEnv = base;
+      if (s.record !== false && looksNode(tokens)) { // Node: recorded by the Node recorder, loaded through NODE_OPTIONS
+        st.recorded = true;
+        st.notes = ["Node: its requests, calls out and the calls of your functions (not each line yet)"];
+        runEnv = { ...base, ...recorderEnv, NODE_OPTIONS: withNodeRecorder(base.NODE_OPTIONS), UNTANGLE_SERVICE: s.name, UNTANGLE_ROOT: root, UNTANGLE_RUNS: runs };
+      } else {
+        st.recorded = false;
+        st.notes = ["not recorded: started as it is"];
+      }
+      const opts = { cwd: dir, env: runEnv, stdio: ["ignore", "pipe", "pipe"] };
       // On Windows through cmd.exe (npm, yarn and the like are .cmd files), as one command line: given separately,
       // the arguments would reach it unquoted, and a path with a space in it ("C:\Program Files\...") would break
       child = process.platform === "win32" ? spawn(tokens.map(winQuote).join(" "), [], { ...opts, shell: true }) : spawn(tokens[0], tokens.slice(1), opts);

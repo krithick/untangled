@@ -175,8 +175,8 @@ test("untangled up starts every service, records a checkout across them, and sto
     const checkout = hits.find((h) => h.title === "POST /checkout");
     assert.deepEqual(checkout.services, ["orders", "payments"]);
     const status = (await (await fetch(`http://localhost:${ui}/api/runs`)).json()).services;
-    assert.deepEqual(status.map((s) => [s.name, s.state, s.recorded !== false]), [["payments", "running", true], ["orders", "running", true], ["gateway", "running", false]],
-      "a service that isn't Python is started too, without recording");
+    assert.deepEqual(status.map((s) => [s.name, s.state, s.recorded !== false]), [["payments", "running", true], ["orders", "running", true], ["gateway", "running", true]],
+      "a Node service is started and recorded too, by the Node recorder");
     assert.match(out, /gateway +\| gateway up/);
     assert.match(out, /payments \| /, "each service's output, labelled");
     const page = await fetch(`http://localhost:${ui}/runs`);
@@ -228,7 +228,8 @@ test("Compose: the compose file is found in a folder below (deploy/compose/), an
   assert.deepEqual(by.views.command.slice(0, 3), ["uv", "run", "python"]);
   assert.deepEqual(by.views.command.slice(-3), ["-m", "uvicorn", "views_service.main:app"]);
   assert.deepEqual(plan.override.services.views.entrypoint, [], "the uv entrypoint is folded into the command");
-  assert.equal(by.tool.recorded, false);
+  assert.deepEqual([by.tool.recorded, plan.override.services.tool.command, plan.override.services.tool.environment.NODE_OPTIONS.includes("untangle-node.mjs")], [true, undefined, true],
+    "uv run node: Node, recorded through NODE_OPTIONS, its command as it was");
 });
 
 test("Compose: Python services get the recorder in their container; databases and the rest run as they are", () => {
@@ -401,4 +402,29 @@ test("Compose: each recorded service sends its recordings to the server, as host
   assert.deepEqual(linux.api.volumes, ["/t.py:/untangled/flowtrace.py:ro", "/inbox:/untangled/runs"], "the inbox, for when it can't reach the server");
   const desktop = planCompose(config, { runs: "/inbox", tracer: "/t.py", collector }).override.services;
   assert.equal(desktop.api.extra_hosts, undefined, "Docker Desktop knows host.docker.internal");
+});
+
+test("Node services are found (a start script, or a file that starts a server) and recorded: with untangled up, and with Compose", async () => {
+  const { looksNode } = await import("../server/up.js");
+  const dir = tmp("detect-node");
+  write(dir, {
+    "gateway/package.json": JSON.stringify({ scripts: { start: "node src/server.js" } }),
+    "web/package.json": JSON.stringify({ scripts: { start: "vite --port 5173" } }),
+    "hooks/index.mjs": "import express from 'express';\nconst app = express();\napp.listen(3000);\n",
+    "scripts/tool.js": "console.log('not a server');\n",
+  });
+  assert.deepEqual(detectServices(dir).map(({ name, run }) => [name, run]), [["gateway", "npm start"], ["hooks", "node index.mjs"]],
+    "a frontend's dev server (vite) isn't one; nor is a script that serves nothing");
+  assert.deepEqual([["npm", "start"], ["node", "a.js"], ["C:\\nodejs\\npx.cmd", "x"], ["nodemon"], ["python3", "a.py"], ["bun", "a.ts"]].map(looksNode), [true, true, true, true, false, false]);
+
+  const config = { name: "p", services: { web: { image: "node:22", command: ["npm", "start"], working_dir: "/srv/web", volumes: [], environment: { NODE_OPTIONS: "--max-old-space-size=512" } },
+    api: { image: "python:3.12", command: ["python", "app.py"], working_dir: "/app" } } };
+  const plan = planCompose(config, { runs: "/inbox", tracer: "/t.py", nodeRecorder: "/u/untangle-node.mjs", collector: { url: "http://host.docker.internal:1/api/ingest", token: "t" }, hostGateway: true });
+  const web = plan.override.services.web;
+  assert.equal(web.command, undefined, "its own command, as it is");
+  assert.equal(web.environment.NODE_OPTIONS, "--max-old-space-size=512 --import=file:///untangled/untangle-node.mjs", "the service's own NODE_OPTIONS kept");
+  assert.deepEqual([web.environment.UNTANGLE_SERVICE, web.environment.UNTANGLE_ROOT, web.environment.UNTANGLE_COLLECTOR], ["web", "/srv/web", "http://host.docker.internal:1/api/ingest"]);
+  assert.deepEqual(web.volumes.map((v) => v.replace(/^.*?:(?=\/untangled)/, "")), ["/untangled/untangle-node.mjs:ro", "/untangled/node_modules/acorn:ro", "/untangled/runs"]);
+  assert.ok(plan.services.find((s) => s.name === "web").recorded);
+  assert.ok(plan.override.services.api.command.includes("/untangled/flowtrace.py"), "the Python one as before");
 });

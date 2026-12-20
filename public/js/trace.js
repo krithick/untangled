@@ -939,7 +939,7 @@ const whereAt = (file, line, src) => (file && line ? `${file}:${line}${src ? " "
 function callNode(c, from, to, kids) {
   const hasValue = c.returns && c.returns !== "None";
   const n = { from, to, kids, error: !!c.error,
-    label: c.name === "__init__" ? `new ${c.cls || "object"}(${argText(c)})` : `${c.name}(${argText(c)})`,
+    label: c.name === "__init__" || (c.name === "constructor" && c.cls) ? `new ${c.cls || "object"}(${argText(c)})` : `${c.name}(${argText(c)})`,
     reply: c.error ? `raises ${c.error}` : hasValue ? `returns ${c.returns}` : "returns",
     callAt: whereAt(c.callFile, c.callLine, c.callCode) || whereAt(c.file, c.line, c.defCode),
     retAt: whereAt(c.file, c.returnLine, c.returnCode),

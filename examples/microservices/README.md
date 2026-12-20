@@ -1,8 +1,14 @@
-# Follow one API hit through two services
+# Follow one API hit through several services
 
-`orders` (a WSGI app) takes `POST /checkout`, reserves stock, and calls `payments` (Python's built-in HTTP server) over HTTP to charge the card.
+`orders` (a WSGI app) takes `POST /checkout`, reserves stock, and calls `payments` (Python's built-in HTTP server) over HTTP to charge the card. In front of them, `gateway` (Node, no packages) takes `POST /checkout` too, checks the cart (`cart.cjs`) and calls `orders` with `fetch`.
 
-The quickest way: from this folder, `npx github:krithick/untangled up` finds both services, starts them recorded and opens a live page of every request and method.
+The quickest way: from this folder, `npx github:krithick/untangled up` finds the three services, starts them recorded and opens a live page of every request and method. Send a checkout through the gateway, and it's one request from Node into Python and on:
+
+```bash
+curl -X POST localhost:8800/checkout
+```
+
+The rest of this page records the two Python services by hand, without `up`.
 
 Or run each service under the recorder yourself, with the same runs folder. Use two terminals, starting in this folder:
 

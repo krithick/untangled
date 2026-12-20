@@ -13,9 +13,13 @@ import fs from "node:fs";
 import path from "node:path";
 import { spawn, spawnSync, execFile } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { splitCommand, recorderArgs } from "./up.js";
+import { createRequire } from "node:module";
+import { splitCommand, recorderArgs, looksNode, NODE_RECORDER } from "./up.js";
 
 const TRACER = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "bin", "flowtrace.py");
+/* The Node recorder and the parser it needs (acorn), mounted into a Node service: /untangled/node_modules/acorn is
+   where the recorder, at /untangled/untangle-node.mjs, looks for it. */
+const ACORN = path.dirname(createRequire(import.meta.url).resolve("acorn/package.json"));
 export const COMPOSE_FILES = ["compose.yaml", "compose.yml", "docker-compose.yaml", "docker-compose.yml"];
 // Programs that show a service is Python. Anything else (redis-server, postgres, nginx, a Go binary...) is left alone.
 const PY_PROGRAMS = new Set(["uvicorn", "gunicorn", "hypercorn", "daphne", "granian", "celery", "flask", "fastapi", "django-admin",
@@ -123,7 +127,7 @@ function hostPath(svc, dir) {
 /** Decides, for every service, whether and how it is recorded. images: name → imageInfo() (or null).
     record: names to record even if they don't look like Python; skip: names never to record.
     Returns { services: [{ name, recorded, why, notes, command?, entrypoint?, workdir, hostRoot }], override }. */
-export function planCompose(config, { runs, images = {}, record = [], skip = [], only = null, lines = true, tracer = TRACER, collector = null, hostGateway = false }) {
+export function planCompose(config, { runs, images = {}, record = [], skip = [], only = null, lines = true, tracer = TRACER, nodeRecorder = NODE_RECORDER, collector = null, hostGateway = false }) {
   const services = [], override = { services: {} };
   for (const [name, svc] of Object.entries(config.services || {})) {
     const image = svc.image || `${config.name}-${name}`;
@@ -139,6 +143,26 @@ export function planCompose(config, { runs, images = {}, record = [], skip = [],
     const uv = entry.length ? splitUv([...entry, ...(cmd || [])]) : splitUv(cmd);
     const fold = looksPython(entry) || (!!uv && entry.length > 0);
     const program = uv ? uv.rest : fold ? [...entry, ...(cmd || [])] : (cmd || []);
+    // Collector: { url, token }: where the recorder sends each recording (the Untangle server, reached from the
+    // container as host.docker.internal); /untangled/runs is the store's inbox, for when it can't reach it.
+    const sendTo = collector ? { UNTANGLE_COLLECTOR: collector.url, UNTANGLE_TOKEN: collector.token } : {};
+    // Docker Desktop knows host.docker.internal; Docker on Linux, only when told (host-gateway: the host's address)
+    const hosts = collector && hostGateway ? { extra_hosts: ["host.docker.internal:host-gateway"] } : {};
+    if (!looksPython(program) && looksNode(program)) { // Node: its own command, with the Node recorder through NODE_OPTIONS
+      const root = (svc.working_dir || (info && info.workdir) || "").replace(/\/+$/, "");
+      if (!root || root === "/") { plan.why = "its working directory is / (set working_dir, so only your code is recorded)"; continue; }
+      const hostRoot = hostPath(svc, root);
+      Object.assign(plan, { recorded: true, workdir: root, hostRoot, notes: ["Node: its requests, calls out and the calls of your functions (not each line yet)"] });
+      if (!hostRoot) plan.notes.push("its code isn't mounted from this folder: the debugger shows the same files here if it finds them, else what the recording kept");
+      const own = svc.environment && svc.environment.NODE_OPTIONS;
+      override.services[name] = {
+        environment: { ...recorderEnv(), ...sendTo, NODE_OPTIONS: `${own ? own + " " : ""}--import=file:///untangled/untangle-node.mjs`, UNTANGLE_SERVICE: name,
+          UNTANGLE_ROOT: root, ...(hostRoot ? { UNTANGLE_HOST_ROOT: hostRoot } : {}), UNTANGLE_RUNS: "/untangled/runs" },
+        volumes: [`${nodeRecorder}:/untangled/untangle-node.mjs:ro`, `${ACORN}:/untangled/node_modules/acorn:ro`, `${runs}:/untangled/runs`],
+        ...hosts,
+      };
+      continue;
+    }
     if (!looksPython(program) && !record.includes(name)) { plan.why = program.length ? `${program[0]} isn't a Python program` : "no command"; continue; }
     let parsed;
     try { parsed = recorderArgs(program.map((t) => (/\s/.test(t) ? JSON.stringify(t) : t)).join(" ")); } catch (e) { plan.why = e.message; continue; }
@@ -155,16 +179,13 @@ export function planCompose(config, { runs, images = {}, record = [], skip = [],
     const command = uv ? [...uv.prefix, "python", ...recArgs] // uv run python: the project's environment, as uv would run it
       : python ? [python, ...recArgs]
       : ["sh", "-c", 'exec "$(command -v python || command -v python3)" "$@"', "untangled", ...recArgs];
-    // collector: { url, token }: where the recorder sends each recording (the Untangle server, reached from the
-    // container as host.docker.internal); /untangled/runs is the store's inbox, for when it can't reach it
-    const env = { ...recorderEnv(), ...parsed.env, ...(collector ? { UNTANGLE_COLLECTOR: collector.url, UNTANGLE_TOKEN: collector.token } : {}), PYTHONUNBUFFERED: "1" };
+    const env = { ...recorderEnv(), ...parsed.env, ...sendTo, PYTHONUNBUFFERED: "1" };
     override.services[name] = {
       ...(fold ? { entrypoint: [] } : {}),
       command,
       environment: env,
       volumes: [`${tracer}:/untangled/flowtrace.py:ro`, `${runs}:/untangled/runs`],
-      // Docker Desktop knows host.docker.internal; Docker on Linux, only when told (host-gateway: the host's address)
-      ...(collector && hostGateway ? { extra_hosts: ["host.docker.internal:host-gateway"] } : {}),
+      ...hosts,
     };
     plan.command = command;
   }
