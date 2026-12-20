@@ -150,3 +150,68 @@ test("the recorder works as it's mounted into a container (beside its own acorn)
     assert.match(ex.log(), /couldn't send a recording to Untangle at http:\/\/127\.0\.0\.1:9\/api\/ingest/);
   } finally { ex.stop(); }
 });
+
+/* ---- database calls: test/node-db/server.mjs, one route per driver, each run when its server is listening ---- */
+import net from "node:net";
+const listening = (port) => new Promise((resolve) => { const s = net.connect(port, "127.0.0.1"); s.once("connect", () => { s.destroy(); resolve(true); }); s.once("error", () => resolve(false)); s.setTimeout(500, () => { s.destroy(); resolve(false); }); });
+
+test("a Node service's database calls are recorded: pg, ioredis, node:sqlite, MongoDB and mysql2 (those whose server is running)", { timeout: 90000 }, async (t) => {
+  const runs = tmp("node-db-runs"), port = 20000 + Math.floor(Math.random() * 20000), dir = path.join(root, "test/node-db");
+  const srv = spawn(process.execPath, ["server.mjs"], { cwd: dir, env: { ...process.env, PORT: String(port), NODE_OPTIONS: `--import=${pathToFileURL(path.join(root, "bin/untangle-node.mjs")).href}`,
+    UNTANGLE_SERVICE: "db", UNTANGLE_ROOT: dir, UNTANGLE_RUNS: runs, UNTANGLE_COLLECTOR: "" } });
+  let log = "";
+  srv.stdout.on("data", (d) => { log += d; }); srv.stderr.on("data", (d) => { log += d; });
+  const ask = async (route) => {
+    const body = await (await fetch(`http://127.0.0.1:${port}${route}`)).json();
+    let doc;
+    for (let i = 0; i < 50 && !doc; i++) {
+      doc = fs.readdirSync(runs).filter((f) => f.endsWith(".json")).map((f) => JSON.parse(fs.readFileSync(path.join(runs, f), "utf8"))).find((d) => d.request.path === route);
+      if (!doc) await new Promise((r) => setTimeout(r, 100));
+    }
+    assert.ok(doc, `${route} was recorded: ${log}`);
+    return { body, doc, hops: doc.hops.map(({ kind, db, statement, params, rows, error, command, args, result }) => ({ kind, db, statement, params, rows, error, command, args, result })) };
+  };
+  const caller = (doc, hop) => doc.calls.find((c) => c.id === hop.caller).qualname;
+  try {
+    for (let i = 0; i < 100 && !log.includes("ready"); i++) await new Promise((r) => setTimeout(r, 100));
+    await t.test("node:sqlite", async () => {
+      const { body, hops } = await ask("/sqlite");
+      assert.equal(body.rows, 2);
+      assert.deepEqual(hops.map((h) => [h.statement, h.params, h.rows]), [["CREATE TABLE items (name TEXT, qty INTEGER)", undefined, undefined],
+        ["INSERT INTO items VALUES (?, ?)", "[ 'tea', 2 ]", 1], ["INSERT INTO items VALUES (?, ?)", "[ 'milk', 1 ]", 1], ["SELECT * FROM items WHERE qty > ?", "0", 2]]);
+    });
+    await t.test("pg", { skip: !(await listening(5432)) && "Postgres isn't running here" }, async () => {
+      const { body, doc, hops } = await ask("/pg");
+      assert.equal(body.sum, 3);
+      assert.deepEqual(hops.map((h) => [h.db, h.statement, h.params, h.rows, h.error]), [
+        ["postgres (postgresql)", "SELECT $1::int + $2::int AS sum", "[ 1, 2 ]", 1, undefined],
+        ["postgres (postgresql)", "SELECT 'tea' AS name UNION ALL SELECT 'milk'", undefined, 2, undefined],
+        ["postgres (postgresql)", "SELEC nothing", undefined, undefined, 'DatabaseError: syntax error at or near "SELEC"']], "a pool's query, a client's with a callback, and one that failed");
+      assert.equal(caller(doc, doc.hops[0]), "withPg", "on the function that ran it");
+    });
+    await t.test("ioredis", { skip: !(await listening(6379)) && "Redis isn't running here" }, async () => {
+      const { body, hops } = await ask("/redis");
+      assert.equal(body.value, "hello");
+      assert.deepEqual(hops.map((h) => [h.kind, h.db, h.command, h.args, h.result]), [
+        ["redis", "redis (127.0.0.1:6379/0)", "SET", "untangle:test hello", "OK"], ["redis", "redis (127.0.0.1:6379/0)", "GET", "untangle:test", "hello"],
+        ["redis", "redis (127.0.0.1:6379/0)", "SET", "session:abc <hidden>", "<hidden>"], ["redis", "redis (127.0.0.1:6379/0)", "DEL", "untangle:test session:abc", "2"]],
+        "its commands, not its own while it connects; a secret-looking key's values hidden");
+    });
+    await t.test("MongoDB", { skip: !(await listening(27017)) && "MongoDB isn't running here" }, async () => {
+      const { body, hops } = await ask("/mongo");
+      assert.deepEqual([body.found, body.duplicate], [1, 11000]);
+      assert.ok(hops.every((h) => h.db === "untangle_test (mongodb)"), JSON.stringify(hops));
+      const insert = hops.find((h) => h.statement.startsWith("insert things") && !h.error);
+      assert.match(insert.statement, /"name":"tea","password":"<hidden>"/, "secrets hidden in what's written");
+      assert.equal(insert.rows, 1);
+      assert.deepEqual([hops.find((h) => h.statement.startsWith("find things")).statement, hops.find((h) => h.statement.startsWith("find things")).rows], ['find things {"filter":{"name":"tea"}}', 1]);
+      assert.match(hops.find((h) => h.error).error, /^DuplicateKeyError: /);
+    });
+    await t.test("mysql2", { skip: !(await listening(3306)) && "MySQL isn't running here" }, async () => {
+      const { body, hops } = await ask("/mysql");
+      assert.deepEqual([body.sum, body.name], [3, "tea"]);
+      assert.deepEqual(hops.map((h) => [h.db, h.statement, h.params, h.rows]), [["untangle (mysql)", "SELECT ? + ? AS sum", "[ 1, 2 ]", 1], ["untangle (mysql)", "SELECT ? AS name", "[ 'tea' ]", 1]],
+        "query and execute, through mysql2/promise");
+    });
+  } finally { srv.kill("SIGKILL"); }
+});

@@ -42,5 +42,11 @@
   "repository": {
     "type": "git",
     "url": "git+https://github.com/krithick/untangled.git"
+  },
+  "devDependencies": {
+    "ioredis": "^5.11.1",
+    "mongodb": "^6.22.0",
+    "mysql2": "^3.27.0",
+    "pg": "^8.23.1"
   }
 }

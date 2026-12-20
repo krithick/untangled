@@ -22,6 +22,13 @@ jobs:
         image: mongo:7
         ports: ["27017:27017"]
         options: --health-cmd "mongosh --quiet --eval 1" --health-interval 3s --health-timeout 5s --health-retries 20
+      mysql:  # for the Node recorder's mysql2 test (test/node.test.js)
+        image: mysql:8.4
+        env:
+          MYSQL_ALLOW_EMPTY_PASSWORD: "yes"
+          MYSQL_DATABASE: untangle
+        ports: ["3306:3306"]
+        options: --health-cmd "mysqladmin ping -h 127.0.0.1" --health-interval 3s --health-timeout 5s --health-retries 30
     steps:
       - uses: actions/checkout@v4
       - name: Brokers that take arguments, or emulators (NATS with JetStream, the Pub/Sub and Service Bus emulators); they start while the rest installs

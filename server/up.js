@@ -232,7 +232,7 @@ export function startServices(root, cfg, { runs, only, lines: recordLines = true
       let runEnv = base;
       if (s.record !== false && looksNode(tokens)) { // Node: recorded by the Node recorder, loaded through NODE_OPTIONS
         st.recorded = true;
-        st.notes = ["Node: its requests, calls out and the calls of your functions (not each line yet)"];
+        st.notes = ["Node: its requests, calls out, database calls and the calls of your functions (not each line yet)"];
         runEnv = { ...base, ...recorderEnv, NODE_OPTIONS: withNodeRecorder(base.NODE_OPTIONS), UNTANGLE_SERVICE: s.name, UNTANGLE_ROOT: root, UNTANGLE_RUNS: runs };
       } else {
         st.recorded = false;

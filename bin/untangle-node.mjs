@@ -19,7 +19,8 @@
      new.target as they were. CommonJS through Module.prototype._compile, ES modules through a load hook
      (module.register, this same file with ?hooks). Generators are left as they are. Code that isn't plain
      JavaScript when Node loads it (TypeScript run by tsx) isn't parsed: its requests and calls out are still recorded.
-   Not yet: each line with its variables (the debugger steps from call to call), database calls. Node 18.19 or newer. */
+   - Database calls: pg, mysql2 and mysql, MongoDB, ioredis and node:sqlite, as "sql" and "redis" hops like flowtrace.py's.
+   Not yet: each line with its variables (the debugger steps from call to call). Node 18.19 or newer. */
 import { AsyncLocalStorage } from "node:async_hooks";
 import diagnosticsChannel from "node:diagnostics_channel";
 import { EventEmitter } from "node:events";
@@ -77,7 +78,7 @@ function nameOf(fn, parent, grand) {
   if (parent.type === "CallExpression" && parent.arguments.includes(fn)) {
     const c = parent.callee, verb = c.type === "MemberExpression" ? keyName(c.property, c.computed) : c.type === "Identifier" ? c.name : null;
     const first = parent.arguments[0];
-    if (verb && first && first.type === "Literal" && typeof first.value === "string" && first !== fn) return `${verb} ${first.value}`;
+    if (verb && first && first.type === "Literal" && typeof first.value === "string" && first !== fn) return `${verb} ${first.value.length > 40 ? first.value.slice(0, 39) + "…" : first.value}`;
     return verb ? `${verb} callback` : "callback";
   }
   if (parent.type === "ExportDefaultDeclaration") return "default";
@@ -196,7 +197,9 @@ function install() {
     catch { t = `<${Object.prototype.toString.call(v).slice(8, -1)}>`; }
     return t.length > max ? t.slice(0, max - 3) + "..." : t;
   };
-  const errText = (e) => (e && typeof e === "object" && "message" in e ? `${e.name || "Error"}: ${String(e.message).slice(0, 300)}` : `Thrown: ${short(e)}`);
+  // the error's name, else its class's (pg's DatabaseError is named "error")
+  const errName = (e) => (e.name && e.name !== "error" ? e.name : (e.constructor && e.constructor.name !== "Object" && e.constructor.name) || "Error");
+  const errText = (e) => (e && typeof e === "object" && "message" in e ? `${errName(e)}: ${String(e.message).slice(0, 300)}` : `Thrown: ${short(e)}`);
 
   /* ---- the functions of each file of yours, as the transform registered them ---- */
   const files = new Map();
@@ -270,7 +273,8 @@ function install() {
   function startRequest(req, res) {
     const tp = TRACEPARENT.exec(String(req.headers.traceparent || ""));
     const t0 = performance.now();
-    const r = { trace: tp ? tp[1] : hex(16), span: hex(8), parentSpan: tp ? tp[2] : null, wall: Date.now(), calls: [], hops: [], done: false, truncated: false,
+    sqliteHooks();
+    const r = { trace: tp ? tp[1] : hex(16), span: hex(8), parentSpan: tp ? tp[2] : null, wall: Date.now(), calls: [], hops: [], done: false, truncated: false, sqlCount: 0, sqlSkipped: 0,
       method: req.method, path: req.url, bodyIn: new Tap(), bodyOut: new Tap(), since: () => Math.round((performance.now() - t0) * 1000) / 1000 };
     const emit = req.emit; // the request's body, as the program reads it, without reading it ourselves
     req.emit = function (event, chunk) { if (event === "data") r.bodyIn.add(chunk); return emit.apply(this, arguments); };
@@ -306,7 +310,7 @@ function install() {
     return { format: "untangle-code-trace", version: 2, language: "javascript", node: process.version, service: SERVICE, root: HOST_ROOT || ROOT,
       command: process.argv.slice(1).map((a) => (path.isAbsolute(a) && a.startsWith(ROOT) ? path.relative(ROOT, a) || "." : a)),
       trace: r.trace, span: r.span, parentSpan: r.parentSpan, request, startedAt: r.wall, duration: r.duration, truncated: r.truncated,
-      messaging: null, hops: r.hops, calls: r.calls };
+      messaging: null, hops: r.hops, calls: r.calls, ...(r.sqlSkipped ? { sqlSkipped: r.sqlSkipped } : {}) };
   }
   for (const Server of [http.Server, https.Server]) {
     const emit = Server.prototype.emit;
@@ -320,12 +324,14 @@ function install() {
   }
 
   /* ---- calls out ---- */
-  function newHop(st, method, host, pathname, scheme) {
-    const hop = { span: hex(8), method: String(method || "GET").toUpperCase(), scheme, host: String(host || ""), path: pathname || "/", caller: st.call ? st.call.id : null, at: st.req.since() };
+  function addHop(st, fields) {
+    const hop = { ...fields, caller: st.call ? st.call.id : null, at: st.req.since() };
     if (st.call) Object.assign(hop, { callFile: st.call.file, callLine: st.call.line, callCode: st.call.defCode });
     st.req.hops.push(hop);
     return hop;
   }
+  const newHop = (st, method, host, pathname, scheme) =>
+    addHop(st, { span: hex(8), method: String(method || "GET").toUpperCase(), scheme, host: String(host || ""), path: pathname || "/" });
   const hostOf = (host, port, scheme) => { const h = String(host || "").replace(/:(80|443)$/, ""); return port && !((scheme === "http" && +port === 80) || (scheme === "https" && +port === 443)) && !/:\d+$/.test(h) ? `${h}:${port}` : h; };
   for (const [mod, scheme] of [[http, "http"], [https, "https"]]) {
     const request = mod.request;
@@ -359,6 +365,215 @@ function install() {
   sub("undici:request:headers", ({ request, response }) => { const f = fetching.get(request); if (f) f.hop.status = response.statusCode; });
   sub("undici:request:trailers", ({ request }) => { const f = fetching.get(request); if (f) f.hop.end ??= f.req.since(); });
   sub("undici:request:error", ({ request, error }) => { const f = fetching.get(request); if (f) { f.hop.error = errText(error); f.hop.end ??= f.req.since(); } });
+
+  /* ---- database calls: each query a "sql" hop, each Redis command a "redis" one, as flowtrace.py makes them ---- */
+  const MAX_SQL = 1000;
+  const MARK = Symbol.for("untangle.wrapped");
+  const oneLine = (t) => { const x = String(t ?? "").replace(/\s+/g, " ").trim(); return x.length <= 4000 ? x : x.slice(0, 3999) + "…"; };
+  /** A query about to run in a request: { req, hop }, or null (no request, or past MAX_SQL, counted). */
+  function startSql(db, statement, params) {
+    const st = als.getStore();
+    if (!st || st.req.done) return null;
+    if (st.req.sqlCount >= MAX_SQL) { st.req.sqlSkipped++; return null; }
+    st.req.sqlCount++;
+    const hop = addHop(st, { kind: "sql", db, statement: oneLine(statement) });
+    const hasParams = params != null && !(Array.isArray(params) && !params.length) && !(typeof params === "object" && !Array.isArray(params) && !Object.keys(params).length);
+    if (hasParams) hop.params = short(params, 300);
+    return { req: st.req, hop };
+  }
+  function endSql(p, { rows, error } = {}) {
+    if (!p || p.hop.end != null) return;
+    p.hop.end = p.req.since();
+    if (error) p.hop.error = errText(error);
+    else if (Number.isInteger(rows) && rows >= 0) p.hop.rows = rows;
+  }
+  /** Calls fn (a driver's query method) and ends the hop when it's done: through its callback (the last
+      function argument), the promise it returns (returned chained, so an unhandled rejection stays one), or the
+      'end' and 'error' events of what it returns (a query object). */
+  function timed(p, self, fn, argsLike, rowsOf) {
+    const args = Array.from(argsLike);
+    let at = -1;
+    for (let i = args.length - 1; i >= 0; i--) if (typeof args[i] === "function") { at = i; break; }
+    if (at >= 0) {
+      const cb = args[at];
+      args[at] = function (err, res) { try { endSql(p, err ? { error: err } : { rows: rowsOf(res) }); } catch { /* never break the callback */ } return cb.apply(this, arguments); };
+    }
+    let out;
+    try { out = fn.apply(self, args); } catch (e) { endSql(p, { error: e }); throw e; }
+    if (at < 0 && out && typeof out.then === "function") return out.then((r) => { try { endSql(p, { rows: rowsOf(r) }); } catch { /* as it is */ } return r; }, (e) => { endSql(p, { error: e }); throw e; });
+    if (at < 0 && out && typeof out.once === "function") { out.once("error", (e) => endSql(p, { error: e })); out.once("end", () => endSql(p)); }
+    return out;
+  }
+  /** The object of a prototype chain that defines name (where a method is to be wrapped), if it isn't wrapped yet. */
+  const owner = (proto, name) => { for (let o = proto; o && o !== Object.prototype; o = Object.getPrototypeOf(o)) if (Object.prototype.hasOwnProperty.call(o, name)) return o[name] && !o[name][MARK] ? o : null; return null; };
+  const wrap = (obj, name, make) => { const orig = obj[name]; const w = make(orig); w[MARK] = true; obj[name] = w; };
+
+  // pg (node-postgres; Knex, Sequelize, TypeORM and Prisma's pg adapter use it): Client#query, which Pool#query calls
+  function pgHooks(Client) {
+    const o = owner(Client.prototype, "query");
+    if (!o) return;
+    const rowsOf = (r) => (Array.isArray(r) ? r.reduce((t, x) => t + (x && Number.isInteger(x.rowCount) ? x.rowCount : 0), 0) : r && r.rowCount);
+    wrap(o, "query", (query) => function (config, values) {
+      if (config == null) return query.apply(this, arguments);
+      const text = typeof config === "string" ? config : config.text;
+      const params = Array.isArray(values) ? values : config && config.values;
+      const db = `${this.database || (this.connectionParameters && this.connectionParameters.database) || "postgres"} (postgresql)`;
+      const p = startSql(db, text, params);
+      if (!p) return query.apply(this, arguments);
+      if (typeof config.submit === "function" && typeof config.once === "function") { // a Query or Cursor object: its events
+        config.once("end", (r) => endSql(p, { rows: rowsOf(r) }));
+        config.once("error", (e) => endSql(p, { error: e }));
+        return query.apply(this, arguments);
+      }
+      return timed(p, this, query, arguments, rowsOf);
+    });
+  }
+  // mysql2 and mysql: a connection's query and execute (a pool's go through a connection's; mysql2/promise calls them)
+  function mysqlHooks(Connection, dialect) {
+    const rowsOf = (r) => (Array.isArray(r) ? (r.length && (Array.isArray(r[0]) || (r[0] && r[0].constructor && r[0].constructor.name === "ResultSetHeader")) ? undefined : r.length)
+      : r && Number.isInteger(r.affectedRows) ? r.affectedRows : undefined);
+    for (const name of ["query", "execute"]) {
+      const o = owner(Connection.prototype, name);
+      if (!o) continue;
+      wrap(o, name, (run) => function (sql, values) {
+        const text = typeof sql === "string" ? sql : sql && sql.sql;
+        if (text == null) return run.apply(this, arguments);
+        const params = values != null && typeof values !== "function" ? values : sql && sql.values;
+        const p = startSql(`${(this.config && this.config.database) || dialect} (${dialect})`, text, params);
+        return p ? timed(p, this, run, arguments, rowsOf) : run.apply(this, arguments);
+      });
+    }
+  }
+  // MongoDB: the driver's command monitoring, switched on before a client connects (Mongoose uses this driver)
+  const MONGO_SKIP = new Set(["hello", "ismaster", "isMaster", "saslStart", "saslContinue", "authenticate", "getnonce", "endSessions", "ping", "buildInfo", "buildinfo", "killCursors"]);
+  const MONGO_NOISE = new Set(["lsid", "$db", "$clusterTime", "$readPreference", "txnNumber", "autocommit", "startTransaction", "apiVersion", "apiStrict", "apiDeprecationErrors", "signature", "$client"]);
+  const bsonPlain = (v, depth = 0) => {
+    if (v == null || typeof v !== "object") return typeof v === "bigint" ? String(v) : v;
+    if (depth > 6) return "…";
+    if (v._bsontype === "ObjectId" || v._bsontype === "ObjectID") return `ObjectId('${v.toHexString ? v.toHexString() : v}')`;
+    if (v._bsontype) return String(v);
+    if (v instanceof Date) return v.toISOString();
+    if (Buffer.isBuffer(v)) return `<${v.length} bytes>`;
+    if (Array.isArray(v)) return v.length > 50 ? [...v.slice(0, 50).map((x) => bsonPlain(x, depth + 1)), `… ${v.length - 50} more`] : v.map((x) => bsonPlain(x, depth + 1));
+    const o = {};
+    for (const [k, x] of Object.entries(v)) o[k] = secretName(k) ? "<hidden>" : bsonPlain(x, depth + 1);
+    return o;
+  };
+  function mongoStatement(name, command) {
+    const collection = name === "getMore" ? command.collection : command[name];
+    const rest = {};
+    for (const [k, v] of Object.entries(command || {})) if (k !== name && !MONGO_NOISE.has(k) && !(name === "getMore" && k === "collection") && !(k === "ordered" && v === true)) rest[k] = v;
+    let body = "";
+    try { body = Object.keys(rest).length ? JSON.stringify(bsonPlain(rest)) : ""; } catch { body = ""; }
+    return [name, typeof collection === "string" ? collection : "", body].filter(Boolean).join(" ");
+  }
+  function mongoRows(name, reply) {
+    try {
+      if (["find", "aggregate", "getMore"].includes(name)) { const c = reply.cursor || {}, b = c.firstBatch || c.nextBatch; return b ? b.length : undefined; }
+      if (["insert", "update", "delete", "count"].includes(name)) return Number(reply.n);
+      if (name === "findAndModify") return reply.value != null ? 1 : 0;
+      if (name === "distinct") return (reply.values || []).length;
+    } catch { /* not known */ }
+    return undefined;
+  }
+  function mongoHooks(MongoClient) {
+    const o = owner(MongoClient.prototype, "connect");
+    if (!o) return;
+    wrap(o, "connect", (connect) => function () {
+      if (!this[MARK]) {
+        this[MARK] = true;
+        try {
+          this.monitorCommands = true;
+          const running = new Map(), key = (e) => `${e.requestId}|${e.connectionId}`;
+          this.on("commandStarted", (e) => {
+            if (MONGO_SKIP.has(e.commandName)) return;
+            const p = startSql(`${e.databaseName} (mongodb)`, mongoStatement(e.commandName, e.command), null);
+            if (p) { p.hop.mongo = true; running.set(key(e), p); }
+          });
+          this.on("commandSucceeded", (e) => {
+            const p = running.get(key(e));
+            if (!p) return;
+            running.delete(key(e));
+            const reply = e.reply || {}, errors = reply.writeErrors || (reply.writeConcernError ? [reply.writeConcernError] : null);
+            const error = ["insert", "update", "delete"].includes(e.commandName) && errors && errors.length
+              ? { name: [11000, 11001, 12582].includes(errors[0].code) ? "DuplicateKeyError" : "WriteError", message: errors[0].errmsg || "write failed" } : null;
+            endSql(p, error ? { error } : { rows: mongoRows(e.commandName, reply) });
+          });
+          this.on("commandFailed", (e) => { const p = running.get(key(e)); if (p) { running.delete(key(e)); endSql(p, { error: e.failure || { name: "OperationFailure", message: "failed" } }); } });
+        } catch { /* recorded without queries */ }
+      }
+      return connect.apply(this, arguments);
+    });
+  }
+  // ioredis: each command as it's sent (once: a command queued while connecting is sent again later)
+  const REDIS_HIDE_ALL = new Set(["AUTH", "HELLO", "MIGRATE", "CONFIG", "ACL"]);
+  const redisText = (v, max) => { const t = Buffer.isBuffer(v) ? v.toString("utf8") : typeof v === "string" ? v : short(v, max); return t.length > max ? t.slice(0, max - 1) + "…" : t; };
+  function redisCommand(name, args) {
+    const cmd = String(name || "?").toUpperCase(), rest = Array.isArray(args) ? args : [];
+    if (REDIS_HIDE_ALL.has(cmd)) return [cmd, rest.length ? "<hidden>" : "", true];
+    const secret = rest.length > 0 && secretName(redisText(rest[0], 200).replace(/[:.{}/]+/g, "_"));
+    const parts = rest.slice(0, 12).map((a, i) => (i === 0 ? redisText(a, 120) : secret ? "<hidden>" : redisText(a, 60)));
+    if (rest.length > 12) parts.push(`… ${rest.length - 12} more`);
+    return [cmd, parts.join(" "), secret];
+  }
+  function ioredisHooks(Redis) {
+    const o = owner(Redis.prototype, "sendCommand");
+    if (!o) return;
+    wrap(o, "sendCommand", (send) => function (command) {
+      const st = als.getStore();
+      // not while it connects: its own CLIENT SETINFO and ready check (what the program sent meanwhile waits, and comes again)
+      if (st && !st.req.done && this.status === "ready" && command && command.name && !command[MARK] && typeof command.resolve === "function") {
+        command[MARK] = true;
+        try {
+          const opt = this.options || {}, [cmd, args, secret] = redisCommand(command.name, command.args);
+          const hop = addHop(st, { kind: "redis", db: opt.path ? `redis (${path.basename(opt.path)})` : `redis (${opt.host || "localhost"}:${opt.port || 6379}/${opt.db || 0})`, command: cmd, args });
+          const resolve = command.resolve, reject = command.reject, req = st.req;
+          command.resolve = (v) => { hop.end ??= req.since(); if (v != null) hop.result = secret ? "<hidden>" : redisText(v, 200); return resolve(v); };
+          command.reject = (e) => { hop.end ??= req.since(); hop.error = errText(e); return reject(e); };
+        } catch { /* sent as it is */ }
+      }
+      return send.apply(this, arguments);
+    });
+  }
+  // A driver's classes, as each of its files is loaded (their names, in pg, mysql2, mysql, mongodb and ioredis)
+  const DRIVER = /[\\/]node_modules[\\/](pg|mysql2|mysql|mongodb|ioredis)[\\/]/;
+  function driverHooks(filename, exports) {
+    const m = DRIVER.exec(filename);
+    if (!m || !exports || (typeof exports !== "object" && typeof exports !== "function")) return;
+    const classes = new Set([exports, exports.default, ...Object.values(exports)].filter((c) => typeof c === "function" && c.prototype));
+    for (const C of classes) {
+      try {
+        if (m[1] === "pg" && C.name === "Client" && typeof C.prototype.query === "function") pgHooks(C);
+        // not mysql2/promise's PromiseConnection: it calls a connection's query, which is wrapped
+        else if ((m[1] === "mysql2" || m[1] === "mysql") && /Connection$/.test(C.name) && !/^Promise/.test(C.name) && typeof C.prototype.query === "function") mysqlHooks(C, "mysql");
+        else if (m[1] === "mongodb" && C.name === "MongoClient") mongoHooks(C);
+        else if (m[1] === "ioredis" && C.name === "Redis" && typeof C.prototype.sendCommand === "function") ioredisHooks(C);
+      } catch { /* that driver isn't recorded */ }
+    }
+  }
+  // node:sqlite (built in): once the program has loaded it (looked for as each request starts, so it isn't loaded here)
+  let sqliteDone = false;
+  function sqliteHooks() {
+    if (sqliteDone) return;
+    try {
+      if (!(process.moduleLoadList || []).some((n) => n === "NativeModule sqlite" || n === "Internal Binding sqlite") || typeof process.getBuiltinModule !== "function") return;
+      const sqlite = process.getBuiltinModule("node:sqlite");
+      if (!sqlite || !sqlite.StatementSync) return;
+      sqliteDone = true;
+      const run = (fn, statement, params, rowsOf, self, args) => {
+        const p = startSql("sqlite (sqlite)", statement, params && params.length ? (params.length === 1 ? params[0] : params) : null);
+        if (!p) return fn.apply(self, args);
+        try { const r = fn.apply(self, args); endSql(p, { rows: rowsOf(r) }); return r; } catch (e) { endSql(p, { error: e }); throw e; }
+      };
+      const rows = { run: (r) => r && Number(r.changes), get: (r) => (r === undefined ? 0 : 1), all: (r) => (Array.isArray(r) ? r.length : undefined) };
+      for (const name of Object.keys(rows)) {
+        const o = owner(sqlite.StatementSync.prototype, name);
+        if (o) wrap(o, name, (fn) => function (...args) { return run(fn, this.sourceSQL, args, rows[name], this, args); });
+      }
+      const db = owner(sqlite.DatabaseSync.prototype, "exec");
+      if (db) wrap(db, "exec", (fn) => function (sql) { return run(fn, sql, null, () => undefined, this, arguments); });
+    } catch { /* not recorded */ }
+  }
 
   /* ---- sending a recording: to Untangle, else into the folder ---- */
   const unsent = new Map(); // id → [doc, text]: sent at exit into the folder if Untangle hasn't answered yet
@@ -415,7 +630,15 @@ function install() {
       try { const changed = transform(String(content), filename, rest[0] === "module" ? "module" : "script"); if (changed != null) content = changed; }
       catch { /* as it is */ }
     }
-    return compile.call(this, content, filename, ...rest);
+    const out = compile.call(this, content, filename, ...rest);
+    if (filename.includes("node_modules")) driverHooks(filename, this.exports);
+    return out;
+  };
+  const load = Module.prototype.require; // node:sqlite, as soon as the program requires it
+  Module.prototype.require = function (id) {
+    const out = load.apply(this, arguments);
+    if (!sqliteDone && (id === "node:sqlite" || id === "sqlite")) sqliteHooks();
+    return out;
   };
   if (typeof nodeModule.register === "function") {
     try { nodeModule.register(new URL("?hooks", import.meta.url)); } catch { /* ES modules then aren't wrapped */ }
