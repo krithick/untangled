@@ -10,3 +10,5 @@ dist/
 untangled-runs/
 __pycache__/
 celery-queue/
+# written by `untangled up` in an example
+examples/*/untangled.json

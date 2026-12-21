@@ -375,7 +375,7 @@ To record or skip particular services: { "compose": { "record": ["name"], "skip"
   --dry-run               show what would be started (with Compose: the override file too), and stop`);
     process.exit(0);
   }
-  const { readConfig, detectServices, writeConfig, startServices, recorderArgs, findPython, CONFIG } = await import("../server/up.js");
+  const { readConfig, detectServices, writeConfig, startServices, describeService, CONFIG } = await import("../server/up.js");
   const dryRun = has("--dry-run"), noOpen2 = has("--no-open"), only = take("--only"), port = Number(take("--port")) || 4747;
   const composeFile = take("--compose-file");
   const root = realpath(path.resolve(rest[0] || "."));
@@ -416,10 +416,7 @@ To record or skip particular services: { "compose": { "record": ["name"], "skip"
   const unknown = (names || []).filter((n) => !cfg.services.some((s) => s.name === n));
   if (unknown.length) { console.error(`No service named ${unknown.join(", ")}. The services are: ${cfg.services.map((s) => s.name).join(", ")}.`); process.exit(1); }
   if (dryRun) {
-    for (const s of cfg.services.filter((x) => !names || names.includes(x.name))) {
-      try { const r = recorderArgs(s.run); console.log(`${s.name}: in ${s.dir}, ${findPython(root, path.resolve(root, s.dir), s.python)} flowtrace.py ${r.args.join(" ")}${r.notes.length ? `\n  note: ${r.notes.join("\n  note: ")}` : ""}`); }
-      catch (e) { console.log(`${s.name}: can't be recorded: ${e.message}`); }
-    }
+    for (const s of cfg.services) if (!names || names.includes(s.name)) console.log(describeService(root, s));
     process.exit(0);
   }
   // The services send each recording to this server (POST /api/ingest), which keeps them in the project's store,

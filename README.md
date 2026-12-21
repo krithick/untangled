@@ -321,6 +321,7 @@ writes a checked copy of the database to `DATA_DIR/backups` and keeps the newest
 ## Maintaining and extending
 
 - [CONTRIBUTING.md](CONTRIBUTING.md): setup, conventions, where to make a change
+- [docs/CODE-TOUR.md](docs/CODE-TOUR.md): one request followed through the whole program, with first changes to try
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md): how the pieces fit, storage format, database, security, known limits
 - [docs/EDITOR.md](docs/EDITOR.md): the editor's data model, rendering, gestures and layout
 - [docs/HOW-TO.md](docs/HOW-TO.md): recipes (add a template, a shape, a diagram type, an API route, a database change), upgrading, releasing, troubleshooting

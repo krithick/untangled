@@ -1,6 +1,6 @@
 # Architecture
 
-How Untangle is put together. Read this first; then [EDITOR.md](EDITOR.md) for the editor's internals and [HOW-TO.md](HOW-TO.md) for step-by-step recipes.
+How Untangle is put together, as a reference. For a guided start, take the [code tour](CODE-TOUR.md) first. [EDITOR.md](EDITOR.md) covers the editor's internals, and [HOW-TO.md](HOW-TO.md) has step-by-step recipes.
 
 ## The big picture
 

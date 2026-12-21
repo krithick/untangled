@@ -203,6 +203,18 @@ export function writeConfig(root, services) {
 
 const COLORS = [36, 35, 33, 32, 34, 91, 96, 95, 93, 92];
 
+/** One service's line in `untangled up --dry-run`: how startServices would start it, and whether it's recorded. */
+export function describeService(root, s) {
+  const asIs = (why) => `${s.name}: in ${s.dir}, ${s.run}\n  note: ${why}`;
+  if (s.record === false) return asIs('not recorded ("record": false): started as it is');
+  let r;
+  try { r = recorderArgs(s.run); } catch (e) {
+    if (!/isn't a Python program/.test(e.message)) return `${s.name}: can't be started: ${e.message}`;
+    return asIs(looksNode(splitCommand(s.run).tokens) ? "Node: recorded by the Node recorder" : "not recorded: started as it is");
+  }
+  return `${s.name}: in ${s.dir}, ${findPython(root, path.resolve(root, s.dir), s.python)} flowtrace.py ${r.args.join(" ")}${r.notes.map((n) => `\n  note: ${n}`).join("")}`;
+}
+
 /** Starts the services. Returns { services: () => status list, stop: () => Promise }. log(line) prints. */
 export function startServices(root, cfg, { runs, only, lines: recordLines = true, env: recorderEnv = {}, log = console.log } = {}) {
   const width = Math.max(...cfg.services.map((s) => s.name.length));

@@ -5,7 +5,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { spawn, spawnSync } from "node:child_process";
-import { splitCommand, recorderArgs, detectServices, readConfig, winQuote } from "../server/up.js";
+import { splitCommand, recorderArgs, detectServices, readConfig, winQuote, describeService } from "../server/up.js";
 import { createLocalApp, createIngestApp } from "../server/local.js";
 import { RecordingStore, storeDir } from "../server/store.js";
 
@@ -458,4 +458,14 @@ test("Node services are found (a start script, or a file that starts a server) a
   const callsOnly = planCompose(config, { runs: "/inbox", tracer: "/t.py", nodeRecorder: "/u/untangle-node.mjs", lines: false });
   assert.equal(callsOnly.override.services.web.environment.UNTANGLE_LINES, "", "--no-lines, whatever the service's own environment says");
   assert.ok(plan.override.services.api.command.includes("/untangled/flowtrace.py"), "the Python one as before");
+});
+
+test("up --dry-run says how each service would start and whether it's recorded, a Node one included", () => {
+  const dir = tmp("dry");
+  const line = (s) => describeService(dir, { name: "x", dir: ".", ...s });
+  assert.match(line({ run: "python app.py", python: "py" }), /^x: in \., \S+ flowtrace\.py app\.py$/);
+  assert.equal(line({ run: "PORT=1 npm start" }), "x: in ., PORT=1 npm start\n  note: Node: recorded by the Node recorder");
+  assert.match(line({ run: "node a.js", record: false }), /note: not recorded \("record": false\)/);
+  assert.match(line({ run: "redis-server" }), /note: not recorded: started as it is/);
+  assert.match(line({ run: "python" }), /^x: can't be started: /);
 });
