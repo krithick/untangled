@@ -320,7 +320,7 @@ http.createServer(async (req, res) => {
 }).listen(3000, () => console.log("gateway ready"));
 ` });
   fs.writeFileSync(path.join(dir, "docker-compose.yml"), fs.readFileSync(path.join(dir, "docker-compose.yml"), "utf8")
-    .replace("image: redis:7-alpine", "image: mirror.gcr.io/library/redis:7-alpine").replaceAll("build: ./app", "build: {context: ./app, network: host}")
+    .replace("image: redis:7-alpine", "image: mirror.gcr.io/library/redis:7-alpine").replaceAll("build: ./app", process.env.UNTANGLE_TEST_DOCKER_CA ? "build: {context: ./app, network: host}" : "build: ./app") // the host's network, for a proxy there
     .replace('    ports:\n      - "8000:8000"\n', "") + `
   gateway:
     image: mirror.gcr.io/library/node:22-slim
@@ -336,7 +336,7 @@ http.createServer(async (req, res) => {
   const up = spawn(process.execPath, [path.join(root, "bin/untangle.js"), "up", "--no-open", "--port", String(port + 1000)], { cwd: dir, stdio: ["ignore", "pipe", "pipe"] });
   let log = "";
   up.stdout.on("data", (d) => { log += d; }); up.stderr.on("data", (d) => { log += d; });
-  const until = async (ok, what, secs = 300) => { for (let i = 0; i < secs * 2 && !(await ok()); i++) await new Promise((r) => setTimeout(r, 500)); if (!(await ok())) throw new Error(`${what}:\n${log.slice(-1500)}`); };
+  const until = async (ok, what, secs = 300) => { for (let i = 0; i < secs * 2 && up.exitCode === null && !(await ok()); i++) await new Promise((r) => setTimeout(r, 500)); if (up.exitCode !== null || !(await ok())) throw new Error(`${what}:\n${log.slice(-1500)}`); };
   const page = async () => (await fetch(`http://localhost:${port + 1000}/api/runs`)).json();
   try {
     await until(() => /celery@\S+ ready/.test(log) && /Uvicorn running/.test(log) && /gateway ready/.test(log), "the containers didn't start");

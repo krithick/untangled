@@ -8,7 +8,7 @@ import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
 const docs = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "docs");
-const tour = fs.readFileSync(path.join(docs, "CODE-TOUR.md"), "utf8");
+const tour = fs.readFileSync(path.join(docs, "CODE-TOUR.md"), "utf8").replace(/\r\n/g, "\n"); // Git on Windows checks it out with CRLF
 
 test("every function the code tour points at is still defined in the file it names", () => {
   const links = [...tour.matchAll(/\[`([\w$]+)`\]\(([^)#]+)\)/g)].map((m) => [m[1], m[2]]);

@@ -150,7 +150,8 @@ the variables. Debug on a request steps through it. Ctrl+C stops recording; the 
 
 Needs Python 3.14 or newer in the program (it uses sys.remote_exec). Run it as the same user as the program
 (or with sudo). On Linux, attaching to a process that isn't your own child may need ptrace permission
-(kernel.yama.ptrace_scope); in Docker it uses docker exec as the program's own user, which usually works.
+(kernel.yama.ptrace_scope); in Docker it uses docker exec as the program's own user, or as the container's root
+(docker exec --privileged, for the attach command only) where the system doesn't allow that.
 On Windows, a virtualenv's python.exe is a launcher: giving its process id attaches to the Python it runs.
 
   --container api        a container (or a Docker Compose service, from this folder): its first process
@@ -197,7 +198,18 @@ On Windows, a virtualenv's python.exe is a launcher: giving its process id attac
     const runsMount = mounts.find((m) => runs === m.Source || runs.startsWith(m.Source + path.sep));
     const inRuns = runsMount ? path.posix.join(runsMount.Destination, path.relative(runsMount.Source, runs).split(path.sep).join("/")) : "/tmp/untangled-runs";
     if (sh(["cp", tracer, `${name}:/tmp/untangled-flowtrace.py`]).status !== 0) { console.error("Couldn't copy the recorder into the container (docker cp)."); process.exit(1); }
-    const run = (what, extra = []) => cp.spawnSync("docker", ["exec", "-u", who, name, py, "/tmp/untangled-flowtrace.py", what, pid, ...extra], { stdio: "inherit" });
+    // As the program's own user. Where the system doesn't let one process look into another (Ubuntu's ptrace_scope=1
+    // holds in containers too), this one command runs as the container's root with docker exec --privileged instead:
+    // the container itself keeps the rights it has, and doesn't restart.
+    let asRoot = false;
+    const exec = (args, retry) => cp.spawnSync("docker", ["exec", ...(asRoot ? ["--privileged", "-u", "0"] : ["-u", who]), ...(retry ? ["-e", "UNTANGLE_ATTACH_RETRY=1"] : []), name, py, "/tmp/untangled-flowtrace.py", ...args], { stdio: "inherit" });
+    const run = (what, extra = []) => {
+      const r = exec([what, pid, ...extra], !asRoot);
+      if (r.status !== 4 || asRoot) return r;
+      asRoot = true;
+      console.log("This system doesn't let the program's own user attach, so the attach command (not the program) runs as the container's root.");
+      return exec([what, pid, ...extra]);
+    };
     if (!runsMount) { // the container can't write here: copy its recordings out every 2 s
       sh(["exec", "-u", "0", name, "sh", "-c", `mkdir -p ${inRuns} && chmod 777 ${inRuns}`]);
       sync = () => cp.spawn("docker", ["cp", `${name}:${inRuns}/.`, runs], { stdio: "ignore" }).on("error", () => {});

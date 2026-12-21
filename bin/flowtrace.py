@@ -7127,6 +7127,9 @@ def run_uwsgi(opts):
     os.execv(exe, [exe] + opts.args + ["--pythonpath", tmp, "--import", "untangled_uwsgi"])
 
 
+DENIED = 4  # attach's exit code when the system doesn't allow it
+
+
 def attach_one(what, pid, opts):
     import tempfile
     tmp = tempfile.mkdtemp(prefix="untangled-attach-")
@@ -7161,10 +7164,12 @@ def attach_one(what, pid, opts):
     try:
         sys.remote_exec(pid, script)
     except PermissionError:
+        if os.environ.get("UNTANGLE_ATTACH_RETRY"):  # untangled attach --container tries again, as the container's root
+            return DENIED
         sys.stderr.write("untangled: not allowed to attach to process %d. Run as the same user as the program, or with sudo. "
                          "On Linux, attaching to a process that isn't your own child needs ptrace permission "
                          "(kernel.yama.ptrace_scope); in a container, the SYS_PTRACE capability.\n" % pid)
-        return 1
+        return DENIED
     except ProcessLookupError:
         sys.stderr.write("untangled: there's no process %d.\n" % pid)
         return 1
