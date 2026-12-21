@@ -294,11 +294,12 @@ test("Compose: Python services get the recorder in their container; databases an
   assert.match(unbuilt.services[0].why, /isn't here yet/);
 });
 
-/* With Docker running (UNTANGLE_TEST_DOCKER=1): the example shop in examples/compose, for real. Its images are
+/* With Docker running (UNTANGLE_TEST_DOCKER=1; CI's docker job): the example shop in examples/compose, for real, with
+   a Node gateway container in front, so one request goes Node → Python → Redis → Celery. Its images are
    built from mirror.gcr.io, so Docker Hub's pull limit doesn't apply; a CA file for a proxy can be given in
    UNTANGLE_TEST_DOCKER_CA. */
 const docker = process.env.UNTANGLE_TEST_DOCKER === "1";
-test("Compose for real: an order is followed from the API container through Redis into the Celery worker container", { skip: !docker && "set UNTANGLE_TEST_DOCKER=1 to run it", timeout: 600000 }, async () => {
+test("Compose for real: an order is followed from a Node container to the API's, through Redis, into the Celery worker's, and sent to Untangle's store", { skip: !docker && "set UNTANGLE_TEST_DOCKER=1 to run it", timeout: 600000 }, async () => {
   const dir = tmp("compose-real");
   fs.cpSync(path.join(root, "examples/compose"), dir, { recursive: true });
   let dockerfile = fs.readFileSync(path.join(dir, "app/Dockerfile"), "utf8").replace("FROM python:3.12-slim", "FROM mirror.gcr.io/library/python:3.12-slim");
@@ -308,25 +309,51 @@ test("Compose for real: an order is followed from the API container through Redi
   }
   fs.writeFileSync(path.join(dir, "app/Dockerfile"), dockerfile);
   const port = 18000 + Math.floor(Math.random() * 1000);
+  write(dir, { "gateway/server.cjs": `const http = require("node:http");
+async function order(query) {
+  const res = await fetch("http://api:8000/orders" + query, { method: "POST" });
+  return res.json();
+}
+http.createServer(async (req, res) => {
+  const out = await order(req.url.slice(req.url.indexOf("?")));
+  res.end(JSON.stringify(out));
+}).listen(3000, () => console.log("gateway ready"));
+` });
   fs.writeFileSync(path.join(dir, "docker-compose.yml"), fs.readFileSync(path.join(dir, "docker-compose.yml"), "utf8")
     .replace("image: redis:7-alpine", "image: mirror.gcr.io/library/redis:7-alpine").replaceAll("build: ./app", "build: {context: ./app, network: host}")
-    .replace('"8000:8000"', `"${port}:8000"`));
+    .replace('    ports:\n      - "8000:8000"\n', "") + `
+  gateway:
+    image: mirror.gcr.io/library/node:22-slim
+    command: node server.cjs
+    working_dir: /srv/gateway
+    init: true
+    ports:
+      - "${port}:3000"
+    volumes:
+      - ./gateway:/srv/gateway
+    depends_on: [api]
+`);
   const up = spawn(process.execPath, [path.join(root, "bin/untangle.js"), "up", "--no-open", "--port", String(port + 1000)], { cwd: dir, stdio: ["ignore", "pipe", "pipe"] });
   let log = "";
   up.stdout.on("data", (d) => { log += d; }); up.stderr.on("data", (d) => { log += d; });
   const until = async (ok, what, secs = 300) => { for (let i = 0; i < secs * 2 && !(await ok()); i++) await new Promise((r) => setTimeout(r, 500)); if (!(await ok())) throw new Error(`${what}:\n${log.slice(-1500)}`); };
-  const runs = path.join(dir, "untangled-runs");
+  const page = async () => (await fetch(`http://localhost:${port + 1000}/api/runs`)).json();
   try {
-    await until(() => /celery@\S+ ready/.test(log) && /Uvicorn running/.test(log), "the containers didn't start");
+    await until(() => /celery@\S+ ready/.test(log) && /Uvicorn running/.test(log) && /gateway ready/.test(log), "the containers didn't start");
     assert.match(log, /api\s+recorded \(code in \/app, here app\)/);
+    assert.match(log, /gateway\s+recorded \(code in \/srv\/gateway, here gateway\)/);
     assert.match(log, /redis\s+runs as usual: redis-server isn't a Python program/);
-    const res = await fetch(`http://localhost:${port}/orders?item=mug&qty=5`, { method: "POST" });
-    assert.equal(res.status, 200);
-    await until(() => fs.readdirSync(runs).filter((f) => f.includes("-worker-")).length === 2, "the worker didn't record both tasks", 30);
-    const page = await (await fetch(`http://localhost:${port + 1000}/api/runs`)).json();
-    assert.deepEqual(page.services.map((s) => [s.name, s.recorded]), [["api", true], ["redis", false], ["worker", true]]);
-    const hit = page.hits.find((h) => h.title === "POST /orders?item=mug&qty=5");
-    assert.deepEqual([hit.services, hit.errors], [["api", "worker"], 2]);
+    const res = await fetch(`http://localhost:${port}/buy?item=mug&qty=5`, { method: "POST" });
+    assert.equal((await res.json()).total, 6000);
+    let hit;
+    await until(async () => { hit = (await page()).hits.find((h) => h.title === "POST /buy?item=mug&qty=5"); return hit && hit.recordings === 4; }, "not every container's recording arrived", 40);
+    assert.deepEqual((await page()).services.map((s) => [s.name, s.recorded]).sort(), [["api", true], ["gateway", true], ["redis", false], ["worker", true]]);
+    assert.deepEqual([hit.services, hit.errors], [["gateway", "api", "worker"], 2]);
+    assert.doesNotMatch(log, /couldn't send a recording/, "sent to Untangle, not left in the fallback folder");
+    assert.ok(!fs.existsSync(path.join(dir, "untangled-runs")), "nothing written into the project");
+    const dbg = await (await fetch(`http://localhost:${port + 1000}/api/debug?trace=${hit.trace}`)).json();
+    const gw = dbg.recordings.map((r) => r.doc).find((d) => d.service === "gateway");
+    assert.ok(gw.steps.length >= 4 && gw.calls.some((c) => c.name === "order"), "the Node container too, line by line");
     const opened = await (await fetch(`http://localhost:${port + 1000}/api/runs/open`, { method: "POST", headers: { "content-type": "application/json", "X-Requested-With": "untangle" }, body: JSON.stringify({ trace: hit.trace }) })).json();
     const src = fs.readFileSync(path.join(dir, opened.path), "utf8");
     assert.match(src, /api__OrderService-\)celery__Celery_queue_: send task reserve_stock/);
@@ -338,7 +365,8 @@ test("Compose for real: an order is followed from the API container through Redi
     await exited;
   }
   const states = spawnSync("docker", ["compose", "ps", "--all", "--format", "{{.Service}} {{.ExitCode}}"], { cwd: dir, encoding: "utf8" }).stdout.trim().split("\n").sort();
-  assert.deepEqual(states, ["api 0", "redis 0", "worker 0"], "every container stopped cleanly");
+  assert.deepEqual(states.map((s) => s.split(" ")[0]), ["api", "gateway", "redis", "worker"]);
+  assert.deepEqual(states.filter((s) => !s.startsWith("gateway")), ["api 0", "redis 0", "worker 0"], "every container stopped cleanly");
   spawnSync("docker", ["compose", "down", "--rmi", "local"], { cwd: dir });
 });
 

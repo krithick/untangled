@@ -75,6 +75,18 @@ jobs:
           npm install --no-save playwright
           npx playwright install --with-deps chromium
           npm run test:e2e
+  docker:  # untangled up on a Compose project (Node, FastAPI, Redis and Celery containers) and untangled attach --container
+    runs-on: ubuntu-latest
+    env:
+      UNTANGLE_TEST_DOCKER: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: node --disable-warning=ExperimentalWarning --test --test-name-pattern "Compose for real" --test-name-pattern "attach --container" test/up.test.js test/debug.test.js
   windows:  # the recorder on Windows: FastAPI under uvicorn (--workers and --reload start spawned processes), hypercorn,
     # daphne, granian, the WSGI servers that run there, Celery's threads pool, Kafka, gRPC, SQS and background jobs.
     # Not here: uWSGI, gunicorn and gevent (no Windows), the brokers (no service containers), the browser test.
