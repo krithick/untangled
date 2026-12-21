@@ -66,6 +66,49 @@ test("each function is wrapped without changing what the code does, on the lines
   assert.match(named, /\["handler","handler",null,2,\[\]/);
 });
 
+test("code as people write it still runs once wrapped: empty functions, 'use strict' without a semicolon, and thousands of real files parse", () => {
+  const run = (src) => { const m = { exports: {} }; vm.runInNewContext(transform(src, "/p/a.cjs", "script", { strict: true }), { module: m, __untangle: { f: () => ({}), c: (h, i, a, fn) => fn() } }); return m.exports; };
+  const e = run("'use strict'\nconst noop = () => {}\nfunction nothing() {}\nclass A { constructor() {} go() {} static s() { /* only a comment */ } }\nfunction strict() { 'use strict'\n return this === undefined }\nfunction only() { 'use strict' }\nmodule.exports = [noop(), nothing(), new A().go(), A.s(), strict(), only()]");
+  assert.equal(JSON.stringify(e), "[null,null,null,null,true,null]");
+  // every file of Express and what it needs: a file that no longer parses once wrapped would crash the program
+  let wrapped = 0;
+  const walk = (d) => { for (const f of fs.readdirSync(d, { withFileTypes: true })) { const full = path.join(d, f.name);
+    if (f.isDirectory()) walk(full);
+    else if (/\.(js|cjs)$/.test(f.name)) { const src = fs.readFileSync(full, "utf8"), out = transform(src, full, "script", { strict: true }); if (out != null) { wrapped++; assert.equal(out.split("\n").length, src.split("\n").length, full); } } } };
+  for (const lib of ["express", "body-parser", "send", "qs", "debug", "finalhandler", "accepts", "pg", "ioredis", "mysql2"]) walk(path.join(root, "node_modules", lib));
+  assert.ok(wrapped > 150, `${wrapped} files`);
+});
+
+test("secrets stay out of a Node recording: in objects of a class, in JSON and form text, in URLs, headers and errors", { timeout: 30000 }, async () => {
+  const dir = tmp("node-secrets"), runs = tmp("node-secret-runs"), port = 20000 + Math.floor(Math.random() * 20000);
+  fs.writeFileSync(path.join(dir, "server.cjs"), [ // the password is put together as it runs: source code is shown as it is
+    'const http = require("http"), P = ["hun", "ter2"].join("");',
+    'class User { constructor(name, password) { this.name = name; this.password = password; } }',
+    'function login(user, raw, form, url, map, nested) { return user.name; }',
+    'function fail() { throw new Error(`connect postgres://app:${P}@db/x failed`); }',
+    'http.createServer((req, res) => {',
+    '  login(new User("bob", P), JSON.stringify({ user: { password: P }, n: 1 }), `name=bob&password=${P}`, `postgres://app:${P}@db/x`, new Map([["token", P]]), { list: [new User("al", P)] });',
+    '  try { fail(); } catch {}',
+    '  res.setHeader("location", `/next?token=${P}`);',
+    '  res.end(JSON.stringify({ access_token: P, items: Array.from({ length: 30 }, (_, i) => i) }));',
+    `}).listen(${port}, "127.0.0.1", () => console.log("ready"));`, ""].join("\n"));
+  const srv = spawn(process.execPath, ["server.cjs"], { cwd: dir, env: { ...process.env, NODE_OPTIONS: `--import=${pathToFileURL(path.join(root, "bin/untangle-node.mjs")).href}`, UNTANGLE_ROOT: dir, UNTANGLE_RUNS: runs, UNTANGLE_COLLECTOR: "" } });
+  let log = "";
+  srv.stdout.on("data", (d) => { log += d; }); srv.stderr.on("data", (d) => { log += d; });
+  try {
+    for (let i = 0; i < 100 && !log.includes("ready"); i++) await new Promise((r) => setTimeout(r, 50));
+    await fetch(`http://127.0.0.1:${port}/x?api_key=hunter2&page=2`, { headers: { authorization: "Bearer hunter2hunter2", "x-note": "password=hunter2" } });
+    let file;
+    for (let i = 0; i < 50 && !(file = fs.readdirSync(runs).find((f) => f.endsWith(".json"))); i++) await new Promise((r) => setTimeout(r, 50));
+    const text = fs.readFileSync(path.join(runs, file), "utf8"), doc = JSON.parse(text);
+    assert.ok(!text.includes("hunter2"), text.slice(Math.max(0, text.indexOf("hunter2") - 200), text.indexOf("hunter2") + 50));
+    assert.equal(doc.request.path, "/x?api_key=<hidden>&page=2", "the rest of the address stays");
+    assert.match(doc.calls.find((c) => c.name === "login").args[0][1], /^User \{ name: 'bob', password: '<hidden>' \}$/, "still shown as what it is");
+    assert.equal(JSON.parse(doc.request.responseBody).items.length, 30, "a body isn't cut");
+    assert.ok(!log.includes("hunter2"), "nor in what's printed");
+  } finally { srv.kill("SIGKILL"); }
+});
+
 test("only the program's own files are wrapped: not node_modules, not other folders", () => {
   const r = path.join(os.tmpdir(), "proj");
   assert.equal(inside(path.join(r, "src", "app.js"), r), true);

@@ -87,12 +87,10 @@ function nameOf(fn, parent, grand) {
 
 /** The source with each function of the file wrapped to record its calls, or null when there's nothing to do
     (no functions, or not plain JavaScript). The wrapping adds no line breaks: line numbers stay as they were. */
-export function transform(source, file, sourceType = "module") {
+export function transform(source, file, sourceType = "module", { strict = false } = {}) {
+  const options = { ecmaVersion: "latest", sourceType, allowHashBang: true, allowReturnOutsideFunction: sourceType === "script", allowAwaitOutsideFunction: true };
   let ast;
-  try {
-    ast = acorn.parse(source, { ecmaVersion: "latest", sourceType, allowHashBang: true, allowReturnOutsideFunction: sourceType === "script",
-      allowAwaitOutsideFunction: true, locations: true });
-  } catch { return null; }
+  try { ast = acorn.parse(source, { ...options, locations: true }); } catch { return null; }
   const lines = source.split(/\r\n|\r|\n/);
   const fns = [], edits = []; // edits: [position, kind (0 close, 1 open), depth, text]
   const H = "__untangle$" + crypto.createHash("sha1").update(file).digest("hex").slice(0, 8);
@@ -112,8 +110,12 @@ export function transform(source, file, sourceType = "module") {
         const body = node.body.body;
         let at = node.body.start + 1, i = 0;
         while (i < body.length && body[i].type === "ExpressionStatement" && body[i].directive) at = body[i++].end; // "use strict" stays the function's
-        edits.push([at, 1, depth, `return __untangle.c(${H},${idx},${args},${arrow}{`]);
-        edits.push([node.body.end - 1, 0, depth, "})"]);
+        const semi = i ? ";" : ""; // 'use strict' may end without one
+        if (i === body.length) edits.push([at, 1, depth, `${semi}return __untangle.c(${H},${idx},${args},${arrow}{})`]); // empty: both ends are one place
+        else {
+          edits.push([at, 1, depth, `${semi}return __untangle.c(${H},${idx},${args},${arrow}{`]);
+          edits.push([node.body.end - 1, 0, depth, "})"]);
+        }
       } else {
         edits.push([node.body.start, 1, depth, `__untangle.c(${H},${idx},${args},${arrow}(`]);
         edits.push([node.body.end, 0, depth, "))"]);
@@ -131,12 +133,15 @@ export function transform(source, file, sourceType = "module") {
   let top = ast.body.length ? ast.body[0].start : source.length, k = 0;
   while (k < ast.body.length && ast.body[k].type === "ExpressionStatement" && ast.body[k].directive) top = ast.body[k++].end; // after "use strict"
   const head = `var ${H}=globalThis.__untangle?globalThis.__untangle.f(${JSON.stringify(file)},${JSON.stringify(fns)}):null;`;
-  edits.push([top, 1, -1, k ? head : head]);
+  edits.push([top, 1, -1, k ? ";" + head : head]);
   // at one place: closes first (the innermost first), then opens (the outermost first)
   edits.sort((a, b) => a[0] - b[0] || a[1] - b[1] || (a[1] === 0 ? b[2] - a[2] : a[2] - b[2]));
   let out = "", last = 0;
   for (const [at, , , text] of edits) { out += source.slice(last, at) + text; last = at; }
-  return out + source.slice(last);
+  out += source.slice(last);
+  // Never break the program: code that doesn't parse once wrapped (a mistake here) runs as it was, unrecorded
+  try { acorn.parse(out, options); } catch (e) { if (strict) throw e; return null; }
+  return out;
 }
 
 /* ---------------- the load hook (the ES modules of the program), when this file runs as one ---------------- */
@@ -172,18 +177,48 @@ function install() {
   let sent = 0, written = 0, warned = false, downUntil = 0;
 
   /* ---- values as text, secrets hidden ---- */
+  /** A parsed JSON value, whole, with the values under secret-looking names hidden. */
+  const hideJson = (v, depth = 0) => (typeof v === "string" ? hideText(v) : !v || typeof v !== "object" ? v : depth > 40 ? "…" : Array.isArray(v) ? v.map((x) => hideJson(x, depth + 1))
+    : Object.fromEntries(Object.entries(v).map(([k, x]) => [k, secretName(k) ? "<hidden>" : hideJson(x, depth + 1)])));
+  /** A path with its secret query parameters hidden, as flowtrace.py's hide_query: secret-looking names, and API keys, signatures and OAuth codes. */
+  const QUERY_SECRETS = new Set(["key", "sig", "code", "appid", "x-amz-credential"]);
+  const hideQuery = (p) => String(p || "/").replace(/([?&])([^=&#]+)=([^&#]*)/g, (m, sep, k) => { let n = k; try { n = decodeURIComponent(k); } catch { /* as it is */ } return secretName(n) || QUERY_SECRETS.has(n.toLowerCase()) ? `${sep}${k}=<hidden>` : m; });
+  /** Text with secrets hidden: JSON's values under secret-looking names, name=value pairs (forms, query strings),
+      Bearer and Basic credentials, and the password in a URL (postgres://user:password@host). */
+  const hideText = (t) => {
+    if (typeof t !== "string" || t.length < 4) return t;
+    if (/^\s*[{[]/.test(t)) { try { return JSON.stringify(hideJson(JSON.parse(t))); } catch { /* cut short, or not JSON */ } }
+    if (t.includes('":') || t.includes('" :')) t = t.replace(/"((?:[^"\\]|\\.)*)"(\s*:\s*)("(?:[^"\\]|\\.)*"?|[{[][\s\S]*|[^,}\]\s]+)/g, (m, k, sep) => (secretName(k) ? `"${k}"${sep}"<hidden>"` : m));
+    if (t.includes("=")) t = t.replace(/(^|[?&;,\s(])([\w.-]+)=("[^"]*"?|'[^']*'?|[^&;,\s)]+)/g, (m, before, k) => (secretName(k) ? `${before}${k}=<hidden>` : m));
+    return t.replace(/\b(Bearer|Basic)\s+[\w.~+/=-]{8,}/g, "$1 <hidden>").replace(/(:\/\/[^\s:@/]+:)[^\s@/]+@/g, "$1<hidden>@");
+  };
+  const AS_IT_IS = (v) => util.types.isDate(v) || util.types.isRegExp(v) || ArrayBuffer.isView(v) || util.types.isAnyArrayBuffer(v) || util.types.isProxy(v) || util.types.isBoxedPrimitive(v);
   const hide = (v, depth = 0) => {
-    if (!v || typeof v !== "object" || depth > 2) return v;
+    if (typeof v === "string") return hideText(v.length > 5000 ? v.slice(0, 5000) : v);
+    if (!v || typeof v !== "object") return v;
+    if (depth > 2) return "…"; // deeper than is shown
     if (Array.isArray(v)) return v.slice(0, 20).map((x) => hide(x, depth + 1));
+    if (AS_IT_IS(v)) return v;
+    if (v instanceof Error) return `<${errText(v)}>`;
+    if (v instanceof Map) return new Map([...v].slice(0, 20).map(([k, x]) => [k, typeof k === "string" && secretName(k) ? "<hidden>" : hide(x, depth + 1)]));
+    if (v instanceof Set) return new Set([...v].slice(0, 20).map((x) => hide(x, depth + 1)));
+    const m = machinery(v);
+    if (m) return m;
     const proto = Object.getPrototypeOf(v);
-    if (proto !== Object.prototype && proto !== null) return v;
-    const o = {};
-    for (const [k, x] of Object.entries(v).slice(0, 40)) o[k] = secretName(k) ? "<hidden>" : hide(x, depth + 1);
+    if (proto !== Object.prototype && proto !== null && typeof v[util.inspect.custom] === "function") return v; // shows itself: see hideShown
+    const o = proto === Object.prototype || proto === null ? {} : Object.create(proto); // an object of a class keeps its name
+    for (const k of Object.keys(v).slice(0, 40)) {
+      const d = Object.getOwnPropertyDescriptor(v, k);
+      const value = secretName(k) ? "<hidden>" : d && d.get ? undefined : hide(v[k], depth + 1);
+      Object.defineProperty(o, k, d && d.get && !secretName(k) ? { get: d.get, enumerable: true, configurable: true } : { value, enumerable: true, configurable: true, writable: true });
+    }
     return o;
   };
+  /** The same in what util.inspect made, for objects that show themselves their own way. */
+  const hideShown = (t) => t.replace(/(['"]?)([\w$-]+)\1: ('(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*"|`[^`]*`)/g, (m, q, k) => (secretName(k) ? `${q}${k}${q}: '<hidden>'` : m));
   // Objects that are machinery more than data (requests, responses, sockets, streams, promises): by what they are
   const machinery = (v) => {
-    if (v instanceof http.IncomingMessage) return `<IncomingMessage ${v.method ? `${v.method} ${v.url}` : v.statusCode}>`;
+    if (v instanceof http.IncomingMessage) return `<IncomingMessage ${v.method ? `${v.method} ${hideQuery(v.url)}` : v.statusCode}>`;
     if (v instanceof http.ServerResponse) return `<ServerResponse ${v.statusCode}>`;
     if (v instanceof Promise) return "<Promise>";
     if (v instanceof EventEmitter) return `<${(v.constructor && v.constructor.name) || "EventEmitter"}>`;
@@ -192,14 +227,18 @@ function install() {
   const short = (v, max = 120) => {
     if (v === undefined) return undefined;
     let t;
-    try { t = typeof v === "string" ? JSON.stringify(v.length > max ? v.slice(0, max) : v) : typeof v === "function" ? `<function ${v.name || "anonymous"}>`
-      : (v && typeof v === "object" && machinery(v)) || util.inspect(hide(v), { depth: 2, maxArrayLength: 10, maxStringLength: 120, breakLength: Infinity, compact: true }); }
+    try {
+      if (typeof v === "string") { const h = hide(v); t = JSON.stringify(h.length > max ? h.slice(0, max) : h); }
+      else if (typeof v === "function") t = `<function ${v.name || "anonymous"}>`;
+      else if (v && typeof v === "object") { const h = machinery(v) || hide(v); t = typeof h === "string" ? h : hideShown(util.inspect(h, { depth: 2, maxArrayLength: 10, maxStringLength: 120, breakLength: Infinity, compact: true })); }
+      else t = util.inspect(v);
+    }
     catch { t = `<${Object.prototype.toString.call(v).slice(8, -1)}>`; }
     return t.length > max ? t.slice(0, max - 3) + "..." : t;
   };
   // the error's name, else its class's (pg's DatabaseError is named "error")
   const errName = (e) => (e.name && e.name !== "error" ? e.name : (e.constructor && e.constructor.name !== "Object" && e.constructor.name) || "Error");
-  const errText = (e) => (e && typeof e === "object" && "message" in e ? `${errName(e)}: ${String(e.message).slice(0, 300)}` : `Thrown: ${short(e)}`);
+  const errText = (e) => (e && typeof e === "object" && "message" in e ? `${errName(e)}: ${hideText(String(e.message).slice(0, 300))}` : `Thrown: ${short(e)}`);
 
   /* ---- the functions of each file of yours, as the transform registered them ---- */
   const files = new Map();
@@ -234,7 +273,7 @@ function install() {
   /* ---- bodies and headers ---- */
   const headerPairs = (pairs) => pairs.slice(0, 60).map(([k, v]) => {
     const name = String(k), value = Array.isArray(v) ? v.join(", ") : String(v);
-    if (!secretName(name) && !/^(set-)?cookie$|^x-api-key$|^proxy-authorization$/i.test(name)) return [name, value.slice(0, 300)];
+    if (!secretName(name) && !/^(set-)?cookie$|^x-api-key$|^proxy-authorization$/i.test(name)) return [name, hideQuery(hideText(value.slice(0, 300)))];
     const scheme = /^([A-Za-z][\w-]*)\s+\S/.exec(value);
     return [name, scheme ? `${scheme[1]} <hidden>` : "<hidden>"];
   });
@@ -260,8 +299,8 @@ function install() {
       const textual = !kind || kind.startsWith("text/") || /json|xml|x-www-form-urlencoded|javascript|graphql|yaml|csv|ndjson/.test(kind);
       if (!textual || data.subarray(0, 512).includes(0)) return `<${this.total} bytes${kind ? ", " + kind : ""}>`;
       let text = data.toString("utf8");
-      if (/json/.test(kind) || (!kind && /^\s*[{[]/.test(text))) { try { if (!more) text = JSON.stringify(hide(JSON.parse(text), -8)); } catch { /* as it is */ } }
-      else if (/x-www-form-urlencoded/.test(kind)) text = text.split("&").map((p) => { const [k] = p.split("="); return secretName(decodeURIComponent(k || "")) ? `${k}=<hidden>` : p; }).join("&");
+      if (/x-www-form-urlencoded/.test(kind)) text = text.split("&").map((p) => { const [k] = p.split("="); let name = k; try { name = decodeURIComponent(k); } catch { /* as it is */ } return secretName(name || "") ? `${k}=<hidden>` : p; }).join("&");
+      else text = hideText(text);
       if (text.length > MAX_TEXT) return text.slice(0, MAX_TEXT) + ` … (${this.total}+ bytes, the rest not kept)`;
       return more ? text + ` … (${this.total}+ bytes, the rest not kept)` : text;
     }
@@ -275,7 +314,7 @@ function install() {
     const t0 = performance.now();
     sqliteHooks();
     const r = { trace: tp ? tp[1] : hex(16), span: hex(8), parentSpan: tp ? tp[2] : null, wall: Date.now(), calls: [], hops: [], done: false, truncated: false, sqlCount: 0, sqlSkipped: 0,
-      method: req.method, path: req.url, bodyIn: new Tap(), bodyOut: new Tap(), since: () => Math.round((performance.now() - t0) * 1000) / 1000 };
+      method: req.method, path: hideQuery(req.url), bodyIn: new Tap(), bodyOut: new Tap(), since: () => Math.round((performance.now() - t0) * 1000) / 1000 };
     const emit = req.emit; // the request's body, as the program reads it, without reading it ourselves
     req.emit = function (event, chunk) { if (event === "data") r.bodyIn.add(chunk); return emit.apply(this, arguments); };
     const write = res.write, end = res.end, writeHead = res.writeHead;
@@ -308,7 +347,7 @@ function install() {
     for (const h of r.hops) if (h.end == null) h.end = r.duration;
     for (const c of r.calls) if (c.end == null) c.end = r.duration;
     return { format: "untangle-code-trace", version: 2, language: "javascript", node: process.version, service: SERVICE, root: HOST_ROOT || ROOT,
-      command: process.argv.slice(1).map((a) => (path.isAbsolute(a) && a.startsWith(ROOT) ? path.relative(ROOT, a) || "." : a)),
+      command: process.argv.slice(1).map((a) => (path.isAbsolute(a) && a.startsWith(ROOT) ? path.relative(ROOT, a) || "." : hideText(a))),
       trace: r.trace, span: r.span, parentSpan: r.parentSpan, request, startedAt: r.wall, duration: r.duration, truncated: r.truncated,
       messaging: null, hops: r.hops, calls: r.calls, ...(r.sqlSkipped ? { sqlSkipped: r.sqlSkipped } : {}) };
   }
@@ -331,7 +370,7 @@ function install() {
     return hop;
   }
   const newHop = (st, method, host, pathname, scheme) =>
-    addHop(st, { span: hex(8), method: String(method || "GET").toUpperCase(), scheme, host: String(host || ""), path: pathname || "/" });
+    addHop(st, { span: hex(8), method: String(method || "GET").toUpperCase(), scheme, host: String(host || ""), path: hideQuery(pathname) });
   const hostOf = (host, port, scheme) => { const h = String(host || "").replace(/:(80|443)$/, ""); return port && !((scheme === "http" && +port === 80) || (scheme === "https" && +port === 443)) && !/:\d+$/.test(h) ? `${h}:${port}` : h; };
   for (const [mod, scheme] of [[http, "http"], [https, "https"]]) {
     const request = mod.request;
@@ -507,7 +546,7 @@ function install() {
   }
   // ioredis: each command as it's sent (once: a command queued while connecting is sent again later)
   const REDIS_HIDE_ALL = new Set(["AUTH", "HELLO", "MIGRATE", "CONFIG", "ACL"]);
-  const redisText = (v, max) => { const t = Buffer.isBuffer(v) ? v.toString("utf8") : typeof v === "string" ? v : short(v, max); return t.length > max ? t.slice(0, max - 1) + "…" : t; };
+  const redisText = (v, max) => { const t = Buffer.isBuffer(v) || typeof v === "string" ? hideText(String(v).slice(0, 5000)) : short(v, max); return t.length > max ? t.slice(0, max - 1) + "…" : t; };
   function redisCommand(name, args) {
     const cmd = String(name || "?").toUpperCase(), rest = Array.isArray(args) ? args : [];
     if (REDIS_HIDE_ALL.has(cmd)) return [cmd, rest.length ? "<hidden>" : "", true];
