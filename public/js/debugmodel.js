@@ -1,4 +1,4 @@
-/* The debugger's model: a recording (bin/flowtrace.py) as a list of steps to move through, like a debugger's
+/* The debugger's model: a recording (bin/flowtrace.py, bin/untangle-node.mjs) as a list of steps to move through, like a debugger's
    stops, with the variables and call stack at each. No DOM: public/js/debug.js draws it, and the tests use it.
 
    A recording made with --lines has steps: { c: call id, l: line, v?: variables that changed (null: deleted),
@@ -47,8 +47,10 @@ export function returnedBefore(m, i) {
 
 /* The lines [first, last] (1-based) of the function whose def (or first decorator) is on line, from its source:
    its decorators, its def (over several lines too) and every line indented under it. null when it isn't a def
-   (a lambda, a comprehension, the module) or a line isn't known. */
-export function fnRange(lines, line) {
+   (a lambda, a comprehension, the module) or a line isn't known. With end (the call's endLine, which the Node
+   recorder notes): from line to there. */
+export function fnRange(lines, line, end = null) {
+  if (end != null) return Array.isArray(lines) && lines[line - 1] != null && end >= line ? [line, end] : null;
   const indent = (t) => t.length - t.trimStart().length;
   let at = line - 1;
   if (!Array.isArray(lines) || lines[at] == null) return null;
@@ -66,6 +68,9 @@ export function fnRange(lines, line) {
   }
   return [first + 1, last + 1];
 }
+
+/* What a function that returned nothing returned, in the recording's language. */
+export const nothing = (doc) => (doc && doc.language === "javascript" ? "undefined" : "None");
 
 /* The whole API hit as one tree: each recording, the calls in it (nested as they were made), and under each call
    the SQL, Redis, HTTP, gRPC, task and message calls it made, in time order; a call into another recorded service
@@ -110,7 +115,7 @@ function callSteps(doc) {
   for (const c of doc.calls || []) {
     if (c.name === "<script>") continue;
     ev.push({ t: c.start || 0, o: 1, d: c.id, s: { c: c.id, l: c.line, v: Object.fromEntries((c.args || []).map(([k, v]) => [k, v])) } });
-    ev.push({ t: c.end ?? c.start ?? 0, o: 0, d: -c.id, s: { c: c.id, l: c.returnLine || c.line, ...(c.error ? { e: c.error } : { r: c.returns ?? "None" }) } });
+    ev.push({ t: c.end ?? c.start ?? 0, o: 0, d: -c.id, s: { c: c.id, l: c.returnLine || c.line, ...(c.error ? { e: c.error } : { r: c.returns ?? nothing(doc) }) } });
     note(c.file, c.line, c.defCode);
     note(c.file, c.returnLine, c.returnCode);
     note(c.callFile, c.callLine, c.callCode);

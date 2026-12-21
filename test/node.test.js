@@ -12,6 +12,7 @@ import { pathToFileURL } from "node:url";
 import { transform, inside } from "../bin/untangle-node.mjs";
 import { createLocalApp } from "../server/local.js";
 import { RecordingStore } from "../server/store.js";
+import * as D from "../public/js/debugmodel.js";
 
 const root = path.join(import.meta.dirname, "..");
 const tmp = (name) => fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), `untangle-${name}-`)));
@@ -74,9 +75,146 @@ test("code as people write it still runs once wrapped: empty functions, 'use str
   let wrapped = 0;
   const walk = (d) => { for (const f of fs.readdirSync(d, { withFileTypes: true })) { const full = path.join(d, f.name);
     if (f.isDirectory()) walk(full);
-    else if (/\.(js|cjs)$/.test(f.name)) { const src = fs.readFileSync(full, "utf8"), out = transform(src, full, "script", { strict: true }); if (out != null) { wrapped++; assert.equal(out.split("\n").length, src.split("\n").length, full); } } } };
+    else if (/\.(js|cjs)$/.test(f.name)) { const src = fs.readFileSync(full, "utf8"), out = transform(src, full, "script", { strict: true, lines: wrapped % 2 === 0 }); if (out != null) { wrapped++; assert.equal(out.split("\n").length, src.split("\n").length, full); } } } };
   for (const lib of ["express", "body-parser", "send", "qs", "debug", "finalhandler", "accepts", "pg", "ioredis", "mysql2"]) walk(path.join(root, "node_modules", lib));
   assert.ok(wrapped > 150, `${wrapped} files`);
+});
+
+test("with lines, every statement reports its line and only variables that can be read there: the code still gives the same results", async () => {
+  const src = `'use strict'
+function shadow(x) { let out = x
+  { out += 1; let x = 10; out += x }
+  for (let x of [1, 2]) out += x
+  for (const x in { a: 1 }) { out += x.length }
+  return out }
+function sw(k) { let r = ''
+  switch (k) { case 1: let a = 'one'; r = a; break
+    case 2: { const a = 'two'; r = a } break
+    default: r = typeof k }
+  return r }
+function nobraces(n) { let s = 0
+  if (n > 1)
+    s = 1
+  else if (n > 0)
+    s = 2
+  else
+    s = 3
+  for (let i = 0; i < 3; i++)
+    if (i % 2)
+      s += i
+    else
+      s += 10
+  do
+    s++
+  while (s < 5)
+  return s }
+function labels() { let n = 0
+  outer: for (let i = 0; i < 4; i++) {
+    for (;;) { if (i === 1) continue outer; if (i === 3) break outer; break }
+    n += i
+  }
+  return n }
+function tries() { const log = []
+  try { throw new Error('a') } catch ({ message }) { log.push(message) } finally { log.push('f') }
+  try { null.x } catch { log.push('no name') }
+  return (() => { try { return 1 } finally { log.push('last') } })() + log.join() }
+function hoisted() { const before = typeof later; var later = 1; return before + later + inner(); function inner() { return 'in' } }
+function closures() { const fs = []; for (let i = 0; i < 3; i++) { const j = i * 2; fs.push(() => i + j) } return fs.map(f => f()).join() }
+const { a: renamed = 5, ...others } = { b: 2 }
+const pick = ({ a, b: [c = 3] = [] } = {}) => [a, c, renamed, others.b]
+class P { #secret = 1; static made = 0; constructor(v) { this.v = v; P.made++ } get twice() { return this.v * 2 } bump(by = 1) { this.v += by; return this } peek() { return this.#secret } }
+class Q extends P { constructor(v) { const w = v + 1; super(w); this.w = w } bump() { return super.bump(5) } }
+async function later(ms) { for await (const v of [1, 2]) ms += v
+  const [x, y] = await Promise.all([1, 2].map(async (v) => { await null; return v * ms })); return x + y }
+function asi() { const a = 1
+  ;[1, 2].forEach((v) => { a + v })
+  const t = \`x\${a}\`
+  let i = a
+  i
+  ++i
+  return t + i }
+async function main() { const q = new Q(1).bump(); return [shadow(1), sw(1), sw(2), sw({}), nobraces(2), nobraces(1), nobraces(0), labels(), tries(), hoisted(), closures(), pick({ a: 1 }), pick(), q.v, q.twice, q.peek(), P.made, await later(1), asi()] }
+main()`;
+  const run = async (code, frame) => JSON.stringify(await vm.runInNewContext(code, { __untangle: { f: (file, fns) => ({ fns }), c: (h, i, a, fn) => fn(frame) } }));
+  const steps = [], wrapped = transform(src, "/p/a.js", "script", { lines: true, strict: true });
+  assert.equal(wrapped.split("\n").length, src.split("\n").length);
+  const frame = { l: (line, vars) => { steps.push([line, { ...vars }]); }, x: () => {}, z: () => {} };
+  assert.equal(await run(wrapped, frame), await run(src), "recorded or not, the same results (and no variable read before its declaration)");
+  assert.equal(await run(wrapped, undefined), await run(src), "wrapped, with nothing recording");
+  assert.ok(steps.length > 100);
+  assert.deepEqual(steps.filter(([l]) => l === 6).map(([, v]) => Object.keys(v)), [["x", "out"]], "after the loops, their variables are gone");
+  assert.equal(steps.filter(([l]) => l === 23).length, 6, "the line of a statement without braces, each time it runs");
+});
+
+test("a Node service is recorded line by line: variables as they change, this, caught and thrown errors, call sites, the loop limit", { timeout: 30000 }, async () => {
+  const dir = tmp("node-lines"), runs = tmp("node-line-runs"), port = 20000 + Math.floor(Math.random() * 20000);
+  fs.writeFileSync(path.join(dir, "shop.mjs"), `import http from "node:http";
+class Cart {
+  constructor() { this.items = []; }
+  add(name, qty) {
+    const line = { name, qty };
+    this.items.push(line);
+  }
+}
+function price(name) {
+  if (name === "milk") throw new RangeError("no price");
+  return 5;
+}
+async function checkout(apiToken) {
+  const cart = new Cart(), byName = { tea: {} };
+  const tea = byName.tea;
+  cart.add("tea", 2);
+  tea.seen = true;
+  await null;
+  let total = price("tea");
+  try {
+    price("milk");
+  } catch (err) {
+    total += 1;
+  }
+  for (let i = 0; i < 80; i++) {
+    total += i;
+  }
+  await fetch("http://127.0.0.1:${port}/other");
+  return total;
+}
+http.createServer(async (req, res) => {
+  if (req.url === "/other") return res.end("ok");
+  res.end(String(await checkout("t0ken")));
+}).listen(${port}, "127.0.0.1", () => console.log("ready"));
+`);
+  const srv = spawn(process.execPath, ["shop.mjs"], { cwd: dir, env: { ...process.env, NODE_OPTIONS: `--import=${pathToFileURL(path.join(root, "bin/untangle-node.mjs")).href}`, UNTANGLE_LINES: "1", UNTANGLE_ROOT: dir, UNTANGLE_RUNS: runs, UNTANGLE_COLLECTOR: "", UNTANGLE_VARS_PER_LINE: "" } });
+  let log = "";
+  srv.stdout.on("data", (d) => { log += d; }); srv.stderr.on("data", (d) => { log += d; });
+  try {
+    for (let i = 0; i < 100 && !log.includes("ready"); i++) await new Promise((r) => setTimeout(r, 50));
+    assert.equal(await (await fetch(`http://127.0.0.1:${port}/checkout`)).text(), String(6 + (79 * 80) / 2));
+    let doc;
+    for (let i = 0; i < 50 && !doc; i++) { doc = fs.readdirSync(runs).filter((f) => f.endsWith(".json")).map((f) => JSON.parse(fs.readFileSync(path.join(runs, f), "utf8"))).find((d) => d.request.path === "/checkout"); if (!doc) await new Promise((r) => setTimeout(r, 50)); }
+    const m = D.prepare(doc), id = (n) => doc.calls.find((c) => c.qualname === n).id;
+    assert.equal(m.callsOnly, false);
+    const at = (line, n = 0) => m.steps.map((s, i) => [s, i]).filter(([s]) => s.l === line && D.isLine(s))[n][1];
+    const vars = (line, call = "checkout", n = 0) => D.variablesAt(m, at(line, n), id(call)).vars;
+    assert.deepEqual(vars(6, "Cart.add"), { this: "Cart { items: [] }", "this.items": "[]", name: '"tea"', qty: "2", line: "{ name: 'tea', qty: 2 }" });
+    assert.equal(vars(17).cart, "Cart { items: [ { name: 'tea', qty: 2 } ] }", "what add() did shows in its caller");
+    assert.equal(vars(18).byName, "{ tea: { seen: true } }", "a change made through another variable");
+    assert.equal(vars(18).apiToken, "<hidden>");
+    assert.deepEqual([vars(23).err, vars(28).err, vars(28).i], ["<RangeError: no price>", undefined, undefined], "out of scope: gone");
+    const raised = D.nextStop(m, 0, new Set(), true);
+    assert.deepEqual([m.steps[raised].l, D.eventAt(m, raised)], [10, { kind: "raise", text: "RangeError: no price" }]);
+    const caught = D.nextStop(m, raised, new Set(), true);
+    assert.deepEqual([m.steps[caught].c, m.steps[caught].l], [id("checkout"), 21], "caught in checkout, on the line that called it");
+    assert.equal(D.stackAt(m, at(6)).map((f) => `${f.call.qualname}:${f.line}`).join(" "), "Cart.add:6 checkout:16 createServer callback:33");
+    assert.equal(m.steps[D.stepOver(m, at(16))].l, 17, "step over a call");
+    assert.deepEqual(D.returnedBefore(m, D.stepOver(m, at(19))).map((c) => [c.name, c.returns]), [["price", "5"]]);
+    const loop = doc.steps.filter((s) => s.l === 26 && s.c === id("checkout"));
+    assert.deepEqual([loop.length, loop.filter((s) => s.q).length], [80, 30], "every turn is a step; after 50, without variables");
+    assert.equal(D.eventAt(m, m.steps.findLastIndex((s) => s.c === id("checkout"))).text, String(6 + (79 * 80) / 2));
+    const hop = doc.hops[0];
+    assert.deepEqual([hop.callLine, m.steps[D.stepOfHop(m, hop)].l], [28, 28], "the call out, on the line that made it");
+    assert.equal(doc.sources["shop.mjs"][14], '  const cart = new Cart(), byName = { tea: {} };');
+    assert.deepEqual(D.fnRange(["", "", "", "  add(name, qty) {", "", "", "  }"], 4, doc.calls.find((c) => c.name === "add").endLine), [4, 7], "the function's own lines, for Focus");
+  } finally { srv.kill("SIGKILL"); }
 });
 
 test("secrets stay out of a Node recording: in objects of a class, in JSON and form text, in URLs, headers and errors", { timeout: 30000 }, async () => {

@@ -20,7 +20,10 @@
      (module.register, this same file with ?hooks). Generators are left as they are. Code that isn't plain
      JavaScript when Node loads it (TypeScript run by tsx) isn't parsed: its requests and calls out are still recorded.
    - Database calls: pg, mysql2 and mysql, MongoDB, ioredis and node:sqlite, as "sql" and "redis" hops like flowtrace.py's.
-   Not yet: each line with its variables (the debugger steps from call to call). Node 18.19 or newer. */
+   - Each line (UNTANGLE_LINES=1): the wrapped body gets the call's frame, __untangle$f, and before each statement
+     __untangle$f&&__untangle$f.l(12,{a,b},this) reports the line and the variables in scope there that already have
+     a value (reading a let or const before its declaration would throw). The steps are flowtrace.py's.
+   Node 18.19 or newer. */
 import { AsyncLocalStorage } from "node:async_hooks";
 import diagnosticsChannel from "node:diagnostics_channel";
 import { EventEmitter } from "node:events";
@@ -40,6 +43,7 @@ const HOOKS = new URL(import.meta.url).searchParams.has("hooks"); // this file a
 const SELF = fileURLToPath(import.meta.url.split("?")[0]);
 const real = (p) => { try { return fs.realpathSync.native(p); } catch { return path.resolve(p); } };
 const ROOT = real(process.env.UNTANGLE_ROOT || process.cwd());
+const LINES = /^(1|true|yes|on)$/i.test(process.env.UNTANGLE_LINES || ""); // each line with its variables too, for the debugger
 const SOURCE_FILE = /\.(m?js|cjs|jsx|tsx?|mts|cts)$/i;
 
 /** Is this file one of the program's own (inside the root, not a dependency), to record its functions' calls? */
@@ -85,47 +89,113 @@ function nameOf(fn, parent, grand) {
   return "anonymous";
 }
 
-/** The source with each function of the file wrapped to record its calls, or null when there's nothing to do
-    (no functions, or not plain JavaScript). The wrapping adds no line breaks: line numbers stay as they were. */
-export function transform(source, file, sourceType = "module", { strict = false } = {}) {
+const FRAME = "__untangle$f"; // what a wrapped body gets: its call being recorded, or undefined
+const NOT_SHOWN = new Set(["arguments", "eval", "await", "yield", "let", "static", "async"]); // names that can't be read as {name}
+/** The names a statement declares for the statements after it. */
+const declares = (n) => (n.type === "VariableDeclaration" ? n.declarations.flatMap((d) => boundNames(d.id)) : []);
+/** The names a list of statements declares with let, const, class or function anywhere in it: until its own
+    declaration has run, such a name can't be read (it would throw), even when an outer variable has it too. */
+const lexical = (list) => list.flatMap((n) => (n.type === "VariableDeclaration" && n.kind !== "var" ? declares(n) : (n.type === "ClassDeclaration" || n.type === "FunctionDeclaration") && n.id ? [n.id.name] : []));
+
+/** The source with each function of the file wrapped to record its calls and, with lines, each statement it runs with
+    the variables at that point; or null when there's nothing to do (no functions, or not plain JavaScript). The
+    wrapping adds no line breaks: line numbers stay as they were. strict: throw, rather than give null, when what
+    was made doesn't parse (for the tests). */
+export function transform(source, file, sourceType = "module", { lines: withLines = false, strict = false } = {}) {
   const options = { ecmaVersion: "latest", sourceType, allowHashBang: true, allowReturnOutsideFunction: sourceType === "script", allowAwaitOutsideFunction: true };
   let ast;
   try { ast = acorn.parse(source, { ...options, locations: true }); } catch { return null; }
   const lines = source.split(/\r\n|\r|\n/);
+  if (lines.some((l) => l.length > 5000)) withLines = false; // minified: a line says nothing
   const fns = [], edits = []; // edits: [position, kind (0 close, 1 open), depth, text]
   const H = "__untangle$" + crypto.createHash("sha1").update(file).digest("hex").slice(0, 8);
+
+  /* ---- lines: before each statement, __untangle$f&&__untangle$f.l(line,{the variables there}) ---- */
+  const vars = (scope) => `{${[...new Set(scope)].filter((n) => !NOT_SHOWN.has(n)).slice(-40).join(",")}}`;
+  const note = (node, scope, self) => `${FRAME}&&${FRAME}.l(${node.loc.start.line},${vars(scope)}${self ? ",this" : ""});`;
+  /** One statement of a list, after its step: what's inside it. */
+  const inner = (n, scope, self, depth) => {
+    const body = (b, sc) => { // an if's, a loop's: a block, or one statement, given braces to hold its step
+      if (!b) return;
+      if (b.type === "BlockStatement") return block(b.body, sc, self, depth + 1);
+      if (b.type === "FunctionDeclaration" || b.type === "EmptyStatement") return;
+      if (b.loc.start.line === n.loc.start.line) return inner(b, sc, self, depth + 1); // if (x) return; on one line: one step
+      edits.push([b.start, 1, depth + 0.5, `{${note(b, sc, self)}`], [b.end, 0, depth + 0.5, "}"]);
+      inner(b, sc, self, depth + 1);
+    };
+    switch (n.type) {
+      case "BlockStatement": return block(n.body, scope, self, depth + 1);
+      case "IfStatement": body(n.consequent, scope); return body(n.alternate, scope);
+      case "ForStatement": return body(n.body, n.init && n.init.type === "VariableDeclaration" ? [...scope, ...declares(n.init)] : scope);
+      case "ForInStatement": case "ForOfStatement": return body(n.body, n.left.type === "VariableDeclaration" ? [...scope, ...declares(n.left)] : scope);
+      case "WhileStatement": case "DoWhileStatement": case "WithStatement": return body(n.body, scope);
+      case "LabeledStatement": return n.body.type === "BlockStatement" || /^(For|While|DoWhile|Labeled)/.test(n.body.type) ? inner(n.body, scope, self, depth + 1) : undefined;
+      case "SwitchStatement": {
+        const hidden = new Set(lexical(n.cases.flatMap((c) => c.consequent))); // one scope: another case's let may not have run
+        for (const c of n.cases) block(c.consequent, scope.filter((v) => !hidden.has(v)), self, depth + 1);
+        return undefined;
+      }
+      case "TryStatement":
+        block(n.block.body, scope, self, depth + 1);
+        if (n.handler) {
+          const names = n.handler.param ? boundNames(n.handler.param) : [], sc = [...scope, ...names];
+          edits.push([n.handler.body.start + 1, 1, depth + 0.5, `${FRAME}&&${FRAME}.x(${n.handler.param && n.handler.param.type === "Identifier" ? names[0] : ""});`]);
+          block(n.handler.body.body, sc, self, depth + 1);
+        }
+        if (n.finalizer) block(n.finalizer.body, scope, self, depth + 1);
+        return undefined;
+      default: return undefined;
+    }
+  };
+  /** A list of statements, each with its step; gives the variables there are after the last. */
+  const block = (list, outer, self, depth) => {
+    const hidden = new Set(lexical(list));
+    let scope = outer.filter((v) => !hidden.has(v)), line = 0;
+    for (const n of list) {
+      if (n.directive || n.type === "FunctionDeclaration" || n.type === "EmptyStatement") continue;
+      if (n.type !== "BlockStatement" && n.loc.start.line !== line) { edits.push([n.start, 1, depth, note(n, scope, self)]); line = n.loc.start.line; }
+      inner(n, scope, self, depth);
+      scope = [...scope, ...declares(n)];
+    }
+    return scope;
+  };
+
   const visit = (node, parent, grand, cls, depth) => {
     if (!node || typeof node.type !== "string") return;
-    let inner = cls;
-    if (node.type === "ClassDeclaration" || node.type === "ClassExpression") inner = node.id ? node.id.name : (parent && parent.type === "VariableDeclarator" && parent.id.type === "Identifier" ? parent.id.name : "anonymous class");
+    let within = cls;
+    if (node.type === "ClassDeclaration" || node.type === "ClassExpression") within = node.id ? node.id.name : (parent && parent.type === "VariableDeclarator" && parent.id.type === "Identifier" ? parent.id.name : "anonymous class");
     const isFn = node.type === "FunctionDeclaration" || node.type === "FunctionExpression" || node.type === "ArrowFunctionExpression";
     if (isFn && !node.generator) {
-      const name = nameOf(node, parent, grand);
-      const owner = parent && (parent.type === "MethodDefinition" || parent.type === "PropertyDefinition") ? cls : null;
-      const params = node.params.flatMap((p) => boundNames(p)).slice(0, 12);
+      const name = nameOf(node, parent, grand), method = !!parent && (parent.type === "MethodDefinition" || parent.type === "PropertyDefinition");
+      const owner = method ? cls : null, all = node.params.flatMap((p) => boundNames(p)), params = all.slice(0, 12);
       const line = node.loc.start.line, idx = fns.length;
-      fns.push([name, owner ? `${owner}.${name}` : name, owner, line, params, (lines[line - 1] || "").trim().slice(0, 200), node.async ? 1 : 0]);
-      const args = `[${params.join(",")}]`, arrow = node.async ? "async()=>" : "()=>";
+      fns.push([name, owner ? `${owner}.${name}` : name, owner, line, params, (lines[line - 1] || "").trim().slice(0, 200), node.async ? 1 : 0, node.loc.end.line]);
+      const args = `[${params.join(",")}]`, arrow = `${node.async ? "async" : ""}(${withLines ? FRAME : ""})=>`;
+      // this, in a method (not a constructor: before super() it can't be read)
+      const self = (method || (parent && parent.type === "Property" && parent.method)) && node.type === "FunctionExpression" && name !== "constructor";
       if (node.body.type === "BlockStatement") {
-        const body = node.body.body;
+        const body = node.body.body, end = node.body.end - 1;
         let at = node.body.start + 1, i = 0;
         while (i < body.length && body[i].type === "ExpressionStatement" && body[i].directive) at = body[i++].end; // "use strict" stays the function's
         const semi = i ? ";" : ""; // 'use strict' may end without one
         if (i === body.length) edits.push([at, 1, depth, `${semi}return __untangle.c(${H},${idx},${args},${arrow}{})`]); // empty: both ends are one place
         else {
-          edits.push([at, 1, depth, `${semi}return __untangle.c(${H},${idx},${args},${arrow}{`]);
-          edits.push([node.body.end - 1, 0, depth, "})"]);
+          edits.push([at, 1, depth, `${semi}return __untangle.c(${H},${idx},${args},${arrow}{`], [end, 0, depth, "})"]);
+          if (withLines) {
+            const after = block(body.slice(i), all, self, depth + 1), last = body[body.length - 1].type;
+            if (last !== "ReturnStatement" && last !== "ThrowStatement") edits.push([end, 0, depth + 0.5, `;${FRAME}&&${FRAME}.z(${vars(after)}${self ? ",this" : ""});`]); // what the last line changed
+          }
         }
       } else {
-        edits.push([node.body.start, 1, depth, `__untangle.c(${H},${idx},${args},${arrow}(`]);
-        edits.push([node.body.end, 0, depth, "))"]);
+        edits.push([node.body.start, 1, depth, `__untangle.c(${H},${idx},${args},${arrow}(${withLines ? `${FRAME}&&${FRAME}.l(${node.body.loc.start.line},${vars(all)}),(` : ""}`]);
+        edits.push([node.body.end, 0, depth, withLines ? ")))" : "))"]);
       }
     }
     for (const key of Object.keys(node)) {
       if (key === "loc" || key === "start" || key === "end") continue;
       const v = node[key];
-      if (Array.isArray(v)) { for (const c of v) if (c && typeof c.type === "string") visit(c, node, parent, inner, depth + (isFn ? 1 : 0)); }
-      else if (v && typeof v.type === "string") visit(v, node, parent, inner, depth + (isFn ? 1 : 0));
+      if (Array.isArray(v)) { for (const c of v) if (c && typeof c.type === "string") visit(c, node, parent, within, depth + 1); }
+      else if (v && typeof v.type === "string") visit(v, node, parent, within, depth + 1);
     }
   };
   visit(ast, null, null, null, 0);
@@ -153,7 +223,7 @@ export async function load(url, context, nextLoad) {
   try { file = fileURLToPath(url); } catch { return result; }
   if (!inside(file)) return result;
   const source = typeof result.source === "string" ? result.source : Buffer.from(result.source).toString("utf8");
-  const changed = transform(source, file, "module");
+  const changed = transform(source, file, "module", { lines: LINES });
   return changed == null ? result : { ...result, source: changed };
 }
 
@@ -244,28 +314,138 @@ function install() {
   const files = new Map();
   const handleOf = (file, fns) => {
     const rel = path.relative(ROOT, real(file)).split(path.sep).join("/");
-    const h = { rel, module: rel.replace(/\.[^./]+$/, "").replace(/\//g, "."), fns };
+    const h = { rel, module: rel.replace(/\.[^./]+$/, "").replace(/\//g, "."), fns, file };
     files.set(file, h);
     return h;
   };
+  /** The file's lines, if it is what was wrapped (a file changed since, or compiled as it was loaded, isn't): read once. */
+  const textOf = (h) => {
+    if (h.text === undefined) {
+      try { h.text = fs.readFileSync(h.file, "utf8").split(/\r\n|\r|\n/); if (!h.fns.every((f) => (h.text[f[3] - 1] || "").trim().slice(0, 200) === f[5])) h.text = null; } catch { h.text = null; }
+    }
+    return h.text;
+  };
+
+  /* ---- lines: one call as it runs, given to the wrapped body, which reports each statement ---- */
+  const MAX_STEPS = Number(process.env.UNTANGLE_MAX_STEPS) || 20000, MAX_FN_LINES = 400;
+  const VARS_PER_LINE = /^\d+$/.test(process.env.UNTANGLE_VARS_PER_LINE || "") ? Number(process.env.UNTANGLE_VARS_PER_LINE) : 50;
+  const varText = (v) => (v === undefined ? "undefined" : short(v, 300));
+  /** What the text of an object is made of, as a flat list: the objects themselves with their sizes, keys and plain
+      values, in the order the text shows them (3 levels, 10 of each, about what 300 characters hold). The same list
+      means the same text. null for one that shows itself its own way (its text is made each time). */
+  const contents = (top) => {
+    const out = [], stack = [[top, 0]];
+    let budget = 60;
+    while (stack.length && budget-- > 0) {
+      const [v, level] = stack.pop();
+      out.push(v);
+      if (!v || typeof v !== "object" || level > 2) continue;
+      const at = stack.length, add = (x) => stack.splice(at, 0, [x, level + 1]); // popped in order
+      if (Array.isArray(v)) { out.push(v.length); for (let i = 0; i < v.length && i < 10; i++) add(v[i]); }
+      else if (util.types.isDate(v)) out.push(v.getTime());
+      else if (v instanceof Map) { out.push(v.size); let n = 0; for (const [k, x] of v) { if (n++ >= 10) break; add(k); add(x); } }
+      else if (v instanceof Set) { out.push(v.size); let n = 0; for (const x of v) { if (n++ >= 10) break; add(x); } }
+      else if (AS_IT_IS(v) || typeof v[util.inspect.custom] === "function") return null;
+      else if (v instanceof Error) out.push(v.message);
+      else if (v instanceof EventEmitter || v instanceof Promise) out.push(machinery(v));
+      else { let n = 0; for (const k in v) { if (!Object.prototype.hasOwnProperty.call(v, k)) continue; if (n++ >= 12) break; const d = Object.getOwnPropertyDescriptor(v, k); out.push(k); if (d && !d.get) add(d.value); } }
+    }
+    return out;
+  };
+  const sameList = (a, b) => { if (!a || !b || a.length !== b.length) return false; for (let i = 0; i < a.length; i++) if (!Object.is(a[i], b[i])) return false; return true; };
+  /** A variable's text, reused while its contents are the same: at the next line, and in later calls of the function. */
+  const textFor = (req, meta, name, value) => {
+    if (value === null || typeof value !== "object") return varText(value);
+    let memo = req.texts.get(meta);
+    if (!memo) req.texts.set(meta, (memo = new Map()));
+    const now = contents(value), before = memo.get(name);
+    if (before && sameList(before.list, now)) return before.text;
+    const text = varText(value);
+    if (now) memo.set(name, { list: now, text });
+    return text;
+  };
+  class Frame {
+    constructor(req, rec, meta, file) { this.req = req; this.rec = rec; this.meta = meta; this.file = file; this.line = rec.line; this.raw = new Map(); this.shown = new Map(); this.tail = null; }
+    push(s) { if (this.req.done) return; if (this.req.steps.length >= MAX_STEPS) this.req.stepsTruncated = true; else this.req.steps.push(s); }
+    /** About to run a line, with the variables there (and the method's this). */
+    l(line, vars, self) {
+      const req = this.req;
+      this.line = line;
+      if (req.done) return;
+      if (req.steps.length >= MAX_STEPS) { req.stepsTruncated = true; return; }
+      const s = { c: this.rec.id, l: line };
+      let hits = req.hits.get(this.meta);
+      if (!hits) req.hits.set(this.meta, (hits = new Map()));
+      const n = (hits.get(line) || 0) + 1;
+      hits.set(line, n);
+      // A loop: past VARS_PER_LINE times in this request a line's variables aren't taken again, as in flowtrace.py
+      if (VARS_PER_LINE && n > VARS_PER_LINE) s.q = 1;
+      else { const v = this.changed(vars, self); if (v) s.v = v; }
+      req.steps.push(s);
+    }
+    /** The variables whose text changed since they were last taken ({name: text}, null: gone out of scope), or null. */
+    changed(vars, self) {
+      let out = null;
+      const seen = new Set(), take = (name, value) => {
+        seen.add(name);
+        // the same number, text or function: the same text (an object may have changed inside)
+        if (this.raw.has(name) && this.raw.get(name) === value && (typeof value !== "object" || value === null)) return;
+        this.raw.set(name, typeof value === "object" ? null : value);
+        const text = secretName(name.replace(/^this\./, "")) ? "<hidden>" : textFor(this.req, this.meta, name, value);
+        if (this.shown.get(name) === text) return;
+        this.shown.set(name, text);
+        (out ||= {})[name] = text;
+      };
+      try {
+        if (self && typeof self === "object") {
+          take("this", self);
+          for (const k of Object.keys(self).slice(0, 20)) { const d = Object.getOwnPropertyDescriptor(self, k); if (d && !d.get && typeof d.value !== "function") take(`this.${k}`, d.value); }
+        }
+        for (const k in vars) take(k, vars[k]);
+        for (const k of this.shown.keys()) if (!seen.has(k)) { this.shown.delete(k); this.raw.delete(k); (out ||= {})[k] = null; }
+      } catch { /* what was taken so far */ }
+      return out;
+    }
+    /** An error caught in this function: on the line that was running. */
+    x(e) { const text = e === undefined ? this.req.lastError || "an exception" : errText(e); this.push({ c: this.rec.id, l: this.line, x: text }); }
+    /** The end of the body: what its last line changed, shown with the return. */
+    z(vars, self) { this.tail = this.changed(vars, self); }
+    left(e) { const text = errText(e); this.req.lastError = text; this.push({ c: this.rec.id, l: this.line, x: text }); this.push({ c: this.rec.id, l: this.line, e: text }); }
+    returned(v) { this.push({ c: this.rec.id, l: this.line, ...(this.tail ? { v: this.tail } : {}), r: varText(v) }); this.rec.returnLine = this.line; }
+  }
+  /** The whole text of a function that ran, once a request, so the debugger can show it without the file. */
+  const keepSource = (req, h, meta) => {
+    if (req.fns.has(meta)) return;
+    req.fns.add(meta);
+    const text = textOf(h);
+    if (!text) return;
+    const src = (req.sources[h.rel] ||= {});
+    for (let n = meta[3]; n <= Math.min(meta[7], meta[3] + MAX_FN_LINES); n++) if (text[n - 1] !== undefined) src[n] = text[n - 1];
+  };
+  /** Where a call is now: the line of your code that is running. */
+  const placeOf = (frame) => { const f = frame.rec.file, text = textOf(frame.file) || []; return { callFile: f, callLine: frame.line, callCode: (text[frame.line - 1] || "").trim().slice(0, 200) }; };
   const call = (h, idx, args, fn) => {
     const st = als.getStore();
     if (!h || !st || st.req.done) return fn();
     const req = st.req;
     if (req.calls.length >= MAX_CALLS) { req.truncated = true; return fn(); }
-    const [name, qualname, cls, line, params, defCode, isAsync] = h.fns[idx];
+    const meta = h.fns[idx], [name, qualname, cls, line, params, defCode, isAsync, endLine] = meta;
     const rec = { id: req.calls.length + 1, parent: st.call ? st.call.id : null, module: h.module, cls, name, qualname, file: h.rel, line, defCode,
       args: params.map((p, i) => [p, secretName(p) ? "<hidden>" : short(args[i])]), start: req.since() };
-    req.calls.push(rec);
-    let out;
-    try { out = als.run({ req, call: rec }, fn); }
-    catch (e) { rec.end = req.since(); rec.error = errText(e); throw e; }
-    if (isAsync && out && typeof out.then === "function") {
-      return out.then((v) => { rec.end = req.since(); if (v !== undefined) rec.returns = short(v); return v; },
-        (e) => { rec.end = req.since(); rec.error = errText(e); throw e; });
+    let frame;
+    if (LINES) {
+      frame = new Frame(req, rec, meta, h);
+      Object.assign(rec, { endLine, step: req.steps.length }, st.frame ? placeOf(st.frame) : null);
+      keepSource(req, h, meta);
     }
-    rec.end = req.since();
-    if (out !== undefined) rec.returns = short(out);
+    req.calls.push(rec);
+    const returned = (v) => { rec.end = req.since(); if (v !== undefined) rec.returns = short(v); if (frame) frame.returned(v); };
+    const left = (e) => { rec.end = req.since(); rec.error = errText(e); if (frame) frame.left(e); };
+    let out;
+    try { out = als.run({ req, call: rec, frame }, fn, frame); }
+    catch (e) { left(e); throw e; }
+    if (isAsync && out && typeof out.then === "function") return out.then((v) => { returned(v); return v; }, (e) => { left(e); throw e; });
+    returned(out);
     return out;
   };
   Object.defineProperty(globalThis, "__untangle", { value: { f: handleOf, c: call }, enumerable: false, configurable: true });
@@ -313,7 +493,7 @@ function install() {
     const tp = TRACEPARENT.exec(String(req.headers.traceparent || ""));
     const t0 = performance.now();
     sqliteHooks();
-    const r = { trace: tp ? tp[1] : hex(16), span: hex(8), parentSpan: tp ? tp[2] : null, wall: Date.now(), calls: [], hops: [], done: false, truncated: false, sqlCount: 0, sqlSkipped: 0,
+    const r = { trace: tp ? tp[1] : hex(16), span: hex(8), parentSpan: tp ? tp[2] : null, wall: Date.now(), calls: [], hops: [], done: false, truncated: false, sqlCount: 0, sqlSkipped: 0, steps: [], stepsTruncated: false, sources: {}, fns: new Set(), hits: new Map(), texts: new Map(),
       method: req.method, path: hideQuery(req.url), bodyIn: new Tap(), bodyOut: new Tap(), since: () => Math.round((performance.now() - t0) * 1000) / 1000 };
     const emit = req.emit; // the request's body, as the program reads it, without reading it ourselves
     req.emit = function (event, chunk) { if (event === "data") r.bodyIn.add(chunk); return emit.apply(this, arguments); };
@@ -349,7 +529,8 @@ function install() {
     return { format: "untangle-code-trace", version: 2, language: "javascript", node: process.version, service: SERVICE, root: HOST_ROOT || ROOT,
       command: process.argv.slice(1).map((a) => (path.isAbsolute(a) && a.startsWith(ROOT) ? path.relative(ROOT, a) || "." : hideText(a))),
       trace: r.trace, span: r.span, parentSpan: r.parentSpan, request, startedAt: r.wall, duration: r.duration, truncated: r.truncated,
-      messaging: null, hops: r.hops, calls: r.calls, ...(r.sqlSkipped ? { sqlSkipped: r.sqlSkipped } : {}) };
+      messaging: null, hops: r.hops, calls: r.calls, ...(r.sqlSkipped ? { sqlSkipped: r.sqlSkipped } : {}),
+      ...(LINES ? { steps: r.steps, sources: r.sources, stepsTruncated: r.stepsTruncated, varsPerLine: VARS_PER_LINE } : {}) };
   }
   for (const Server of [http.Server, https.Server]) {
     const emit = Server.prototype.emit;
@@ -365,7 +546,8 @@ function install() {
   /* ---- calls out ---- */
   function addHop(st, fields) {
     const hop = { ...fields, caller: st.call ? st.call.id : null, at: st.req.since() };
-    if (st.call) Object.assign(hop, { callFile: st.call.file, callLine: st.call.line, callCode: st.call.defCode });
+    if (st.frame) Object.assign(hop, placeOf(st.frame), { step: st.req.steps.length }); // made by the step before this index
+    else if (st.call) Object.assign(hop, { callFile: st.call.file, callLine: st.call.line, callCode: st.call.defCode });
     st.req.hops.push(hop);
     return hop;
   }
@@ -666,7 +848,7 @@ function install() {
   const compile = Module.prototype._compile;
   Module.prototype._compile = function (content, filename, ...rest) {
     if (inside(filename)) {
-      try { const changed = transform(String(content), filename, rest[0] === "module" ? "module" : "script"); if (changed != null) content = changed; }
+      try { const changed = transform(String(content), filename, rest[0] === "module" ? "module" : "script", { lines: LINES }); if (changed != null) content = changed; }
       catch { /* as it is */ }
     }
     const out = compile.call(this, content, filename, ...rest);

@@ -352,8 +352,8 @@ untangled.json, to check and edit:
 "run" is the command you'd type in that folder. A virtualenv in the service's folder or the main folder
 (.venv, venv) is used when there is one; or set "python". uvicorn's, hypercorn's, Flask's and Django's reloaders
 are followed (the server they restart is recorded too); other servers' --reload is left out while recording.
-Node services (node, npm start, npx, nodemon...) are recorded too: their requests, calls out and the calls of your
-functions (loaded with NODE_OPTIONS=--import; Node 18.19 or newer).
+Node services (node, npm start, npx, nodemon...) are recorded too: their requests, calls out, database calls, and your
+functions line by line (loaded with NODE_OPTIONS=--import; Node 18.19 or newer).
 
 The recordings are kept outside the folder, in ~/.untangled/projects/ (UNTANGLE_HOME moves it): the newest 2,000
 requests, for 7 days, up to 500 MB; a request polled again and again as it was keeps its newest 3. Change that in
@@ -370,7 +370,7 @@ To record or skip particular services: { "compose": { "record": ["name"], "skip"
   --only orders,catalog   start just these services (with Compose: record just these; the others still run)
   --compose / --local     use the compose file, or untangled.json's services, when both are there
   --no-lines              record calls only, not every line and its variables (faster, smaller recordings)
-  --vars-per-line 50      take a line's variables this many times per call; later turns of a loop are steps
+  --vars-per-line 50      take a line's variables this many times per request; later turns of a loop are steps
                           without them, which keeps loops cheap (0: every turn, much slower in loop-heavy code)
   --dry-run               show what would be started (with Compose: the override file too), and stop`);
     process.exit(0);

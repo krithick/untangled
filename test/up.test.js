@@ -426,5 +426,8 @@ test("Node services are found (a start script, or a file that starts a server) a
   assert.deepEqual([web.environment.UNTANGLE_SERVICE, web.environment.UNTANGLE_ROOT, web.environment.UNTANGLE_COLLECTOR], ["web", "/srv/web", "http://host.docker.internal:1/api/ingest"]);
   assert.deepEqual(web.volumes.map((v) => v.replace(/^.*?:(?=\/untangled)/, "")), ["/untangled/untangle-node.mjs:ro", "/untangled/node_modules/acorn:ro", "/untangled/runs"]);
   assert.ok(plan.services.find((s) => s.name === "web").recorded);
+  assert.equal(web.environment.UNTANGLE_LINES, "1", "line by line, unless --no-lines");
+  const callsOnly = planCompose(config, { runs: "/inbox", tracer: "/t.py", nodeRecorder: "/u/untangle-node.mjs", lines: false });
+  assert.equal(callsOnly.override.services.web.environment.UNTANGLE_LINES, "", "--no-lines, whatever the service's own environment says");
   assert.ok(plan.override.services.api.command.includes("/untangled/flowtrace.py"), "the Python one as before");
 });

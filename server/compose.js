@@ -152,12 +152,12 @@ export function planCompose(config, { runs, images = {}, record = [], skip = [],
       const root = (svc.working_dir || (info && info.workdir) || "").replace(/\/+$/, "");
       if (!root || root === "/") { plan.why = "its working directory is / (set working_dir, so only your code is recorded)"; continue; }
       const hostRoot = hostPath(svc, root);
-      Object.assign(plan, { recorded: true, workdir: root, hostRoot, notes: ["Node: its requests, calls out, database calls and the calls of your functions (not each line yet)"] });
+      Object.assign(plan, { recorded: true, workdir: root, hostRoot, notes: ["Node: recorded by the Node recorder"] });
       if (!hostRoot) plan.notes.push("its code isn't mounted from this folder: the debugger shows the same files here if it finds them, else what the recording kept");
       const own = svc.environment && svc.environment.NODE_OPTIONS;
       override.services[name] = {
         environment: { ...recorderEnv(), ...sendTo, NODE_OPTIONS: `${own ? own + " " : ""}--import=file:///untangled/untangle-node.mjs`, UNTANGLE_SERVICE: name,
-          UNTANGLE_ROOT: root, ...(hostRoot ? { UNTANGLE_HOST_ROOT: hostRoot } : {}), UNTANGLE_RUNS: "/untangled/runs" },
+          UNTANGLE_ROOT: root, ...(hostRoot ? { UNTANGLE_HOST_ROOT: hostRoot } : {}), UNTANGLE_RUNS: "/untangled/runs", UNTANGLE_LINES: lines ? "1" : "" },
         volumes: [`${nodeRecorder}:/untangled/untangle-node.mjs:ro`, `${ACORN}:/untangled/node_modules/acorn:ro`, `${runs}:/untangled/runs`],
         ...hosts,
       };

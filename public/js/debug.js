@@ -158,14 +158,15 @@ function draw() {
   const evHtml = ev.kind === "raise" ? `<div class="event err">raises ${esc(ev.text)}</div>`
     : ev.kind === "leave" ? `<div class="event err">leaves with ${esc(ev.text)}</div>`
     : ev.kind === "return" ? `<div class="event ok">returns ${esc(ev.text ?? "")}</div>`
-    : ev.kind === "pause" ? `<div class="event">paused (await or yield)${ev.text && ev.text !== "None" ? `: ${esc(ev.text)}` : ""}</div>` : "";
+    : ev.kind === "pause" ? `<div class="event">paused (await or yield)${ev.text && ev.text !== D.nothing(m.doc) ? `: ${esc(ev.text)}` : ""}</div>` : "";
   $("now").innerHTML = `<div class="fn">${esc(D.callText(f.call))}</div><div class="sub">${esc(f.call.file)}, line ${f.line ?? "?"}${frame ? " · a caller of the current step" : ""}${m.callsOnly ? (ev.kind ? " · its end" : " · its start") : ""}</div>${frame ? "" : returnedHtml(D.returnedBefore(m, idx)) + evHtml}`;
   // variables of the selected frame
   const { vars, changed, stale } = D.variablesAt(m, idx, f.call.id);
-  const names = Object.keys(vars).sort((a, b) => (a === "self" ? -1 : b === "self" ? 1 : 0) || (a.startsWith("self.") - b.startsWith("self.")) || 0);
-  const ordered = [...names.filter((n) => n === "self"), ...names.filter((n) => n.startsWith("self.")), ...names.filter((n) => n !== "self" && !n.startsWith("self."))];
+  const isSelf = (n) => n === "self" || n === "this", ofSelf = (n) => /^(self|this)\./.test(n); // Python's self and its attributes, JavaScript's this
+  const names = Object.keys(vars);
+  const ordered = [...names.filter(isSelf), ...names.filter(ofSelf), ...names.filter((n) => !isSelf(n) && !ofSelf(n))];
   $("vars-of").textContent = f.call.qualname || f.call.name;
-  $("vars").innerHTML = ordered.length ? ordered.map((k) => `<li class="${k.startsWith("self.") ? "self " : ""}${changed.has(k) ? "changed" : ""}"><span class="k">${esc(k.startsWith("self.") ? "." + k.slice(5) : k)}</span><span class="v">${esc(vars[k])}</span></li>`).join("")
+  $("vars").innerHTML = ordered.length ? ordered.map((k) => `<li class="${ofSelf(k) ? "self " : ""}${changed.has(k) ? "changed" : ""}"><span class="k">${esc(ofSelf(k) ? k.slice(4) : k)}</span><span class="v">${esc(vars[k])}</span></li>`).join("")
     : `<li><span class="none">${m.callsOnly ? "No variables recorded (calls only)." : "No variables yet."}</span></li>`;
   $("vars").classList.toggle("stale", !!stale);
   if (stale) $("vars").insertAdjacentHTML("afterbegin", `<li class="note">Line ${stale.line} ran more than ${esc(String(cur.doc.varsPerLine || 50))} times in this request (a loop, or a function called in one), so its later runs were recorded without variables. ${stale.since >= 0 ? `These are from step ${stale.since + 1}. <button class="link" data-goto="${stale.since}">Go there</button>` : ""}<br><small>Record more turns: <code>--vars-per-line 500</code> (0: every turn)</small></li>`);
@@ -186,7 +187,7 @@ const cut = (t, n) => (t.length > n ? `${t.slice(0, n - 1)}…` : t);
 function returnedHtml(calls) {
   if (!calls.length) return "";
   const MAX = 8, line = calls[0].callLine;
-  return `<div class="returned"><small>${line ? `Line ${line} called` : "Called"}</small>${calls.slice(0, MAX).map((c) => `<div>${esc(cut(D.callText(c), 80))} ${c.error ? `<span class="rx">raised ${esc(c.error)}</span>` : `→ <span class="rv">${esc(c.returns ?? "None")}</span>`}</div>`).join("")}${calls.length > MAX ? `<div class="sub">…and ${calls.length - MAX} more (Trace lists them all)</div>` : ""}</div>`;
+  return `<div class="returned"><small>${line ? `Line ${line} called` : "Called"}</small>${calls.slice(0, MAX).map((c) => `<div>${esc(cut(D.callText(c), 80))} ${c.error ? `<span class="rx">raised ${esc(c.error)}</span>` : `→ <span class="rv">${esc(c.returns ?? D.nothing(cur.doc))}</span>`}</div>`).join("")}${calls.length > MAX ? `<div class="sub">…and ${calls.length - MAX} more (Trace lists them all)</div>` : ""}</div>`;
 }
 
 function drawHops() {
@@ -440,7 +441,7 @@ async function drawSource(f, ev, stack) {
   if (shownFile !== `${rec.n}|${file}`) {
     shownFile = `${rec.n}|${file}`;
     $("file").textContent = file + (full ? "" : changed ? " (as recorded: the file here has changed since)" : " (as recorded: the file isn't in this folder)");
-    const hl = highlighter(), rows = [];
+    const hl = JS_FILE.test(file) ? jsHighlighter() : highlighter(), rows = [];
     for (let n = 0; n < lines.length; n++) {
       const l = n + 1, t = lines[n], hits = counts[l];
       if (t === null) { // lines the recording doesn't have: one row for the lot
@@ -463,10 +464,10 @@ async function drawSource(f, ev, stack) {
     shownRange = null;
   }
   // focus: only the function that's running (or the caller picked in the call stack), the rest folded
-  let range = focusOn ? D.fnRange(lines, f.call.line) : null;
+  let range = focusOn ? D.fnRange(lines, f.call.line, f.call.endLine) : null;
   if (range && !(line >= range[0] && line <= range[1])) range = null;
   const rk = range ? range.join("-") : "all";
-  if (rk !== shownRange) { shownRange = rk; fold(box, range, lines, full); }
+  if (rk !== shownRange) { shownRange = rk; fold(box, range, lines, full, f.call.endLine != null ? f.call.cls : null); }
   box.querySelectorAll(".now,.caller").forEach((el) => el.classList.remove("now", "caller", "err"));
   const el = box.querySelector(`.ln[data-l="${line}"]`);
   if (el) {
@@ -480,7 +481,7 @@ async function drawSource(f, ev, stack) {
 
 /* Hides the lines outside range ([first, last], or null for the whole file), with a row above and below saying
    how many are folded (and in which class) that shows the whole file (all that was recorded of it) when clicked. */
-function fold(box, range, lines, full) {
+function fold(box, range, lines, full, ofClass = null) {
   box.querySelectorAll(".ln").forEach((el) => { const l = +el.dataset.l; el.classList.toggle("out", !!range && (l < range[0] || l > range[1])); });
   box.querySelectorAll(".skip").forEach((el) => el.classList.toggle("out", !!range)); // a range has every line of its function
   let top = box.querySelector(".fold.top"), bot = box.querySelector(".fold.bot");
@@ -493,8 +494,8 @@ function fold(box, range, lines, full) {
   const known = (a, b) => lines.slice(a, b).filter((t) => t !== null).length; // lines the recording has, without the file
   const above = range ? (full ? range[0] - 1 : known(0, range[0] - 1)) : 0, below = range ? (full ? lines.length - range[1] : known(range[1])) : 0;
   const all = full ? "show the whole file" : "show all that was recorded";
-  let cls = "";
-  if (range) {
+  let cls = ofClass || "";
+  if (range && !cls) {
     const indent = (t) => t.length - t.trimStart().length, def = lines.slice(range[0] - 1).find((t) => /^\s*(async\s+)?def\s/.test(t)) || "";
     for (let j = range[0] - 2; j >= 0; j--) { const t = lines[j]; if (t == null || !t.trim()) continue; if (indent(t) < indent(def)) { const mm = t.match(/^\s*class\s+(\w+)/); cls = mm ? mm[1] : ""; if (mm || indent(t) === 0) break; } }
   }
@@ -504,7 +505,36 @@ function fold(box, range, lines, full) {
   box.scrollTop = 0;
 }
 
-/* A light Python highlighter: keywords, strings, comments, numbers, decorators. Line by line. */
+/* A light highlighter: keywords, strings, comments, numbers, decorators. Line by line; Python, or JavaScript and
+   TypeScript (by the file's name). */
+const JS_FILE = /\.([cm]?[jt]s|[jt]sx)$/i;
+const JS_KW = new Set("async await break case catch class const continue debugger default delete do else export extends false finally for from function get if import in instanceof let new null of return set static super switch this throw true try typeof undefined var void while with yield interface type enum implements private public protected readonly".split(" "));
+/* As highlighter(), for JavaScript: carries an unclosed block comment or template string over to the next line. */
+function jsHighlighter() {
+  let open = null; // "*/" or "`"
+  return {
+    reset() { open = null; },
+    line(text) {
+      let out = "";
+      if (open) {
+        const end = text.indexOf(open), cls = open === "`" ? "tk-s" : "tk-c";
+        if (end < 0) return `<span class="${cls}">${esc(text)}</span>` || " ";
+        out = `<span class="${cls}">${esc(text.slice(0, end + open.length))}</span>`;
+        text = text.slice(end + open.length);
+        open = null;
+      }
+      const re = /(\/\/.*$)|(\/\*(?:.*?\*\/|.*$))|("(?:\\.|[^"\\])*"?|'(?:\\.|[^'\\])*'?)|(`(?:\\.|[^`\\])*`?)|(@[\w.]+)|(\b\d[\w.]*\b)|([A-Za-z_$#][\w$]*)|([\s\S])/gy;
+      for (let m; (m = re.exec(text)); ) {
+        const [all, com, block, str, tpl, dec, num, word] = m;
+        const cls = com || block ? "tk-c" : str || tpl ? "tk-s" : dec ? "tk-d" : num ? "tk-n" : word && JS_KW.has(word) ? "tk-k" : "";
+        out += cls ? `<span class="${cls}">${esc(all)}</span>` : esc(all);
+        if (block && !block.endsWith("*/")) open = "*/";
+        if (tpl && (tpl.length < 2 || !tpl.endsWith("`"))) open = "`";
+      }
+      return out || " ";
+    },
+  };
+}
 const KW = new Set("False None True and as assert async await break class continue def del elif else except finally for from global if import in is lambda nonlocal not or pass raise return try while with yield match case self".split(" "));
 /* Line by line, carrying a triple-quoted string (a docstring) that doesn't close on its line over to the next. */
 function highlighter() {
