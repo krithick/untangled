@@ -26,7 +26,13 @@ async function start(mode, runs, { args = [], file = "app.cjs", cwd = dir, env =
   child.stdout.on("data", (d) => { log += d; }); child.stderr.on("data", (d) => { log += d; }); child.on("exit", (code, signal) => { ended = signal || code; });
   await until(() => /listening \d+/.test(log) || ended != null, () => `the app didn't start: ${log}`);
   const port = Number(/listening (\d+)/.exec(log)[1]);
-  return { child, port, log: () => log, ended: () => ended, get: async (u) => (await fetch(`http://127.0.0.1:${port}${u}`)).text() };
+  return { child, port, log: () => log, ended: () => ended, 
+    // a connection of its own each time: the server drops an idle one after 5 s, and attaching (which keeps this
+    // process from noticing) can take longer on Windows
+    get: async (u) => {
+      try { return await (await fetch(`http://127.0.0.1:${port}${u}`, { headers: { connection: "close" } })).text(); }
+      catch (e) { await sleep(300); throw new Error(`${u}: ${e.message} (${e.cause && (e.cause.code || e.cause.message)}); the app ${ended == null ? "is running" : `ended: ${ended}`}\n${log}`); }
+    } };
 }
 /** Attaches as bin/untangle.js does. Gives { status, out, detach() }. */
 function attach(pid, runs, more = {}) {

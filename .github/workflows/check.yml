@@ -1,0 +1,18 @@
+name: Windows attach check
+on: [push]
+jobs:
+  windows:
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix: { node: [22, 24], how: [kept, own] }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: "${{ matrix.node }}" }
+      - run: npm ci
+      - shell: bash
+        run: |
+          # kept: as the test was, with fetch's kept connections; own: a connection of its own each time
+          if [ "${{ matrix.how }}" = kept ]; then sed -i 's/{ headers: { connection: "close" } }/{}/' test/node-attach.test.js; fi
+          for i in $(seq 14); do node --disable-warning=ExperimentalWarning --test --test-reporter=tap --test-name-pattern "as if it had started" test/node-attach.test.js > out.txt 2>&1 && echo "run $i ok $(grep -m1 duration_ms out.txt)" || { echo "run $i FAILED"; grep -A6 "error:" out.txt | head -20; }; done
