@@ -1,0 +1,59 @@
+%% Made by "untangled docs" from a recorded request. Run it again to update this file: edits are replaced.
+%% route: {"service":"orders","kind":"route","method":"POST","path":"/checkout","title":"POST /checkout","runs":"OrderService.checkout","file":"orders/app.py","links":[["orders","payments","service"]]}
+sequenceDiagram
+    title POST /checkout
+    actor Client
+    box rgba(22,163,74,0.08) orders
+        participant orders
+        participant orders__app_py as orders: app.py
+        participant orders__OrderService as orders: OrderService
+        participant orders__Inventory as orders: Inventory
+        participant orders__PaymentsClient as orders: PaymentsClient
+    end
+    box rgba(8,145,178,0.08) payments
+        participant payments
+        participant payments__Handler as payments: Handler
+        participant payments__ChargeService as payments: ChargeService
+        participant payments__FraudCheck as payments: FraudCheck
+        participant payments__CardNetwork as payments: CardNetwork
+    end
+    Client->>orders: POST /checkout
+    orders->>orders__app_py: app(environ, start_response)
+    orders__app_py->>orders__OrderService: checkout(items)
+    loop repeated
+        orders__OrderService->>orders__Inventory: reserve(item, qty)
+        orders__Inventory-->>orders__OrderService: returns true or false
+    end
+    orders__OrderService->>orders__PaymentsClient: charge(amount)
+    orders__PaymentsClient->>payments: POST /charge
+    payments->>payments__Handler: do_POST()
+    payments__Handler->>payments__ChargeService: charge(amount)
+    payments__ChargeService->>payments__FraudCheck: score(amount)
+    payments__FraudCheck-->>payments__ChargeService: returns a number
+    payments__ChargeService->>payments__CardNetwork: authorize(amount)
+    payments__CardNetwork-->>payments__ChargeService: returns an object
+    payments__ChargeService-->>payments__Handler: returns an object
+    payments__Handler->>payments__Handler: log_message()
+    payments-->>orders__PaymentsClient: reply 200
+    orders__PaymentsClient-->>orders__OrderService: returns an object
+    orders__OrderService-->>orders__app_py: returns an object
+    orders__app_py-->>orders: returns a list
+    orders-->>Client: reply 200
+%% Code locations, shown while stepping through. Mermaid ignores these lines.
+%% code: 1 orders/app.py:49 def app(environ, start_response):
+%% code: 2 orders/app.py:51 order = service.checkout([("tea", 2), ("milk", 1)])
+%% code: 3 orders/app.py:40 reserved = [name for name, qty in items if self.inventory.reserve(name, qty)]
+%% code: 4 orders/app.py:23 return True
+%% code: 5 orders/app.py:42 payment = self.payments.charge(total)
+%% code: 6 orders/app.py:30 with urllib.request.urlopen(req) as resp:
+%% code: 7 payments/app.py:34 def do_POST(self):
+%% code: 8 payments/app.py:36 result = charges.charge(body.get("amount", 0))
+%% code: 9 payments/app.py:24 if self.fraud.score(amount) > 0.5:
+%% code: 10 payments/app.py:10 return 0.9 if amount > 1000 else 0.1
+%% code: 11 payments/app.py:26 auth = self.network.authorize(amount)
+%% code: 12 payments/app.py:15 return {"approved": True, "code": "A%04d" % amount}
+%% code: 13 payments/app.py:27 return {"status": "paid", "auth": auth["code"]}
+%% code: 14 payments/app.py:38 self.send_response(200)
+%% code: 16 orders/app.py:30 with urllib.request.urlopen(req) as resp:
+%% code: 17 orders/app.py:43 return {"reserved": reserved, "total": total, "payment": payment}
+%% code: 18 orders/app.py:56 return [body]

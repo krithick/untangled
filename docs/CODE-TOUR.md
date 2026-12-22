@@ -119,6 +119,8 @@ The recorder adds a header to the outgoing call: `traceparent: 00-<trace id>-<th
 
 *Try it:* open the `.mmd` in a text editor. It's plain Mermaid, so GitHub draws it too.
 
+For documentation there's `untangled docs`: [`writeDocs`](../server/docs.js) picks one recording of each route and draws it the same way, after [`bare`](../server/docs.js) has made a copy without the values.
+
 ### 9. Or you step through it
 
 - [`prepare`](../public/js/debugmodel.js) turns a recording into a list of steps. [`stepOver`](../public/js/debugmodel.js), [`stepInto`](../public/js/debugmodel.js) and [`stepOut`](../public/js/debugmodel.js) only move an index in that list, which is why going backwards is as easy as going forwards.

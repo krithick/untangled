@@ -265,6 +265,7 @@ export function live(r) {
       const req = st.req, f = files[fid], meta = f.h.fns[idx];
       if (f.rest[idx]) equip(f, idx);
       if (req.calls.length >= limits().calls) { req.truncated = true; return 0; }
+      r.noteRoute(req, args);
       const stack = ownStack(report.B);
       // V8 before 13 evaluates a line's condition again when the line throws: then the function is past its start
       if (TWICE && stack[0] && stack[0].at !== f.entry[idx]) return 0;

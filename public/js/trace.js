@@ -362,6 +362,7 @@ function stitchTrace(group, opts) {
   const services = new Set(group.map((d) => d.service || "service"));
 
   const nodesOf = (d, entry, peer) => walker(d, peer).under(null, entry);
+  const sigOf = (n, own) => (opts.fold ? `${n.from}>${n.to}:${n.label}:${n.quiet ? "" : n.reply}(${n.kids.map((k) => k.sig).join(",")})` : own); // untangled docs: the same calls out are one, too
   const wsTarget = (h) => (h.kind === "ws" ? (reached.get(h.span) || []).find((x) => x.request && x.request.method === "WS") : null);
   /* For one recording: under(callId, from) is the list of messages made by that call (null: the request's
      top level), node(call, from) the message for one call, keyOf(call) the participant it runs in. */
@@ -422,7 +423,7 @@ function stitchTrace(group, opts) {
       kids: nodesOf(c, entry) };
     if (task && (m.args || m.result != null || failed)) n.sql = taskDetail({ ...m, state: q.status, error: q.error }, "ran", m.system);
     if (!task && (m.payload || m.headers)) n.sql = messageDetail(m, "received", m.system);
-    n.sig = `consume:${c.span}`;
+    n.sig = sigOf(n, `consume:${c.span}`);
     return n;
   }
   /* An outbox insert: one async message per event, to the outbox table, followed by whoever consumed it (linked
@@ -444,7 +445,7 @@ function stitchTrace(group, opts) {
         kids: (reached.get(h.span) || []).map((c) => consumeNode(c, to, publishedAt, h.topic)) };
       if (!task && (h.payload || h.headers)) n.sql = messageDetail(h, "sent", sys);
       if (task && h.args) n.sql = taskDetail(h, "sent", sys);
-      n.sig = `hop:${h.span}`;
+      n.sig = sigOf(n, `hop:${h.span}`);
       return n;
     }
     if (h.kind === "ws") { // to a recorded service: its code inside, its messages between it and the code that connected
@@ -458,7 +459,7 @@ function stitchTrace(group, opts) {
     const target = (reached.get(h.span) || [])[0];
     const to = target ? name(svcKey(target.service || "service"), target.service || "service") : name(...outsideOf(h));
     const n = httpNode(h, from, to, whereAt(rel(d, h.callFile), h.callLine, h.callCode), target ? nodesOf(target, to) : []);
-    n.sig = `hop:${h.span}`; // every hop is its own message, never folded into a loop
+    n.sig = sigOf(n, `hop:${h.span}`); // every hop is its own message, never folded into a loop
     return n;
   }
 
@@ -520,8 +521,8 @@ function stitchTrace(group, opts) {
   const root = roots[0] || group[0];
   const what = focusCall ? `${focusCall.qualname || focusCall.name} in ${hitTitle(focus)}` : hitTitle(root);
   const calls = group.reduce((t, d) => t + (d.calls || []).length, 0);
-  const res = emitSequence(top, { names, first, title: opts.title || what, max: opts.maxCalls, groupOf: (k) => groupOfKey(k, services),
-    comment: `%% Recorded by Untangle across ${services.size} service${services.size === 1 ? "" : "s"} (${[...services].map(clean).join(", ")}): trace ${clean(root.trace)}, ${calls} calls.` });
+  const res = emitSequence(top, { names, first, title: opts.title || what, max: opts.maxCalls, groupOf: (k) => groupOfKey(k, services), minLoop: opts.fold ? 2 : 3, notes: opts.notes,
+    comment: opts.comment || `%% Recorded by Untangle across ${services.size} service${services.size === 1 ? "" : "s"} (${[...services].map(clean).join(", ")}): trace ${clean(root.trace)}, ${calls} calls.` });
   const slug = (focusCall ? String(focusCall.qualname || focusCall.name) : root.request ? `${root.request.method}-${root.request.path}` : scriptName(root)).replace(/\?.*$/, "").replace(/[^\w]+/g, "-").replace(/^-|-$/g, "").slice(0, 60) || "run";
   return { source: res.source, slug, startedAt: root.startedAt || 0,
     stats: { kind: "code", services: services.size, recordings: group.length, calls, shown: res.shown, participants: res.participants, errors: res.errors, truncated: res.truncated } };
@@ -790,7 +791,7 @@ export function recordingSummary(d) {
     service: d.service || "service", root: d.root || null, startedAt: d.startedAt || 0, duration: d.duration || 0,
     title: hitTitle(d), nCalls: callCount(d), nErrors: errorCount(d), hops,
     messaging: m ? { system: m.system, topic: m.topic, messageId: m.messageId, eventId: m.eventId } : null,
-    request: r ? { method: r.method, path: r.path, status: r.status } : null, methods: [...methods.values()] };
+    request: r ? { method: r.method, path: r.path, ...(r.route ? { route: r.route } : {}), status: r.status } : null, methods: [...methods.values()] };
 }
 
 /* ---------- shared by single runs and stitched runs ---------- */
@@ -802,8 +803,8 @@ function childrenOf(calls) {
 }
 const scriptName = (doc) => String((doc.command || []).find((a) => !String(a).startsWith("-")) || "script").split(/[\\/]/).pop();
 const argText = (c) => {
-  let t = (c.args || []).map(([n, v]) => `${n}=${v}`).join(", ");
-  if (t.length > 70) t = (c.args || []).map(([, v]) => v).join(", ");
+  let t = (c.args || []).map(([n, v]) => (v == null ? n : `${n}=${v}`)).join(", "); // null: the value was left out (untangled docs)
+  if (t.length > 70) t = (c.args || []).map(([n, v]) => v ?? n).join(", ");
   return t.length > 70 ? t.slice(0, 67) + "…" : t;
 };
 /* "/shop.Inventory/Reserve" → "Inventory/Reserve": a gRPC method without its package. */
@@ -838,7 +839,7 @@ export const mongoPretty = (statement) => {
 function sqlNode(h, from, to, callAt) {
   const took = h.end != null && h.at != null ? ` · ${ms(h.end - h.at)}` : "";
   const label = h.mongo ? mongoSummary(h.statement) : sqlSummary(h.statement);
-  const n = { from, to, label, error: !!h.error, callAt, retAt: null, quiet: false, kids: [],
+  const n = { from, to, label, error: !!h.error, callAt, retAt: null, quiet: !!h.quiet && !h.error, kids: [],
     reply: h.error ? `failed: ${h.error}` : h.rows != null ? `${h.rows} row${h.rows === 1 ? "" : "s"}${took}` : `done${took}` };
   n.sql = { q: h.statement || "", ...(h.mongo ? { mg: 1 } : {}), ...(h.params ? { p: h.params } : {}), ...(h.db ? { db: h.db } : {}), ...(h.rows != null ? { rows: h.rows } : {}),
     ...(h.end != null && h.at != null ? { ms: ms(h.end - h.at) } : {}), ...(h.error ? { e: h.error } : {}) };
@@ -853,7 +854,7 @@ function redisNode(h, from, to, callAt) {
   const took = h.end != null && h.at != null ? ` · ${ms(h.end - h.at)}` : "";
   const label = h.command === "PIPELINE" ? `pipeline: ${[...new Set(String(h.args || "").split("; ").map((c) => c.split(" ")[0]))].slice(0, 6).join(", ")}`
     : `${h.command}${h.args ? ` ${String(h.args).split(" ")[0]}` : ""}`;
-  const n = { from, to, label, error: !!h.error, callAt, retAt: null, quiet: false, kids: [],
+  const n = { from, to, label, error: !!h.error, callAt, retAt: null, quiet: !!h.quiet && !h.error, kids: [],
     reply: h.error ? `failed: ${h.error}` : `${redisReply(h.result)}${took}` };
   n.sql = { k: "redis", q: `${h.command} ${h.args || ""}`.trim(), db: h.db, ...(h.result != null ? { r: h.result } : {}),
     ...(h.end != null && h.at != null ? { ms: ms(h.end - h.at) } : {}), ...(h.error ? { e: h.error } : {}) };
@@ -943,7 +944,7 @@ function callNode(c, from, to, kids) {
     reply: c.error ? `raises ${c.error}` : hasValue ? `returns ${c.returns}` : "returns",
     callAt: whereAt(c.callFile, c.callLine, c.callCode) || whereAt(c.file, c.line, c.defCode),
     retAt: whereAt(c.file, c.returnLine, c.returnCode),
-    quiet: from === to && !c.error && !hasValue }; // a call to itself that returns nothing: no reply line
+    quiet: (from === to || !!c.quiet) && !c.error && !hasValue }; // a call to itself that returns nothing: no reply line
   n.sig = `${from}>${to}:${n.label}:${n.reply}(${kids.map((k) => k.sig).join(",")})`;
   return n;
 }
@@ -1020,9 +1021,21 @@ function emitSequence(top, o) {
   }
   function list(nodes, d) {
     for (let i = 0; i < nodes.length; i++) {
+      if (o.minLoop === 2) { // the same few messages one after another, again and again: one loop of them (untangled docs)
+        const same = (a, b) => nodes[a] && nodes[b] && nodes[a].sig === nodes[b].sig;
+        let len = 2, times = 0;
+        for (; len <= 6 && !times; len++) {
+          const block = (k) => { for (let x = 0; x < len; x++) if (!same(i + x, k + x)) return false; return true; };
+          let n = 1;
+          while (block(i + n * len)) n++;
+          if (n > 1 && !same(i, i + 1)) times = n;
+          if (times) break;
+        }
+        if (times) { L.push(`${ind(d)}loop ${times} times`); for (let x = 0; x < len; x++) emit(nodes[i + x], d + 1); L.push(`${ind(d)}end`); i += times * len - 1; continue; }
+      }
       let j = i;
       while (j + 1 < nodes.length && nodes[j + 1].sig === nodes[i].sig) j++;
-      if (j - i + 1 >= 3) { L.push(`${ind(d)}loop ${j - i + 1} times`); emit(nodes[i], d + 1); L.push(`${ind(d)}end`); i = j; }
+      if (j - i + 1 >= (o.minLoop || 3)) { L.push(`${ind(d)}loop ${j - i + 1} times`); emit(nodes[i], d + 1); L.push(`${ind(d)}end`); i = j; }
       else emit(nodes[i], d);
     }
   }

@@ -404,6 +404,8 @@ class Request:
         self.sse = None                   # asgi: answered with server-sent events: {events: [{t, m}], eventCount}
         self.c_stream = None              # wsgi under a server in C (uWSGI): what c_stream_frame has seen of the body
         self.job = None                   # a scheduled job's run (APScheduler): {id, trigger, scheduled, result}
+        self.scope = self.environ = None  # asgi's scope, wsgi's environ: where a framework leaves the route it matched
+        self.route = None                 # that route, when it was seen on the way (see note_route)
 
     def ws_message(self, direction, msg):
         """A WebSocket message received (websocket.receive) or sent (websocket.send)."""
@@ -675,6 +677,7 @@ class Recorder:
         """Notes the code of the receive and send the server passed in, so their calls can be seen (asgi_message)."""
         try:
             loc = frame.f_locals
+            req.scope = loc.get("scope")
             headers = {}
             for pair in (loc.get("scope") or {}).get("headers") or []:
                 headers[bytes(pair[0]).decode("latin-1").lower()] = bytes(pair[1]).decode("latin-1")
@@ -702,7 +705,7 @@ class Recorder:
         start_response, whose call gives the response's status and headers (wsgi_started)."""
         try:
             loc = frame.f_locals
-            env = loc.get("environ", loc.get("env"))
+            env = req.environ = loc.get("environ", loc.get("env"))
             pairs = [("Content-Type", env["CONTENT_TYPE"])] if env.get("CONTENT_TYPE") else []
             pairs += [("Content-Length", env["CONTENT_LENGTH"])] if env.get("CONTENT_LENGTH") else []
             pairs += [(k[5:].replace("_", "-").title(), v) for k, v in env.items() if k.startswith("HTTP_") and isinstance(v, str)]
@@ -1072,6 +1075,8 @@ class Recorder:
             headers = getattr(owner, "headers", None)
             req.fill(getattr(owner, "command", None), getattr(owner, "path", None), headers.get("traceparent") if headers is not None else None)
             watch_handler(owner, req)
+        if req.route is None and len(req.calls) < 50 and req.kind != "run":
+            note_route(req, locs)
         qualname = getattr(code, "co_qualname", None) or (cls + "." + code.co_name if cls else code.co_name)
         rec = {
             "id": next(req.ids),
@@ -1539,6 +1544,9 @@ class Recorder:
         if req.kind == "run":
             return None
         doc = {"method": req.method, "path": req.path}
+        route = route_of(req)
+        if route:
+            doc["route"] = route
         if req.status is not None:
             doc["status"] = req.status
         if req.error:
@@ -1590,6 +1598,83 @@ class Recorder:
                 "messaging": req.messaging, "hops": req.hops, "calls": req.calls,
                 **({"sqlSkipped": req.sql_skipped} if req.sql_skipped else {}),
                 **({"steps": req.steps, "sources": req.sources, "stepsTruncated": req.steps_truncated, "varsPerLine": self.vars_per_line} if self.lines else {})}
+
+
+# ---- the route a request matched: "/users/{id}" for /users/42, so untangled docs can tell routes from paths ----
+_ROUTE_PARTS = (re.compile(r"\(\?P<(\w+)>(?:[^()\\]|\\.|\((?:[^()\\]|\\.)*\))*\)"),  # Django's re_path: (?P<id>[0-9]+)
+                re.compile(r"<(?:[^<>:]+:)?([^<>:]+)>"),                                # Flask, Django: <int:id>
+                re.compile(r"\{([^{}:]+):[^{}]*\}"))                                    # Starlette, aiohttp: {id:int}
+
+
+def note_route(req, locs):
+    """Django, aiohttp and Sanic keep the route on the request object, which your view is given as "request"; Flask on
+    its own, in the environ until the request ends."""
+    r = locs.get("request", locs.get("req"))
+    kind = type(r).__module__.split(".")[0]
+    try:
+        own = req.environ.get("werkzeug.request") if isinstance(req.environ, dict) else None
+        rule = getattr(getattr(own, "url_rule", None), "rule", None)
+        if isinstance(rule, str):
+            req.route = (own.script_root or "") + rule
+            return
+        if kind in ("django", "rest_framework"):
+            m = getattr(r, "resolver_match", None)
+            if m is not None and m.route is not None:
+                req.route = "/" + m.route.lstrip("^/")
+        elif kind == "aiohttp":
+            res = getattr(getattr(getattr(r, "match_info", None), "route", None), "resource", None)
+            req.route = getattr(res, "canonical", None)
+        elif kind == "sanic":
+            t = getattr(r, "uri_template", None)
+            req.route = "/" + re.sub(r"<([^<>:]+):[^<>]+>", r"{\1}", t).lstrip("/") if isinstance(t, str) else None  # <id:int>
+    except Exception:
+        pass
+
+
+def route_of(req):
+    """The route the web framework matched, its parameters as {name}; None when it isn't known (http.server, a 404)."""
+    try:
+        path = (req.path or "").partition("?")[0]
+        route = req.route
+        if route is None and isinstance(req.scope, dict):
+            route = route_in_scope(req.scope, path)
+        if not isinstance(route, str) or not route:
+            return None
+        for part in _ROUTE_PARTS:
+            route = part.sub(r"{\1}", route)
+        return route.rstrip("$") or "/"
+    except Exception:
+        return None
+
+
+def route_in_scope(scope, path):
+    """FastAPI leaves the route in the scope; Starlette only the function it chose and the path's parameters."""
+    if "endpoint" not in scope and "route" not in scope:
+        return None
+    segments = path.split("/")
+    given = getattr(scope.get("route"), "path", None)
+    if isinstance(given, str):
+        parts = given.split("/")[1:]
+        start = len(segments) - len(parts)  # more of them in the path: the app is mounted under the first ones
+        if start >= 1 and all(p.startswith("{") or p == s for p, s in zip(parts, segments[start:])):
+            head, tail = segments[:start], parts
+        else:
+            head, tail = segments, []
+    else:
+        head, tail = segments, []
+    for name, value in reversed(list((scope.get("path_params") or {}).items())):
+        if any(re.match(r"\{%s[:}]" % re.escape(name), p) for p in tail):
+            continue
+        text = str(value)
+        for i in range(len(head) - 1, 0, -1):
+            if urllib.parse.unquote(head[i]) == text:
+                head[i] = "{%s}" % name
+                break
+        else:
+            whole = "/".join(head)
+            if "/" in text and whole.endswith(text):  # {rest:path}
+                head = (whole[:-len(text)] + "{%s}" % name).split("/")
+    return "/".join(head + tail)
 
 
 # Query parameters whose values are hidden, besides secret-looking names: API keys (?key=), signatures, OAuth codes.

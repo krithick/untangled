@@ -16,6 +16,7 @@ Untangle turns Mermaid diagrams into something you can move, edit, walk through 
 - **Step through your own code like a debugger:** `untangled debug app.py` (or `-m pytest`) runs a Python program, records every line it ran with the local variables at each, and opens a debugger page: step over, into and out, step back, breakpoints, the call stack and the variables, and follow a request from one service into the next. `untangled run app.py` also gives a sequence diagram of which function called which.
 - **Attach to a program that's already running:** `untangled attach <pid>` (or `--container api` for Docker Compose) starts recording a running Node program, or a Python 3.14 one, without restarting it, and stops again on Ctrl+C.
 - **See the code flow of any request or method, across all your services:** run `untangled up` in the folder that holds your services (or your `docker-compose.yml`), Python or Node. It starts them all under the recorder, in their containers with Docker Compose, and opens a live page listing every request they handle and every method that ran. Search, then open a request's whole flow, or one call of a method and everything under it, and step through it with the code beside each step.
+- **Documentation from what really runs:** `untangled docs` writes a sequence diagram for every route that was recorded, in every service, with an index page and a chart of how the services fit together, ready to commit: GitHub draws them. No arguments, results, bodies or other values are in them, and a file only changes when the code does. [An example](examples/microservices/docs/flows/README.md).
 - **Follow one API hit through your microservices:** run each Python service (FastAPI, Flask, Django, gRPC servers, Kafka consumers and others) with `untangled run --requests`, hit your API, and `untangled runs` gives one diagram per request. It starts at the client, goes through the first service's code, across each HTTP or gRPC call into the next service's code, and back, with the code line at every step. Each service is a coloured band of its own (the same colour in every diagram, picked from its name), with databases and Redis, Kafka topics, Celery, RQ, Dramatiq and arq queues, RabbitMQ, SQS, NATS (and JetStream), Redis Streams, Google Pub/Sub and Azure Service Bus, APScheduler jobs, and outside APIs in bands of their own; a call that failed is drawn on a red background where the error started.
 - **Diagrams from real traces:** upload a recorded trace (OpenTelemetry, Jaeger or Zipkin JSON) and get a sequence diagram of what actually happened: every call between services, databases and queues, in order, with replies, timings, failures, loops and parallel calls. Then step through it with Walkthrough.
 
@@ -205,6 +206,31 @@ Docker Compose project shop (docker-compose.yml):
 - The container needs `python` or `python3` on its `PATH` (or a full path such as `/opt/venv/bin/python` in the command), and nothing else: the recorder is one file using only the standard library.
 - Start it from your repository's top folder, so the code view can show every service's files. `--compose-file path` names the compose file; Docker Compose reads the `.env` beside it as usual. Stop your own `docker compose up` (or `make up`) first, so the ports are free; it runs as the same Compose project (unless you pass your own `-p` name), so it uses the same database volumes.
 - With both a compose file and services in `untangled.json`, the services are started locally; `untangled up --compose` uses the compose file. Without Docker, it falls back to starting them locally.
+
+### A diagram of every route, to commit with your code (`untangled docs`)
+
+```bash
+npx github:krithick/untangled up
+```
+
+Use your app, or run the tests that call it. Then, in another terminal or after Ctrl+C:
+
+```bash
+npx github:krithick/untangled docs
+```
+
+This writes one sequence diagram for each route of each service that was called, and for each task, message and scheduled job, into `docs/flows/<service>/`, and an index page, `docs/flows/README.md`: a chart of which service talks to what, and for each route the function that handles it, linked, and what it uses. GitHub draws all of it as it is; `untangled docs/flows/README.md` opens it here, where a diagram's Walkthrough shows the code at each step. [What it makes for the example services](examples/microservices/docs/flows/README.md).
+
+- **Only what was called can be drawn.** A route nobody called while Untangle was recording isn't there. Recordings add up, so run it whenever: routes that weren't recorded this time keep their file. `--clean` removes those.
+- **No values.** The files are made to be shared, so what went through your app isn't in them: an argument is its name, a result what kind of thing it is (`returns Order`, `returns a list`), an error its class. Bodies, headers, query strings, SQL parameters and messages are left out; in SQL, literals are `?`, and in paths and Redis keys ids and anything that came in with the request are `{id}`. Names of functions, files, tables, routes, hosts and queues are in them, and so are the lines of your code they point at. `--values` writes everything as it was recorded instead (secrets hidden as always), for your own use.
+- **A file changes when the code does.** No times, ids or counts are in them, so running it again after other traffic changes nothing, and a pull request shows how a flow changed.
+- **Which request is drawn:** of those recorded, one that ran the code as it is now, succeeded and did the most. When all of a route's recordings are from before the code changed, or it only ever failed, the command says so.
+- **Routes, not addresses:** `/users/1` and `/users/2` are one route, `/users/{user_id}`, as FastAPI, Starlette, Flask, Django, aiohttp, Sanic, Express, Fastify and Koa name it. Without one of those, a part of the address given to your function as an argument is named after it, and one that looks like an id is `{id}`. GraphQL operations each get their own.
+- **Long flows** are cut to what can be read: repeats become a loop, and calls deep inside are left out unless they lead to a query or another service.
+
+`-o folder` writes elsewhere, `--only orders,payments` does just those services, `--runs folder` reads recordings made with `untangled run --requests --runs folder`, and `--json` lists what was written.
+
+**For AI coding agents** (Claude Code and others), to document a project they've been asked about: start `npx github:krithick/untangled up --no-open` in the background, wait until its services answer, call the routes (or run the project's own integration tests), then run `npx github:krithick/untangled docs --json` and read `docs/flows/README.md`. Each `.mmd` file is Mermaid text, with the file and line of every call in its `%% code:` comments.
 
 ### Follow one API hit through several services, by hand
 

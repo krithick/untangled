@@ -61,6 +61,7 @@ Both run on every push through GitHub Actions (`.github/workflows/ci.yml`).
 | Record another Python library | `bin/flowtrace.py`: the `install_..._hooks` functions |
 | Record another Node library | `bin/untangle-node.mjs`: `driverHooks` |
 | Change how a request is drawn as a diagram | `public/js/trace.js` |
+| Change what `untangled docs` writes | `server/docs.js` |
 | Change the debugger | `public/js/debugmodel.js` (the stepping), `public/js/debug.js` (the page) |
 | Change how services are found and started | `server/up.js`, `server/compose.js` for Docker Compose |
 | Change what's kept, and for how long | `server/store.js` |

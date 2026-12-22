@@ -472,6 +472,7 @@ function install() {
     if (!h || !st || st.req.done) return fn();
     const req = st.req;
     if (req.calls.length >= MAX_CALLS) { req.truncated = true; return fn(); }
+    noteRoute(req, args);
     const meta = h.fns[idx], [name, qualname, cls, line, params, defCode, isAsync, endLine] = meta;
     const rec = { id: req.calls.length + 1, parent: st.call ? st.call.id : null, module: h.module, cls, name, qualname, file: h.rel, line, defCode,
       args: params.map((p, i) => [p, secretName(p) ? "<hidden>" : short(args[i])]), start: req.since() };
@@ -558,12 +559,29 @@ function install() {
     res.once("close", finish);
     return r;
   }
+  /** The route the framework matched, "/users/{id}" for /users/42, so untangled docs can tell routes from paths.
+      Express (and Nest on it) leaves it on the request; Fastify and Koa on what they give your handler (noteRoute). */
+  function routeOf(r, req) {
+    try {
+      let t = r.route || (req.route && typeof req.route.path === "string" ? (req.baseUrl || "") + req.route.path : null);
+      if (typeof t !== "string") return null;
+      t = t.replace(/:(\w+)(\([^)]*\))?[?*+]?/g, "{$1}").replace(/\{\/?\*(\w+)\}|\/\*(\w+)/g, (m, a, b) => `/{${a || b}}`.replace(/^\/(?=\{)/, m.startsWith("/") || m.startsWith("{/") ? "/" : "")); // Express 5: /*rest
+      return t.length > 1 ? t.replace(/\/$/, "") : t || "/";
+    } catch { return null; }
+  }
+  const noteRoute = (req, args) => {
+    if (req.route || req.calls.length > 50) return;
+    const a = args[0];
+    if (!a || typeof a !== "object" || util.types.isProxy(a)) return;
+    try { const t = (a.routeOptions && a.routeOptions.url) || (a.req && a.res && a._matchedRoute); if (typeof t === "string") req.route = t; } catch { /* not theirs */ }
+  };
   function toDoc(r, req, res) {
     const outHeaders = [...Object.entries(res.getHeaders ? res.getHeaders() : {}), ...(r.headersOut || [])];
     const typeOut = (res.getHeader && res.getHeader("content-type")) || (outHeaders.find(([k]) => /^content-type$/i.test(k)) || [])[1];
     const encodingOut = (res.getHeader && res.getHeader("content-encoding")) || (outHeaders.find(([k]) => /^content-encoding$/i.test(k)) || [])[1];
     const inPairs = []; for (let i = 0; i < (req.rawHeaders || []).length; i += 2) inPairs.push([req.rawHeaders[i], req.rawHeaders[i + 1]]);
-    const request = { method: r.method, path: r.path, status: res.statusCode, requestHeaders: headerPairs(inPairs), responseHeaders: headerPairs(outHeaders) };
+    const route = routeOf(r, req);
+    const request = { method: r.method, path: r.path, ...(route ? { route } : {}), status: res.statusCode, requestHeaders: headerPairs(inPairs), responseHeaders: headerPairs(outHeaders) };
     const bodyIn = r.bodyIn.text(req.headers["content-type"], req.headers["content-encoding"]);
     const bodyOut = r.bodyOut.text(typeOut, encodingOut);
     if (bodyIn) request.requestBody = bodyIn;
@@ -940,7 +958,7 @@ function install() {
     let found = { files: 0, functions: 0 };
     if (!yes(ENV.UNTANGLE_INSPECTOR_OPEN)) try {
       const { live } = await import("./untangle-node-live.mjs");
-      functions = live({ als, Frame, short, errText, secretName, keepSource, placeOf, register: (file, fns, text) => Object.assign(handleOf(file, fns), { text }), limits: () => ({ calls: MAX_CALLS, lines: LINES }) });
+      functions = live({ als, Frame, short, errText, secretName, keepSource, placeOf, noteRoute, register: (file, fns, text) => Object.assign(handleOf(file, fns), { text }), limits: () => ({ calls: MAX_CALLS, lines: LINES }) });
       // MongoDB clients connected already, and their connections, which each keep their own switch
       const mongo = Object.entries(Module._cache || {}).filter(([f]) => /[\\/]node_modules[\\/]mongodb[\\/]/.test(f)).map(([, m]) => m.exports).filter(Boolean);
       const alive = (name) => [...new Set(mongo.map((e) => e[name]).filter((C) => typeof C === "function"))].flatMap((C) => functions.instances(C.prototype));

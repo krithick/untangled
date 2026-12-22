@@ -1,0 +1,29 @@
+%% Made by "untangled docs" from a recorded request. Run it again to update this file: edits are replaced.
+%% route: {"service":"payments","kind":"route","method":"POST","path":"/charge","title":"POST /charge","runs":"Handler.do_POST","file":"payments/app.py","links":[]}
+sequenceDiagram
+    title POST /charge
+    actor Client
+    participant payments
+    participant payments__Handler as payments: Handler
+    participant payments__ChargeService as payments: ChargeService
+    participant payments__FraudCheck as payments: FraudCheck
+    participant payments__CardNetwork as payments: CardNetwork
+    Client->>payments: POST /charge
+    payments->>payments__Handler: do_POST()
+    payments__Handler->>payments__ChargeService: charge(amount)
+    payments__ChargeService->>payments__FraudCheck: score(amount)
+    payments__FraudCheck-->>payments__ChargeService: returns a number
+    payments__ChargeService->>payments__CardNetwork: authorize(amount)
+    payments__CardNetwork-->>payments__ChargeService: returns an object
+    payments__ChargeService-->>payments__Handler: returns an object
+    payments__Handler->>payments__Handler: log_message()
+    payments-->>Client: reply 200
+%% Code locations, shown while stepping through. Mermaid ignores these lines.
+%% code: 1 payments/app.py:34 def do_POST(self):
+%% code: 2 payments/app.py:36 result = charges.charge(body.get("amount", 0))
+%% code: 3 payments/app.py:24 if self.fraud.score(amount) > 0.5:
+%% code: 4 payments/app.py:10 return 0.9 if amount > 1000 else 0.1
+%% code: 5 payments/app.py:26 auth = self.network.authorize(amount)
+%% code: 6 payments/app.py:15 return {"approved": True, "code": "A%04d" % amount}
+%% code: 7 payments/app.py:27 return {"status": "paid", "auth": auth["code"]}
+%% code: 8 payments/app.py:38 self.send_response(200)

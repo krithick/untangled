@@ -339,13 +339,14 @@ const ISLANDS = "erDiagram\n" + ["A", "B", "C", "D", "E", "F"].map((p) => `  ${p
   });
   step("local mode: the Markdown viewer shows the document with live diagrams, and scripts in it don't run", async () => {
     const md = path.join(repo, "docs/viewer.md");
-    fs.writeFileSync(md, "# Viewer test\n\nSee [the guide](guide.md).\n\n<script>window.HACKED = 1</script><img src=x onerror=\"window.HACKED = 2\">\n\n## Flow\n\n```mermaid\nflowchart TD\n    a[One] --> b[Two]\n```\n\n| A | B |\n| - | - |\n| 1 | 2 |\n");
+    fs.writeFileSync(md, "# Viewer test\n\nSee [the guide](guide.md) and [the flow](flow.mmd).\n\n<script>window.HACKED = 1</script><img src=x onerror=\"window.HACKED = 2\">\n\n## Flow\n\n```mermaid\nflowchart TD\n    a[One] --> b[Two]\n```\n\n| A | B |\n| - | - |\n| 1 | 2 |\n");
     await page.goto(L + "/"); await page.waitForSelector(".doc-row");
     await Promise.all([page.waitForURL("**/m/docs/viewer.md"), page.click('.doc-row a[href="/m/docs/viewer.md"]')]);
     await page.waitForSelector(".md-diagram iframe");
     assert.equal(await page.textContent("#doc h1"), "Viewer test");
     assert.equal(await page.locator("#doc table").count(), 1);
     assert.equal(await page.getAttribute('#doc a[href^="/m/"]', "href"), "/m/docs/guide.md", "links to other Markdown files open in the viewer");
+    assert.equal(await page.getAttribute('#doc p a[href*=".mmd"]', "href"), "/f/docs/flow.mmd", "and those to diagrams in the editor");
     const frame = page.frameLocator(".md-diagram iframe");
     await frame.locator("#world .node").first().waitFor();
     assert.equal(await frame.locator("#world .node").count(), 2);

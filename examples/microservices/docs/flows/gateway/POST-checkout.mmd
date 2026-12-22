@@ -1,0 +1,85 @@
+%% Made by "untangled docs" from a recorded request. Run it again to update this file: edits are replaced.
+%% route: {"service":"gateway","kind":"route","method":"POST","path":"/checkout","title":"POST /checkout","runs":"checkout","file":"gateway/server.mjs","links":[["gateway","orders","service"],["orders","payments","service"]]}
+sequenceDiagram
+    title POST /checkout
+    actor Client
+    box rgba(8,145,178,0.08) gateway
+        participant gateway
+        participant gateway__server as gateway: server
+        participant gateway__Cart as gateway: Cart
+    end
+    box rgba(22,163,74,0.08) orders
+        participant orders
+        participant orders__app_py as orders: app.py
+        participant orders__OrderService as orders: OrderService
+        participant orders__Inventory as orders: Inventory
+        participant orders__PaymentsClient as orders: PaymentsClient
+    end
+    box rgba(234,88,12,0.08) payments
+        participant payments
+        participant payments__Handler as payments: Handler
+        participant payments__ChargeService as payments: ChargeService
+        participant payments__FraudCheck as payments: FraudCheck
+        participant payments__CardNetwork as payments: CardNetwork
+    end
+    Client->>gateway: POST /checkout
+    gateway->>gateway__server: createServer callback(req, res)
+    gateway__server->>gateway__server: checkout(items)
+    gateway__server->>gateway__Cart: new Cart()
+    loop repeated
+        gateway__server->>gateway__Cart: add(name, qty)
+        gateway__Cart-->>gateway__server: returns a number
+    end
+    gateway__server->>gateway__Cart: valid()
+    gateway__Cart-->>gateway__server: returns true or false
+    gateway__server->>orders: POST /checkout
+    orders->>orders__app_py: app(environ, start_response)
+    orders__app_py->>orders__OrderService: checkout(items)
+    loop repeated
+        orders__OrderService->>orders__Inventory: reserve(item, qty)
+        orders__Inventory-->>orders__OrderService: returns true or false
+    end
+    orders__OrderService->>orders__PaymentsClient: charge(amount)
+    orders__PaymentsClient->>payments: POST /charge
+    payments->>payments__Handler: do_POST()
+    payments__Handler->>payments__ChargeService: charge(amount)
+    payments__ChargeService->>payments__FraudCheck: score(amount)
+    payments__FraudCheck-->>payments__ChargeService: returns a number
+    payments__ChargeService->>payments__CardNetwork: authorize(amount)
+    payments__CardNetwork-->>payments__ChargeService: returns an object
+    payments__ChargeService-->>payments__Handler: returns an object
+    payments__Handler->>payments__Handler: log_message()
+    payments-->>orders__PaymentsClient: reply 200
+    orders__PaymentsClient-->>orders__OrderService: returns an object
+    orders__OrderService-->>orders__app_py: returns an object
+    orders__app_py-->>orders: returns a list
+    orders-->>gateway__server: reply 200
+    gateway__server-->>gateway__server: returns an object
+    gateway-->>Client: reply 200
+%% Code locations, shown while stepping through. Mermaid ignores these lines.
+%% code: 1 gateway/server.mjs:28 const server = http.createServer(async (req, res) => {
+%% code: 2 gateway/server.mjs:30 if (req.method === "POST" && req.url === "/checkout") out = await checkout([["tea", 2], ["milk", 1]]),
+%% code: 3 gateway/server.mjs:15 const cart = new Cart(),
+%% code: 4 gateway/server.mjs:16 for (const [name, qty] of items) cart.add(name, qty),
+%% code: 5 gateway/cart.cjs:9
+%% code: 6 gateway/server.mjs:17 if (!cart.valid()) return { status: 400, body: { error: "empty cart" } },
+%% code: 7 gateway/cart.cjs:13
+%% code: 8 gateway/server.mjs:18 const res = await fetch(`${ORDERS}/checkout`, { method: "POST", headers: { "content-type": "application/json" }, body: J
+%% code: 9 orders/app.py:49 def app(environ, start_response):
+%% code: 10 orders/app.py:51 order = service.checkout([("tea", 2), ("milk", 1)])
+%% code: 11 orders/app.py:40 reserved = [name for name, qty in items if self.inventory.reserve(name, qty)]
+%% code: 12 orders/app.py:23 return True
+%% code: 13 orders/app.py:42 payment = self.payments.charge(total)
+%% code: 14 orders/app.py:30 with urllib.request.urlopen(req) as resp:
+%% code: 15 payments/app.py:34 def do_POST(self):
+%% code: 16 payments/app.py:36 result = charges.charge(body.get("amount", 0))
+%% code: 17 payments/app.py:24 if self.fraud.score(amount) > 0.5:
+%% code: 18 payments/app.py:10 return 0.9 if amount > 1000 else 0.1
+%% code: 19 payments/app.py:26 auth = self.network.authorize(amount)
+%% code: 20 payments/app.py:15 return {"approved": True, "code": "A%04d" % amount}
+%% code: 21 payments/app.py:27 return {"status": "paid", "auth": auth["code"]}
+%% code: 22 payments/app.py:38 self.send_response(200)
+%% code: 24 orders/app.py:30 with urllib.request.urlopen(req) as resp:
+%% code: 25 orders/app.py:43 return {"reserved": reserved, "total": total, "payment": payment}
+%% code: 26 orders/app.py:56 return [body]
+%% code: 28 gateway/server.mjs:19

@@ -414,6 +414,67 @@ sequence diagram per API hit, following it from service to service with the code
   try { for (const line of writeStitched(rest[0] || "untangled-runs", out)) console.log(line); process.exit(0); }
   catch (e) { console.error(e.message); process.exit(1); }
 }
+if (args[0] === "docs") {
+  // untangled docs [folder] [-o out] [--runs folder] [--only a,b] [--values] [--clean] [--json]: a diagram for each recorded route, and an index page
+  const rest = args.slice(1), has = (n) => { const i = rest.indexOf(n); if (i < 0) return false; rest.splice(i, 1); return true; };
+  const take = (n) => { const i = rest.indexOf(n); if (i < 0) return null; const v = rest[i + 1]; if (v === undefined || v.startsWith("-")) { console.error(`${n} needs a value. See: untangled docs --help`); process.exit(1); } rest.splice(i, 2); return v; };
+  if (has("--help") || has("-h")) {
+    console.log(`untangled docs [folder] [-o docs/flows] [--only name,name] [--values] [--clean] [--runs folder] [--json]
+
+Writes one sequence diagram (.mmd) for each route of each service that was called while Untangle was recording, and
+for each task, message and job, with an index page (README.md) listing them and a chart of how the services fit
+together. GitHub draws all of them as they are. Commit them with your code.
+
+  1. record:  untangled up        (or untangled attach, for a program that's already running)
+  2. use the app, or run the tests that call it: only routes that were called can be drawn
+  3. write:   untangled docs
+
+They're made to be shared: names of functions, files, routes and queries are in them, but not the values that went
+through (arguments, results, bodies, headers, parameters; ids in paths and keys are {id}), and no times. So a file only
+changes when what the code does has changed. Run it again after a change: files are updated in place, and those of
+routes that weren't recorded this time are kept.
+
+  folder           the project's folder, where you ran untangled up (default: this one)
+  -o folder        where to write, from the project's folder (default: docs/flows)
+  --only a,b       just these services
+  --values         with the values and times as they were recorded (secrets are still hidden): not for sharing
+  --clean          remove the diagrams of routes that aren't in the recordings
+  --runs folder    from a folder of recordings (untangled run --requests --runs folder) instead of the project's store
+  --json           print what was written as JSON`);
+    process.exit(0);
+  }
+  const out = take("-o") || take("--out") || "docs/flows", runs = take("--runs"), only = take("--only"), values = has("--values"), clean = has("--clean"), asJson = has("--json");
+  const odd = rest.find((a) => a.startsWith("-"));
+  if (odd || rest.length > 1) { console.error(`Unknown option ${odd || rest[1]}. See: untangled docs --help`); process.exit(1); }
+  let root;
+  try { root = realpath(path.resolve(rest[0] || ".")); } catch { console.error(`${rest[0]} doesn't exist.`); process.exit(1); }
+  const { writeDocs, fromStore, fromFolder } = await import("../server/docs.js");
+  let traces;
+  if (runs) {
+    if (!fs.existsSync(runs)) { console.error(`${runs} doesn't exist.`); process.exit(1); }
+    traces = fromFolder(path.resolve(runs));
+  } else {
+    const { RecordingStore, storeDir, projectLimits } = await import("../server/store.js");
+    const store = new RecordingStore(storeDir(root), projectLimits(root));
+    store.importFolder(store.inbox, { remove: true, now: Date.now() + 2000 });
+    store.importFolder(path.join(root, "untangled-runs")); // from before the store
+    traces = fromStore(store);
+  }
+  const outDir = path.resolve(root, out), rel = (f) => (path.relative(process.cwd(), f) || ".").split(path.sep).join("/");
+  const { results, removed, index, total } = writeDocs({ root, out: outDir, traces, values, clean, only: only ? only.split(",").map((x) => x.trim()) : null });
+  if (asJson) { console.log(JSON.stringify({ index: index && rel(index), diagrams: results.map((r) => ({ ...r, file: rel(path.join(outDir, r.file)) })), removed: removed.map((f) => rel(path.join(outDir, f))) }, null, 2)); process.exit(results.length ? 0 : 1); }
+  if (!results.length) { console.error(`No routes recorded in ${root} yet. Start your app with "untangled up", call it, then run this again.`); process.exit(1); }
+  const n = (state) => results.filter((r) => r.state === state).length, s = (k, word) => `${k} ${word}${k === 1 ? "" : "s"}`;
+  for (const r of results) if (r.state !== "unchanged") console.log(`  ${r.state.padEnd(8)} ${rel(path.join(outDir, r.file))}   ${r.title}`);
+  for (const f of removed) console.log(`  removed  ${rel(path.join(outDir, f))}`);
+  console.log(`${s(results.length, "route")} in ${s(new Set(results.map((r) => r.service)).size, "service")}: ${n("new")} new, ${n("updated")} updated, ${n("unchanged")} unchanged${total > results.length ? `; ${total - results.length} from before, not recorded this time, kept` : ""}.`);
+  const stale = results.filter((r) => r.stale), bad = results.filter((r) => r.failed), some = (l) => `${l.slice(0, 6).map((r) => r.title).join(", ")}${l.length > 6 ? ` and ${l.length - 6} more` : ""}`;
+  if (stale.length) console.log(`The code has changed since these were recorded; call them again, then run this again: ${some(stale)}`);
+  if (bad.length) console.log(`These only failed while recording: ${some(bad)}`);
+  if (values) console.log("With --values, what went through your app is in these files. Look before you share them.");
+  console.log(`Start at ${rel(index)} (untangled ${rel(index)} opens it)`);
+  process.exit(0);
+}
 if (args[0] === "up") {
   // untangled up [folder] [--only a,b] [--port 4747] [--no-open] [--dry-run] [--compose|--local]: start every service, recorded, and browse them
   const rest = args.slice(1), has = (n) => { const i = rest.indexOf(n); if (i < 0) return false; rest.splice(i, 1); return true; };
@@ -543,8 +604,9 @@ Usage:
   untangled run <script.py>     record a Python program's calls and step through them (see: untangled run --help)
   untangled runs [folder]       join per-request recordings from several services, one diagram per API hit
   untangled up [folder]         start all your services recorded, and browse every request and method (see: untangled up --help)
+  untangled docs [folder]       write a diagram for each route that was recorded, and an index page (see: untangled docs --help)
   untangled debug <script.py>   record a run line by line and step through it in a debugger (see: untangled debug --help)
-  untangled attach <pid>        record a Python program that's already running (3.14+; see: untangled attach --help)
+  untangled attach <pid>        record a Node or Python program that's already running (see: untangled attach --help)
 
 Examples:
   untangled                   every .mmd file, and every Markdown file with a
@@ -616,6 +678,7 @@ function keptLine(store, root) {
   store.importFolder(store.inbox, { remove: true, now: Date.now() + 2000 }); // what came in at the last moment
   const { count, dir } = store.stats();
   console.log(`${count} recording${count === 1 ? "" : "s"} kept in ${dir}. Browse them again any time with: untangled ${path.relative(process.cwd(), root) || "."}  (then "Recorded requests")`);
+  if (count) console.log(`For a diagram of each route, to commit with your code: untangled docs${path.relative(process.cwd(), root) ? ` ${path.relative(process.cwd(), root)}` : ""}`);
 }
 
 /** `untangled up` for a Docker Compose project: the Python services run in their containers, recorded (server/compose.js). */

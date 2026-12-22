@@ -39,6 +39,7 @@ server/
   local.js    Local mode: the diagrams API backed by files (createLocalApp)
   check.js    `untangled check`: broken and out-of-date diagrams (watched files, ER diagram vs schema). No dependencies
   runs.js     `untangled runs`: joins per-request recordings from several services into one diagram per API hit; the Recorded page's methods and diagrams
+  docs.js     `untangled docs`: a diagram for each recorded route, without the values, and an index page
   store.js    The recordings store of `untangled up` and `attach`: one SQLite file per project under ~/.untangled, summaries, limits, pins
   markdown.js Finding and replacing ```mermaid blocks in Markdown files, and the viewer's markers
 bin/
@@ -330,6 +331,18 @@ Loaded before the program with `node --import <its file URL>` (`untangled up` pu
 - **Values.** `short(v)`: requests, responses, promises and other event emitters by what they are (`<IncomingMessage POST /checkout>`), other values with `util.inspect` (depth 2, 10 items) after values under secret-looking keys are replaced; secret-looking parameter names are `<hidden>`, as in flowtrace.py.
 - **Sending.** Each finished request goes to `UNTANGLE_COLLECTOR` (gzipped, with `UNTANGLE_TOKEN`), on the original `http.request`, so it's never recorded; when that fails, into `UNTANGLE_RUNS` as a file (and for 5 s after, straight there). On SIGINT/SIGTERM and at exit, what hasn't been sent yet is written to the folder.
 - **In `up` and Compose** (`looksNode` in server/up.js: node, npm, npx, yarn, pnpm, nodemon, ts-node, tsx, nest, next). `startServices` adds `--import=<file URL>` to the service's `NODE_OPTIONS` and the `UNTANGLE_*` settings. `planCompose` keeps a Node service's command and adds `NODE_OPTIONS` (after the service's own) and the settings to its environment, and mounts the recorder at `/untangled/untangle-node.mjs` and acorn at `/untangled/node_modules/acorn`, where the recorder's `import "acorn"` finds it. `detectServices` finds a folder's `npm start` (not a frontend's dev server: vite, react-scripts, webpack...) or a file that starts a server.
+
+### `untangled docs` (`server/docs.js`)
+
+`writeDocs({ root, out, traces })` goes through the traces, newest first (`fromStore`, or `fromFolder` for `--runs`), and treats every recording in one, not only the first, as a request to a route of its service (`routeOf`; `subtree` gives what it led to). The newest 12 of each route are ranked (`rank`), one is drawn.
+
+- **The route** is `request.route`, which the recorders note: in flowtrace.py from the ASGI scope at the end (`route_in_scope`) or from the framework's request object while your view runs (`note_route`), in untangle-node.mjs from Express's `req.route` (`routeOf`) or what Fastify and Koa give a handler (`noteRoute`). Recordings without one get it from the path (`fromPath`).
+- **No values.** `bare` builds a new recording field by field; nothing is copied that isn't listed there, so a field added to recordings later stays out until someone decides otherwise. `maskSql`, `maskMongo` and `masker` handle text that mixes code and values. `masker` also masks any part of a path or key that was an argument, in the body or in the query of that request (`tainted`). Tests put marked values through every channel and look for them in the output; add one when you add a channel.
+- **The same text every time.** `tidy` takes times and counts out of the finished diagram, `settleOrder` puts calls that ran at the same time in a fixed order, and `stitchRecordings` gets `fold`: calls out are folded into loops too, a loop starts at two, and a repeated group of messages is one loop.
+- **Length.** `draw` leaves out the deepest calls that lead nowhere (`shallower`) until there are at most 120 messages and 45,000 characters (Mermaid's limit is 50,000).
+- **Files.** Line two of each diagram, `%% route: {...}`, says what it's of. A later run finds the file by it, and `writeIndex` makes the page from all of them, so nothing else has to be stored. Only files that start with its own first line are ever replaced or removed.
+
+Tests: `test/flows.test.js`.
 
 ### Attaching to a running Node program (`bin/node-attach.mjs`, `bin/untangle-node-live.mjs`)
 

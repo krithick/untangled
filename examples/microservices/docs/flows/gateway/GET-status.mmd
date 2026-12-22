@@ -1,0 +1,35 @@
+%% Made by "untangled docs" from a recorded request. Run it again to update this file: edits are replaced.
+%% route: {"service":"gateway","kind":"route","method":"GET","path":"/status","title":"GET /status","runs":"paymentsUp","file":"gateway/server.mjs","links":[["gateway","payments","service"]]}
+sequenceDiagram
+    title GET /status
+    actor Client
+    box rgba(8,145,178,0.08) gateway
+        participant gateway
+        participant gateway__server as gateway: server
+    end
+    box rgba(22,163,74,0.08) payments
+        participant payments
+        participant payments__Handler as payments: Handler
+    end
+    Client->>gateway: GET /status
+    gateway->>gateway__server: createServer callback(req, res)
+    gateway__server->>gateway__server: paymentsUp()
+    gateway__server->>gateway__server: anonymous(resolve)
+    gateway__server->>gateway__server: get callback(res)
+    rect rgba(220,38,38,0.08)
+        gateway__server->>payments: GET /
+        loop repeated
+            payments->>payments__Handler: log_message()
+        end
+        payments--xgateway__server: reply 501
+    end
+    gateway__server-->>gateway__server: returns Promise
+    gateway-->>Client: reply 200
+%% Code locations, shown while stepping through. Mermaid ignores these lines.
+%% code: 1 gateway/server.mjs:28 const server = http.createServer(async (req, res) => {
+%% code: 2 gateway/server.mjs:31 else if (req.method === "GET" && req.url === "/status") out = { status: 200, body: { payments: await paymentsUp() } },
+%% code: 3 gateway/server.mjs:23 return new Promise((resolve) => {
+%% code: 4 gateway/server.mjs:24 http.get(PAYMENTS + "/", (res) => { res.resume(), resolve(true), }).on("error", () => resolve(false)), // any answer: it
+%% code: 5 gateway/server.mjs:24 http.get(PAYMENTS + "/", (res) => { res.resume(), resolve(true), }).on("error", () => resolve(false)), // any answer: it
+%% code: 6 payments/app.py:44 def log_message(self, *args):
+%% code: 8 gateway/server.mjs:23

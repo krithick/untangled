@@ -2,7 +2,8 @@
    The server sends the file's text with each ```mermaid block replaced by a marker line UNTANGLE-DIAGRAM-<n>
    (server/markdown.js, withPlaceholders). The rest is rendered with marked, cleaned with DOMPurify, and each
    marker becomes a live Untangle diagram: the editor in read-only embed mode (/f/<path>%23<n>?embed=1) in a frame.
-   Relative links to other Markdown files open in this viewer; relative images are served from /raw/. */
+   Relative links to other Markdown files open in this viewer, those to diagrams (.mmd) in the editor; relative images
+   are served from /raw/. */
 import { Marked } from "/vendor/marked.esm.js";
 import DOMPurify from "/vendor/purify.es.mjs";
 import { api, esc } from "/js/api.js";
@@ -48,6 +49,8 @@ function render(r) {
     const href = a.getAttribute("href"), p = resolve(href), hash = href.includes("#") ? href.slice(href.indexOf("#")) : "";
     if (p && /\.(md|markdown)$/i.test(p)) a.href = "/m/" + pathUrl(p) + hash;
     else if (p && /\.(png|jpe?g|gif|webp|avif|svg)$/i.test(p)) a.href = "/raw/" + pathUrl(p);
+    else if (p && /\.(mmd|mermaid)$/i.test(p)) a.href = "/f/" + pathUrl(p); // a diagram: in the editor
+    else if (p) { a.removeAttribute("href"); a.title = `${p}: open it in your code editor`; } // code, say: nothing here shows it
     else if (/^https?:/i.test(href)) { a.target = "_blank"; a.rel = "noopener noreferrer"; }
   });
   doc.querySelectorAll("img[src]").forEach((img) => { const p = resolve(img.getAttribute("src")); if (p && /\.(png|jpe?g|gif|webp|avif|svg)$/i.test(p)) img.src = "/raw/" + pathUrl(p); });
