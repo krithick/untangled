@@ -411,7 +411,7 @@ test("the recorder sends to the collector, and when it can't reach it writes the
   try {
     for (let i = 0; i < 100; i++) { try { await fetch(`http://127.0.0.1:${port}/`); break; } catch { await new Promise((r) => setTimeout(r, 100)); } }
     await fetch(`http://127.0.0.1:${port}/charge`, { method: "POST", body: JSON.stringify({ amount: 5 }), headers: { "content-type": "application/json" } });
-    for (let i = 0; i < 50 && fs.readdirSync(runs).filter((f) => f.endsWith(".json")).length < 2; i++) await new Promise((r) => setTimeout(r, 100));
+    for (let i = 0; i < 50 && (fs.readdirSync(runs).filter((f) => f.endsWith(".json")).length < 2 || !out.includes("couldn't send")); i++) await new Promise((r) => setTimeout(r, 100));
     const files = fs.readdirSync(runs).filter((f) => f.endsWith(".json"));
     assert.ok(files.length >= 2, `written to the folder instead: ${out}`);
     assert.match(out, /couldn't send a recording to Untangle at http:\/\/127\.0\.0\.1:9\/api\/ingest/);

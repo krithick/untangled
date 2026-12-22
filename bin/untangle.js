@@ -10,6 +10,8 @@ import fs from "node:fs";
 import path from "node:path";
 import { spawn } from "node:child_process";
 import crypto from "node:crypto";
+import os from "node:os";
+import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 // On Windows the native one, which also turns 8.3 short names (C:\Users\RUNNER~1) into the long ones, as Python's
 // os.path.realpath does: recordings hold those, and are compared with the folders here.
@@ -131,7 +133,7 @@ Examples:
   await new Promise(() => {});
 }
 if (args[0] === "attach") {
-  // untangled attach <pid> | --container <name>: record a Python program that is already running (Python 3.14+)
+  // untangled attach <pid> | --container <name>: record a program that is already running (Node, or Python 3.14+)
   const rest = args.slice(1), opts = { pids: [] };
   while (rest.length) {
     const a = rest.shift();
@@ -144,21 +146,28 @@ if (args[0] === "attach") {
     console.log(`untangled attach <pid> [pid...]
 untangled attach --container <name or compose service>
 
-Starts recording a Python program that is already running, without restarting it, and opens the live page of
-its requests, as untangled up does: every request, task or message it handles from now on, line by line with
-the variables. Debug on a request steps through it. Ctrl+C stops recording; the program goes on running.
+Starts recording a Node or Python program that is already running, without restarting it, and opens the live page
+of its requests, as untangled up does: every request it handles from now on (in Python also every task and
+message), line by line with the variables. Debug on a request steps through it. Ctrl+C stops recording; the
+program goes on running.
 
-Needs Python 3.14 or newer in the program (it uses sys.remote_exec). Run it as the same user as the program
-(or with sudo). On Linux, attaching to a process that isn't your own child may need ptrace permission
-(kernel.yama.ptrace_scope); in Docker it uses docker exec as the program's own user, or as the container's root
-(docker exec --privileged, for the attach command only) where the system doesn't allow that.
-On Windows, a virtualenv's python.exe is a launcher: giving its process id attaches to the Python it runs.
+Node: any version from 18.19. Give the process id of node, or of the npm start or shell that started it. It opens
+the program's inspector (127.0.0.1:9229) for a moment to load the recorder, and closes it again. A program that has
+its inspector open already (--inspect) is recorded without its functions, so a connected debugger isn't disturbed.
 
-  --container api        a container (or a Docker Compose service, from this folder): its first process
+Python: 3.14 or newer in the program (it uses sys.remote_exec). On Linux, attaching to a process that isn't your own
+child may need ptrace permission (kernel.yama.ptrace_scope); in Docker it uses docker exec as the program's own
+user, or as the container's root (docker exec --privileged, for the attach command only) where the system doesn't
+allow that. On Windows, a virtualenv's python.exe is a launcher: giving its process id attaches to the Python it runs.
+
+Run it as the same user as the program, or with sudo. While a request is recorded the program is slower: in Node,
+about 0.1 ms for each line of yours it runs, and 1 to 2 ms for some returns. --no-lines makes that much less.
+
+  --container api        a container (or a Docker Compose service, from this folder)
   --runs folder          also write each recording there as a file (they're kept in Untangle's store either way)
   --service name         its name in the recordings (default: its folder's name)
   --root dir             only record code inside this folder (default: the program's working directory)
-  --no-children          only that process, not its worker processes (gunicorn, Celery)
+  --no-children          only that process, not its worker processes (gunicorn, Celery, Node's cluster)
   --no-lines             calls only, not every line
   --vars-per-line 50     take a line's variables this many times a request (later turns of a loop: without)
   --python path          the Python that attaches (default: the program's own)
@@ -177,7 +186,13 @@ On Windows, a virtualenv's python.exe is a launcher: giving its process id attac
   try { fs.chmodSync(runs, 0o777); } catch { /* the program may not be able to write: it says so */ }
   const common = [...(opts["--no-lines"] ? [] : ["--lines"]), ...(opts["--no-children"] ? [] : ["--children"]), ...(opts["--service"] ? ["--service", opts["--service"]] : []),
     ...(opts["--vars-per-line"] ? ["--vars-per-line", opts["--vars-per-line"]] : [])];
-  let attachCmd, detachAll, sync = null, syncNow = null;
+  let attachCmd, detachAll, sync = null, syncNow = null, nodePids = null;
+  const { processes, targets, isNode } = await import("./node-attach.mjs");
+  /** The recorder's settings in a Node program, with those of this command's own environment. */
+  const nodeSettings = (more) => ({
+    ...Object.fromEntries(["UNTANGLE_MAX_CALLS", "UNTANGLE_MAX_STEPS", "UNTANGLE_RECORD_HEALTH", "UNTANGLE_VARS_PER_LINE"].filter((k) => process.env[k]).map((k) => [k, process.env[k]])),
+    UNTANGLE_LINES: opts["--no-lines"] ? "" : "1", ...(opts["--service"] ? { UNTANGLE_SERVICE: opts["--service"] } : {}), ...(opts["--vars-per-line"] ? { UNTANGLE_VARS_PER_LINE: opts["--vars-per-line"] } : {}), ...more,
+  });
   if (opts["--container"]) {
     const sh = (argv) => cp.spawnSync("docker", argv, { encoding: "utf8" });
     let name = opts["--container"], info = sh(["inspect", name]);
@@ -187,7 +202,19 @@ On Windows, a virtualenv's python.exe is a launcher: giving its process id attac
     }
     if (info.status !== 0) { console.error(`No container named ${opts["--container"]} (docker ps lists them; a Compose service works from its project folder).`); process.exit(1); }
     const c = JSON.parse(info.stdout)[0];
-    const pid = opts.pids[0] || "1";
+    let pid = opts.pids[0] || "1";
+    // The program may be behind an init or a shell: the first Python or Node process at or below that one
+    const list = sh(["exec", name, "sh", "-c", 'for p in /proc/[0-9]*; do s=$(cat $p/stat 2>/dev/null) || continue; s=${s##*) }; set -- $s; echo "${p#/proc/}|$2|$(readlink $p/exe 2>/dev/null)|$(tr "\\0" " " < $p/cmdline 2>/dev/null)"; done']);
+    const inside = new Map((list.stdout || "").split("\n").map((l) => l.split("|")).filter((x) => x.length > 3 && /^\d+$/.test(x[0]) && x[3].trim())
+      .map(([p, ppid, exe, ...cmd]) => [Number(p), { ppid: Number(ppid), exe: exe || cmd.join("|").split(" ")[0], cmd: cmd.join("|").trim() }]));
+    const isPython = (x) => x && /(^|[\/])python[\d.]*$/.test(x.exe);
+    const service = opts["--service"] || (c.Config.Labels || {})["com.docker.compose.service"];
+    if (!isPython(inside.get(Number(pid)))) {
+      const node = targets(inside, Number(pid), !opts["--no-children"]);
+      if (node.length) nodePids = node;
+      else { const py = [...inside].filter(([, x]) => isPython(x)).map(([p]) => p).sort((a, b) => a - b)[0]; if (py && !opts.pids.length) pid = String(py); }
+    }
+    if (nodePids) pid = String(nodePids[0]);
     const who = sh(["exec", name, "stat", "-c", "%u:%g", `/proc/${pid}`]).stdout?.trim() || "0:0"; // attach as the program's own user
     const py = opts["--python"] || sh(["exec", name, "readlink", `/proc/${pid}/exe`]).stdout?.trim() || "python3";
     const cwd = opts["--root"] || sh(["exec", name, "readlink", `/proc/${pid}/cwd`]).stdout?.trim() || c.Config.WorkingDir || "/";
@@ -197,7 +224,7 @@ On Windows, a virtualenv's python.exe is a launcher: giving its process id attac
     const hostRoot = codeMount ? path.join(codeMount.Source, path.posix.relative(codeMount.Destination, cwd)) : null;
     const runsMount = mounts.find((m) => runs === m.Source || runs.startsWith(m.Source + path.sep));
     const inRuns = runsMount ? path.posix.join(runsMount.Destination, path.relative(runsMount.Source, runs).split(path.sep).join("/")) : "/tmp/untangled-runs";
-    if (sh(["cp", tracer, `${name}:/tmp/untangled-flowtrace.py`]).status !== 0) { console.error("Couldn't copy the recorder into the container (docker cp)."); process.exit(1); }
+    if (!nodePids && sh(["cp", tracer, `${name}:/tmp/untangled-flowtrace.py`]).status !== 0) { console.error("Couldn't copy the recorder into the container (docker cp)."); process.exit(1); }
     // As the program's own user. Where the system doesn't let one process look into another (Ubuntu's ptrace_scope=1
     // holds in containers too), this one command runs as the container's root with docker exec --privileged instead:
     // the container itself keeps the rights it has, and doesn't restart.
@@ -217,6 +244,24 @@ On Windows, a virtualenv's python.exe is a launcher: giving its process id attac
     }
     attachCmd = () => run("attach", ["--runs", inRuns, "--root", cwd, ...(hostRoot ? ["--host-root", hostRoot] : []), ...common]);
     detachAll = () => run("detach", ["--children"]);
+    if (nodePids) {
+      const there = "/tmp/untangled", lease = `${there}/lease-${process.pid}`, bin = path.dirname(TRACER), kit = fs.mkdtempSync(path.join(os.tmpdir(), "untangled-kit-"));
+      for (const f of ["untangle-node.mjs", "untangle-node-live.mjs", "node-attach.mjs", "node-import.cjs"]) fs.copyFileSync(path.join(bin, f), path.join(kit, f));
+      fs.cpSync(path.dirname(createRequire(import.meta.url).resolve("acorn/package.json")), path.join(kit, "node_modules", "acorn"), { recursive: true });
+      const copied = sh(["cp", `${kit}/.`, `${name}:${there}`]);
+      fs.rmSync(kit, { recursive: true, force: true });
+      if (copied.status !== 0) { console.error(`Couldn't copy the recorder into the container (docker cp): ${copied.stderr.trim()}`); process.exit(1); }
+      const renew = () => cp.spawn("docker", ["exec", "-u", "0", name, "touch", lease], { stdio: "ignore" }).on("error", () => {});
+      attachCmd = () => {
+        sh(["exec", "-u", "0", name, "sh", "-c", `chmod -R a+rX ${there}; chmod 777 ${there}; touch ${lease}`]);
+        setInterval(renew, 30000);
+        return cp.spawnSync("docker", ["exec", "-u", who, name, py, `${there}/node-attach.mjs`, nodePids.join(","), JSON.stringify(nodeSettings({ UNTANGLE_RUNS: inRuns, UNTANGLE_ROOT: cwd, UNTANGLE_LEASE: lease, ...(service ? { UNTANGLE_SERVICE: service } : {}), ...(hostRoot ? { UNTANGLE_HOST_ROOT: hostRoot } : {}) })), "--no-children"], { stdio: "inherit" });
+      };
+      detachAll = () => {
+        sh(["exec", "-u", "0", name, "sh", "-c", `rm -f ${lease}; for p in ${nodePids.join(" ")}; do i=0; while [ $i -lt 40 ] && [ -d /proc/$p ] && [ ! -e ${lease}.done-$p ]; do i=$((i+1)); sleep 0.1; done; done; rm -rf ${there}`]);
+        console.log("untangled: stopped recording; the program goes on running");
+      };
+    }
     if (!hostRoot) console.log(`Note: the code in ${cwd} isn't mounted from this machine. The debugger shows the same files from this folder if it finds them, else the functions as recorded.`);
   } else {
     const pid = opts.pids;
@@ -229,6 +274,31 @@ On Windows, a virtualenv's python.exe is a launcher: giving its process id attac
     const py = opts["--python"] || pyOf(pid[0]) || process.env.PYTHON || (process.platform === "win32" ? "python" : "python3");
     attachCmd = () => { let ok = null; for (const p of pid) { const r = cp.spawnSync(py, [tracer, "attach", p, "--runs", runs, ...(opts["--root"] ? ["--root", opts["--root"]] : []), ...common], { stdio: "inherit" }); if (r.error) { console.error(r.error.message); process.exit(1); } ok = ok === 0 ? 0 : r.status; } return { status: ok }; };
     detachAll = () => { for (const p of pid) cp.spawnSync(py, [tracer, "detach", p, "--children"], { stdio: "inherit" }); };
+    const all = processes(), python = (p) => /python/i.test(String((all.get(Number(p)) || {}).exe || "").split(/[\\/]/).pop());
+    const node = pid.filter((p) => !python(p) && targets(all, Number(p), !opts["--no-children"]).length);
+    if (node.length) { // Node programs (and with them, perhaps, Python ones)
+      const attachedTo = [...new Set(node.flatMap((p) => targets(all, Number(p), !opts["--no-children"])))];
+      const others = pid.filter((p) => !node.includes(p)), attachPython = attachCmd, detachPython = detachAll;
+      const lease = path.join(os.tmpdir(), `untangled-lease-${crypto.randomBytes(6).toString("hex")}`);
+      attachCmd = () => {
+        pid.splice(0, pid.length, ...others);
+        fs.writeFileSync(lease, "");
+        setInterval(() => { try { fs.utimesSync(lease, new Date(), new Date()); } catch { /* gone */ } }, 20000);
+        const r = cp.spawnSync(process.execPath, [path.join(path.dirname(TRACER), "node-attach.mjs"), node.join(","), JSON.stringify(nodeSettings({ UNTANGLE_RUNS: runs, UNTANGLE_LEASE: lease, ...(opts["--root"] ? { UNTANGLE_ROOT: path.resolve(opts["--root"]) } : {}) })), ...(opts["--no-children"] ? ["--no-children"] : [])], { stdio: "inherit" });
+        return others.length ? { status: attachPython().status === 0 || r.status === 0 ? 0 : r.status } : r;
+      };
+      detachAll = () => {
+        try { fs.unlinkSync(lease); } catch { /* gone */ }
+        const nap = new Int32Array(new SharedArrayBuffer(4));
+        // each of them looks once a second, and says it has stopped
+        const runs = (p) => { try { process.kill(p, 0); return true; } catch (e) { return e.code === "EPERM"; } };
+        const left = () => attachedTo.filter((p) => runs(p) && !fs.existsSync(`${lease}.done-${p}`));
+        for (let i = 0; i < 40 && left().length; i++) Atomics.wait(nap, 0, 0, 100);
+        for (const p of attachedTo) try { fs.unlinkSync(`${lease}.done-${p}`); } catch { /* it had ended */ }
+        console.log("untangled: stopped recording; the program goes on running");
+        if (others.length) detachPython();
+      };
+    }
   }
   const r = attachCmd();
   if (r.status !== 0) process.exit(r.status || 1);

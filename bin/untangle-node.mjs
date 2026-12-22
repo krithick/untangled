@@ -23,6 +23,8 @@
    - Each line (UNTANGLE_LINES=1): the wrapped body gets the call's frame, __untangle$f, and before each statement
      __untangle$f&&__untangle$f.l(12,{a,b},this) reports the line and the variables in scope there that already have
      a value (reading a let or const before its declaration would throw). The steps are flowtrace.py's.
+   - untangled attach: loaded into a program already running (ATTACHED), its functions are recorded by
+     untangle-node-live.mjs instead of being wrapped; attach() and detach() are at the end of this file.
    Node 18.19 or newer. */
 import { AsyncLocalStorage } from "node:async_hooks";
 import diagnosticsChannel from "node:diagnostics_channel";
@@ -42,8 +44,12 @@ import * as acorn from "acorn";
 const HOOKS = new URL(import.meta.url).searchParams.has("hooks"); // this file as the ES module load hook (its own thread)
 const SELF = fileURLToPath(import.meta.url.split("?")[0]);
 const real = (p) => { try { return fs.realpathSync.native(p); } catch { return path.resolve(p); } };
-const ROOT = real(process.env.UNTANGLE_ROOT || process.cwd());
-const LINES = /^(1|true|yes|on)$/i.test(process.env.UNTANGLE_LINES || ""); // each line with its variables too, for the debugger
+// untangled attach loads this file into a program that is already running, with its settings here (bin/untangle-node-live.mjs)
+const ATTACHED = globalThis.__untangle$attach || null;
+let ENV = ATTACHED || process.env;
+const yes = (v) => /^(1|true|yes|on)$/i.test(v || "");
+let ROOT = real(ENV.UNTANGLE_ROOT || process.cwd());
+let LINES = yes(ENV.UNTANGLE_LINES); // each line with its variables too, for the debugger
 const SOURCE_FILE = /\.(m?js|cjs|jsx|tsx?|mts|cts)$/i;
 
 /** Is this file one of the program's own (inside the root, not a dependency), to record its functions' calls? */
@@ -97,30 +103,30 @@ const declares = (n) => (n.type === "VariableDeclaration" ? n.declarations.flatM
     declaration has run, such a name can't be read (it would throw), even when an outer variable has it too. */
 const lexical = (list) => list.flatMap((n) => (n.type === "VariableDeclaration" && n.kind !== "var" ? declares(n) : (n.type === "ClassDeclaration" || n.type === "FunctionDeclaration") && n.id ? [n.id.name] : []));
 
-/** The source with each function of the file wrapped to record its calls and, with lines, each statement it runs with
-    the variables at that point; or null when there's nothing to do (no functions, or not plain JavaScript). The
-    wrapping adds no line breaks: line numbers stay as they were. strict: throw, rather than give null, when what
-    was made doesn't parse (for the tests). */
-export function transform(source, file, sourceType = "module", { lines: withLines = false, strict = false } = {}) {
+/** A file's syntax tree, or null when it isn't plain JavaScript. */
+export function parse(source, sourceType, more = {}) {
   const options = { ecmaVersion: "latest", sourceType, allowHashBang: true, allowReturnOutsideFunction: sourceType === "script", allowAwaitOutsideFunction: true };
-  let ast;
-  try { ast = acorn.parse(source, { ...options, locations: true }); } catch { return null; }
-  const lines = source.split(/\r\n|\r|\n/);
-  if (lines.some((l) => l.length > 5000)) withLines = false; // minified: a line says nothing
-  const fns = [], edits = []; // edits: [position, kind (0 close, 1 open), depth, text]
-  const H = "__untangle$" + crypto.createHash("sha1").update(file).digest("hex").slice(0, 8);
+  try { return acorn.parse(source, { ...options, locations: true, ...more }); } catch { return null; }
+}
 
-  /* ---- lines: before each statement, __untangle$f&&__untangle$f.l(line,{the variables there}) ---- */
-  const vars = (scope) => `{${[...new Set(scope)].filter((n) => !NOT_SHOWN.has(n)).slice(-40).join(",")}}`;
-  const note = (node, scope, self) => `${FRAME}&&${FRAME}.l(${node.loc.start.line},${vars(scope)}${self ? ",this" : ""});`;
+/** Goes through a file's functions (all but generators) and, with withLines, their statements, and tells sink where
+    each thing is to be reported: the transform below writes the reports into the source, untangled attach sets
+    breakpoints there. Gives the functions: [name, qualname, class, line, params, its first line, async, last line].
+      fn(node, idx, params, self)               a function; self: its this can be shown
+      step(node, scope, self, depth)            a statement is about to run, with the variables that have a value there
+      only(node, scope, self, depth)            the same, for a lone statement (if (x)\n  y();) with no braces of its own
+      caught(handler, name, depth)              a catch block starts; name: its error's variable, when it's a plain one
+      end(node, scope, self, depth)             the end of a body that may be reached without a return */
+export function walk(ast, lines, withLines, sink) {
+  const fns = [];
   /** One statement of a list, after its step: what's inside it. */
   const inner = (n, scope, self, depth) => {
-    const body = (b, sc) => { // an if's, a loop's: a block, or one statement, given braces to hold its step
+    const body = (b, sc) => { // an if's, a loop's: a block, or one statement
       if (!b) return;
       if (b.type === "BlockStatement") return block(b.body, sc, self, depth + 1);
       if (b.type === "FunctionDeclaration" || b.type === "EmptyStatement") return;
       if (b.loc.start.line === n.loc.start.line) return inner(b, sc, self, depth + 1); // if (x) return; on one line: one step
-      edits.push([b.start, 1, depth + 0.5, `{${note(b, sc, self)}`], [b.end, 0, depth + 0.5, "}"]);
+      sink.only(b, sc, self, depth);
       inner(b, sc, self, depth + 1);
     };
     switch (n.type) {
@@ -139,7 +145,7 @@ export function transform(source, file, sourceType = "module", { lines: withLine
         block(n.block.body, scope, self, depth + 1);
         if (n.handler) {
           const names = n.handler.param ? boundNames(n.handler.param) : [], sc = [...scope, ...names];
-          edits.push([n.handler.body.start + 1, 1, depth + 0.5, `${FRAME}&&${FRAME}.x(${n.handler.param && n.handler.param.type === "Identifier" ? names[0] : ""});`]);
+          sink.caught(n.handler, n.handler.param && n.handler.param.type === "Identifier" ? names[0] : "", depth);
           block(n.handler.body.body, sc, self, depth + 1);
         }
         if (n.finalizer) block(n.finalizer.body, scope, self, depth + 1);
@@ -153,13 +159,12 @@ export function transform(source, file, sourceType = "module", { lines: withLine
     let scope = outer.filter((v) => !hidden.has(v)), line = 0;
     for (const n of list) {
       if (n.directive || n.type === "FunctionDeclaration" || n.type === "EmptyStatement") continue;
-      if (n.type !== "BlockStatement" && n.loc.start.line !== line) { edits.push([n.start, 1, depth, note(n, scope, self)]); line = n.loc.start.line; }
+      if (n.type !== "BlockStatement" && n.loc.start.line !== line) { sink.step(n, scope, self, depth); line = n.loc.start.line; }
       inner(n, scope, self, depth);
       scope = [...scope, ...declares(n)];
     }
     return scope;
   };
-
   const visit = (node, parent, grand, cls, depth) => {
     if (!node || typeof node.type !== "string") return;
     let within = cls;
@@ -170,25 +175,13 @@ export function transform(source, file, sourceType = "module", { lines: withLine
       const owner = method ? cls : null, all = node.params.flatMap((p) => boundNames(p)), params = all.slice(0, 12);
       const line = node.loc.start.line, idx = fns.length;
       fns.push([name, owner ? `${owner}.${name}` : name, owner, line, params, (lines[line - 1] || "").trim().slice(0, 200), node.async ? 1 : 0, node.loc.end.line]);
-      const args = `[${params.join(",")}]`, arrow = `${node.async ? "async" : ""}(${withLines ? FRAME : ""})=>`;
       // this, in a method (not a constructor: before super() it can't be read)
       const self = (method || (parent && parent.type === "Property" && parent.method)) && node.type === "FunctionExpression" && name !== "constructor";
-      if (node.body.type === "BlockStatement") {
-        const body = node.body.body, end = node.body.end - 1;
-        let at = node.body.start + 1, i = 0;
-        while (i < body.length && body[i].type === "ExpressionStatement" && body[i].directive) at = body[i++].end; // "use strict" stays the function's
-        const semi = i ? ";" : ""; // 'use strict' may end without one
-        if (i === body.length) edits.push([at, 1, depth, `${semi}return __untangle.c(${H},${idx},${args},${arrow}{})`]); // empty: both ends are one place
-        else {
-          edits.push([at, 1, depth, `${semi}return __untangle.c(${H},${idx},${args},${arrow}{`], [end, 0, depth, "})"]);
-          if (withLines) {
-            const after = block(body.slice(i), all, self, depth + 1), last = body[body.length - 1].type;
-            if (last !== "ReturnStatement" && last !== "ThrowStatement") edits.push([end, 0, depth + 0.5, `;${FRAME}&&${FRAME}.z(${vars(after)}${self ? ",this" : ""});`]); // what the last line changed
-          }
-        }
-      } else {
-        edits.push([node.body.start, 1, depth, `__untangle.c(${H},${idx},${args},${arrow}(${withLines ? `${FRAME}&&${FRAME}.l(${node.body.loc.start.line},${vars(all)}),(` : ""}`]);
-        edits.push([node.body.end, 0, depth, withLines ? ")))" : "))"]);
+      sink.fn(node, idx, params, all, depth);
+      if (withLines && node.body.type === "BlockStatement") {
+        const body = node.body.body.filter((n) => !n.directive), last = body.length ? body[body.length - 1].type : "";
+        const after = block(body, all, self, depth + 1);
+        if (last && last !== "ReturnStatement" && last !== "ThrowStatement") sink.end(node, after, self, depth);
       }
     }
     for (const key of Object.keys(node)) {
@@ -199,6 +192,46 @@ export function transform(source, file, sourceType = "module", { lines: withLine
     }
   };
   visit(ast, null, null, null, 0);
+  return fns;
+}
+/** The variables of a scope, as the object literal a report is given: {a,b} */
+export const varsOf = (scope) => `{${[...new Set(scope)].filter((n) => !NOT_SHOWN.has(n)).slice(-40).join(",")}}`;
+/** Minified code: a line says nothing. */
+export const minified = (lines) => lines.some((l) => l.length > 5000);
+
+/** The source with each function of the file wrapped to record its calls and, with lines, each statement it runs with
+    the variables at that point; or null when there's nothing to do (no functions, or not plain JavaScript). The
+    wrapping adds no line breaks: line numbers stay as they were. strict: throw, rather than give null, when what
+    was made doesn't parse (for the tests). */
+export function transform(source, file, sourceType = "module", { lines: withLines = false, strict = false } = {}) {
+  const ast = parse(source, sourceType);
+  if (!ast) return null;
+  const lines = source.split(/\r\n|\r|\n/);
+  if (minified(lines)) withLines = false;
+  const edits = []; // [position, kind (0 close, 1 open), depth, text]
+  const H = "__untangle$" + crypto.createHash("sha1").update(file).digest("hex").slice(0, 8);
+  // before each statement: __untangle$f&&__untangle$f.l(line,{the variables there})
+  const note = (node, scope, self) => `${FRAME}&&${FRAME}.l(${node.loc.start.line},${varsOf(scope)}${self ? ",this" : ""});`;
+  const fns = walk(ast, lines, withLines, {
+    step: (n, scope, self, depth) => edits.push([n.start, 1, depth, note(n, scope, self)]),
+    only: (n, scope, self, depth) => edits.push([n.start, 1, depth + 0.5, `{${note(n, scope, self)}`], [n.end, 0, depth + 0.5, "}"]), // braces, to hold its step
+    caught: (h, name, depth) => edits.push([h.body.start + 1, 1, depth + 0.5, `${FRAME}&&${FRAME}.x(${name});`]),
+    end: (node, scope, self, depth) => edits.push([node.body.end - 1, 0, depth + 0.5, `;${FRAME}&&${FRAME}.z(${varsOf(scope)}${self ? ",this" : ""});`]), // what the last line changed
+    fn: (node, idx, params, all, depth) => {
+      const args = `[${params.join(",")}]`, arrow = `${node.async ? "async" : ""}(${withLines ? FRAME : ""})=>`;
+      if (node.body.type === "BlockStatement") {
+        const body = node.body.body, end = node.body.end - 1;
+        let at = node.body.start + 1, i = 0;
+        while (i < body.length && body[i].type === "ExpressionStatement" && body[i].directive) at = body[i++].end; // "use strict" stays the function's
+        const semi = i ? ";" : ""; // 'use strict' may end without one
+        if (i === body.length) edits.push([at, 1, depth, `${semi}return __untangle.c(${H},${idx},${args},${arrow}{})`]); // empty: both ends are one place
+        else edits.push([at, 1, depth, `${semi}return __untangle.c(${H},${idx},${args},${arrow}{`], [end, 0, depth, "})"]);
+      } else {
+        edits.push([node.body.start, 1, depth, `__untangle.c(${H},${idx},${args},${arrow}(${withLines ? `${FRAME}&&${FRAME}.l(${node.body.loc.start.line},${varsOf(all)}),(` : ""}`]);
+        edits.push([node.body.end, 0, depth, withLines ? ")))" : "))"]);
+      }
+    },
+  });
   if (!fns.length) return null;
   let top = ast.body.length ? ast.body[0].start : source.length, k = 0;
   while (k < ast.body.length && ast.body[k].type === "ExpressionStatement" && ast.body[k].directive) top = ast.body[k++].end; // after "use strict"
@@ -210,7 +243,7 @@ export function transform(source, file, sourceType = "module", { lines: withLine
   for (const [at, , , text] of edits) { out += source.slice(last, at) + text; last = at; }
   out += source.slice(last);
   // Never break the program: code that doesn't parse once wrapped (a mistake here) runs as it was, unrecorded
-  try { acorn.parse(out, options); } catch (e) { if (strict) throw e; return null; }
+  if (!parse(out, sourceType)) { if (strict) throw new Error(`what was made of ${file} doesn't parse`); return null; }
   return out;
 }
 
@@ -232,11 +265,21 @@ export async function load(url, context, nextLoad) {
 if (!HOOKS && !globalThis.__untangle) install();
 
 function install() {
-  const SERVICE = process.env.UNTANGLE_SERVICE || path.basename(ROOT);
-  const HOST_ROOT = process.env.UNTANGLE_HOST_ROOT || null;
-  const COLLECTOR = process.env.UNTANGLE_COLLECTOR || null, TOKEN = process.env.UNTANGLE_TOKEN || "", RUNS = process.env.UNTANGLE_RUNS || null;
-  const MAX_CALLS = Number(process.env.UNTANGLE_MAX_CALLS) || 3000, MAX_BODY = 64 * 1024, MAX_TEXT = 4000;
-  const RECORD_HEALTH = /^(1|true|yes|on)$/i.test(process.env.UNTANGLE_RECORD_HEALTH || "");
+  let SERVICE, HOST_ROOT, RUNS, MAX_CALLS, RECORD_HEALTH, MAX_STEPS, VARS_PER_LINE;
+  const settings = () => {
+    SERVICE = ENV.UNTANGLE_SERVICE || path.basename(ROOT);
+    HOST_ROOT = ENV.UNTANGLE_HOST_ROOT || null;
+    RUNS = ENV.UNTANGLE_RUNS || null;
+    // fewer when attached: there each costs more, and it's a program already in use
+    MAX_CALLS = Number(ENV.UNTANGLE_MAX_CALLS) || (ATTACHED ? 1000 : 3000);
+    MAX_STEPS = Number(ENV.UNTANGLE_MAX_STEPS) || (ATTACHED ? 5000 : 20000);
+    VARS_PER_LINE = /^\d+$/.test(ENV.UNTANGLE_VARS_PER_LINE || "") ? Number(ENV.UNTANGLE_VARS_PER_LINE) : 50;
+    RECORD_HEALTH = yes(ENV.UNTANGLE_RECORD_HEALTH);
+  };
+  settings();
+  let recording = !ATTACHED, functions = null; // attached: from attach() to detach(); functions: untangle-node-live.mjs
+  const COLLECTOR = ENV.UNTANGLE_COLLECTOR || null, TOKEN = ENV.UNTANGLE_TOKEN || "";
+  const MAX_BODY = 64 * 1024, MAX_TEXT = 4000;
   const HEALTH = /^(\/[\w.-]+)?\/(health|healthz|healthcheck|health-check|ready|readyz|readiness|live|livez|liveness|ping|metrics)\/?$/i;
   const TRACEPARENT = /^[0-9a-f]{2}-([0-9a-f]{32})-([0-9a-f]{16})-[0-9a-f]{2}$/;
   const SECRET = /(^|_)(pass|passwd|password|pwd|secret|token|apikey|api_key|key_secret|authorization|auth|cookie|cookies|credential|credentials|private_key|privatekey|session|session_id|sessionid|signature)($|_)/;
@@ -327,8 +370,7 @@ function install() {
   };
 
   /* ---- lines: one call as it runs, given to the wrapped body, which reports each statement ---- */
-  const MAX_STEPS = Number(process.env.UNTANGLE_MAX_STEPS) || 20000, MAX_FN_LINES = 400;
-  const VARS_PER_LINE = /^\d+$/.test(process.env.UNTANGLE_VARS_PER_LINE || "") ? Number(process.env.UNTANGLE_VARS_PER_LINE) : 50;
+  const MAX_FN_LINES = 400;
   const varText = (v) => (v === undefined ? "undefined" : short(v, 300));
   /** What the text of an object is made of, as a flat list: the objects themselves with their sizes, keys and plain
       values, in the order the text shows them (3 levels, 10 of each, about what 300 characters hold). The same list
@@ -410,7 +452,8 @@ function install() {
     x(e) { const text = e === undefined ? this.req.lastError || "an exception" : errText(e); this.push({ c: this.rec.id, l: this.line, x: text }); }
     /** The end of the body: what its last line changed, shown with the return. */
     z(vars, self) { this.tail = this.changed(vars, self); }
-    left(e) { const text = errText(e); this.req.lastError = text; this.push({ c: this.rec.id, l: this.line, x: text }); this.push({ c: this.rec.id, l: this.line, e: text }); }
+    left(e) { this.leftWith(errText(e)); }
+    leftWith(text) { this.req.lastError = text; this.push({ c: this.rec.id, l: this.line, x: text }); this.push({ c: this.rec.id, l: this.line, e: text }); }
     returned(v) { this.push({ c: this.rec.id, l: this.line, ...(this.tail ? { v: this.tail } : {}), r: varText(v) }); this.rec.returnLine = this.line; }
   }
   /** The whole text of a function that ran, once a request, so the debugger can show it without the file. */
@@ -506,6 +549,7 @@ function install() {
     res.end = function (chunk, enc) { try { if (chunk && typeof chunk !== "function") r.bodyOut.add(chunk, enc); } catch { /* as above */ } return end.apply(this, arguments); };
     const finish = () => {
       if (r.done) return;
+      if (functions) functions.finish(r, r.base);
       r.done = true;
       r.duration = r.since();
       try { deliver(toDoc(r, req, res)); } catch { /* never break the program */ }
@@ -535,11 +579,13 @@ function install() {
   for (const Server of [http.Server, https.Server]) {
     const emit = Server.prototype.emit;
     Server.prototype.emit = function (event, req, res) {
-      if (event !== "request" || !req || !res || als.getStore()) return emit.apply(this, arguments);
+      if (!recording || event !== "request" || !req || !res || als.getStore()) return emit.apply(this, arguments);
       if (!RECORD_HEALTH && /^(GET|HEAD)$/.test(req.method) && HEALTH.test(String(req.url || "").split("?")[0])) return emit.apply(this, arguments);
       let r;
       try { r = startRequest(req, res); } catch { return emit.apply(this, arguments); }
-      return als.run({ req: r, call: null }, () => emit.apply(this, arguments));
+      r.base = { req: r, call: null };
+      if (functions) functions.begin(r);
+      return als.run(r.base, () => emit.apply(this, arguments));
     };
   }
 
@@ -697,21 +743,22 @@ function install() {
     } catch { /* not known */ }
     return undefined;
   }
+  let mongoWatch = null; // for clients that are connected already
   function mongoHooks(MongoClient) {
     const o = owner(MongoClient.prototype, "connect");
     if (!o) return;
-    wrap(o, "connect", (connect) => function () {
-      if (!this[MARK]) {
-        this[MARK] = true;
+    const watch = (client) => {
+      if (!client[MARK]) {
+        client[MARK] = true;
         try {
-          this.monitorCommands = true;
+          client.monitorCommands = true;
           const running = new Map(), key = (e) => `${e.requestId}|${e.connectionId}`;
-          this.on("commandStarted", (e) => {
+          client.on("commandStarted", (e) => {
             if (MONGO_SKIP.has(e.commandName)) return;
             const p = startSql(`${e.databaseName} (mongodb)`, mongoStatement(e.commandName, e.command), null);
             if (p) { p.hop.mongo = true; running.set(key(e), p); }
           });
-          this.on("commandSucceeded", (e) => {
+          client.on("commandSucceeded", (e) => {
             const p = running.get(key(e));
             if (!p) return;
             running.delete(key(e));
@@ -720,11 +767,12 @@ function install() {
               ? { name: [11000, 11001, 12582].includes(errors[0].code) ? "DuplicateKeyError" : "WriteError", message: errors[0].errmsg || "write failed" } : null;
             endSql(p, error ? { error } : { rows: mongoRows(e.commandName, reply) });
           });
-          this.on("commandFailed", (e) => { const p = running.get(key(e)); if (p) { running.delete(key(e)); endSql(p, { error: e.failure || { name: "OperationFailure", message: "failed" } }); } });
+          client.on("commandFailed", (e) => { const p = running.get(key(e)); if (p) { running.delete(key(e)); endSql(p, { error: e.failure || { name: "OperationFailure", message: "failed" } }); } });
         } catch { /* recorded without queries */ }
       }
-      return connect.apply(this, arguments);
-    });
+    };
+    wrap(o, "connect", (connect) => function () { watch(this); return connect.apply(this, arguments); });
+    mongoWatch = watch;
   }
   // ioredis: each command as it's sent (once: a command queued while connecting is sent again later)
   const REDIS_HIDE_ALL = new Set(["AUTH", "HELLO", "MIGRATE", "CONFIG", "ACL"]);
@@ -814,7 +862,7 @@ function install() {
   }
   function deliver(doc) {
     const text = JSON.stringify(doc);
-    process.stderr.write(`untangled: recorded ${doc.request.method} ${doc.request.path} (${doc.calls.length} calls)\n`);
+    if (!ATTACHED) process.stderr.write(`untangled: recorded ${doc.request.method} ${doc.request.path} (${doc.calls.length} calls)\n`);
     if (!COLLECTOR || Date.now() < downUntil) return writeFile(doc, text);
     const id = nextId++;
     unsent.set(id, [doc, text]);
@@ -833,13 +881,13 @@ function install() {
   const saveUnsent = () => { for (const [doc, text] of unsent.values()) writeFile(doc, text); unsent.clear(); };
   // Ctrl+C or a stop ends Node without its exit handlers: what wasn't sent yet goes into the folder first, then the
   // signal does what it would have done (unless the program handles it itself)
-  for (const sig of ["SIGINT", "SIGTERM"]) {
+  for (const sig of COLLECTOR ? ["SIGINT", "SIGTERM"] : []) {
     const onSignal = () => { saveUnsent(); if (process.listenerCount(sig) === 0) process.kill(process.pid, sig); };
     try { process.once(sig, onSignal); } catch { /* not on this platform */ }
   }
   process.once("exit", () => {
     saveUnsent();
-    if (sent || written) process.stderr.write(`untangled: ${sent + written} request${sent + written === 1 ? "" : "s"} ${written ? `recorded (${written} in ${RUNS})` : "sent to Untangle"}\n`);
+    if (!ATTACHED && (sent || written)) process.stderr.write(`untangled: ${sent + written} request${sent + written === 1 ? "" : "s"} ${written ? `recorded (${written} in ${RUNS})` : "sent to Untangle"}\n`);
   });
 
   /* ---- your files: CommonJS as they're compiled, ES modules through the load hook ---- */
@@ -847,7 +895,7 @@ function install() {
   const Module = require("node:module");
   const compile = Module.prototype._compile;
   Module.prototype._compile = function (content, filename, ...rest) {
-    if (inside(filename)) {
+    if (!ATTACHED && inside(filename)) {
       try { const changed = transform(String(content), filename, rest[0] === "module" ? "module" : "script", { lines: LINES }); if (changed != null) content = changed; }
       catch { /* as it is */ }
     }
@@ -861,7 +909,67 @@ function install() {
     if (!sqliteDone && (id === "node:sqlite" || id === "sqlite")) sqliteHooks();
     return out;
   };
-  if (typeof nodeModule.register === "function") {
+  if (!ATTACHED && typeof nodeModule.register === "function") {
     try { nodeModule.register(new URL("?hooks", import.meta.url)); } catch { /* ES modules then aren't wrapped */ }
   }
+
+  /* ---- untangled attach: this file was loaded into a program already running (bin/node-attach.mjs does it) ---- */
+  if (!ATTACHED) return;
+  let attached = false, lease = null, starting = null;
+  const detach = () => {
+    if (!attached) return false;
+    attached = recording = false;
+    clearInterval(lease);
+    clearTimeout(starting);
+    if (functions) functions.stop();
+    functions = null;
+    try { if (ENV.UNTANGLE_LEASE) fs.writeFileSync(`${ENV.UNTANGLE_LEASE}.done-${process.pid}`, ""); } catch { /* untangled attach doesn't wait for it then */ }
+    return true;
+  };
+  /** Starts recording with these settings (UNTANGLE_ROOT, UNTANGLE_RUNS...). Gives { files, functions } once the
+      functions loaded so far can be recorded; requests are recorded from the moment the inspector is closed again. */
+  const attach = async (env) => {
+    if (attached && ENV.UNTANGLE_LEASE && !fs.existsSync(ENV.UNTANGLE_LEASE)) detach(); // the last one has stopped: it was about to be seen
+    if (attached) return { already: true };
+    attached = true;
+    ENV = env;
+    ROOT = real(ENV.UNTANGLE_ROOT || process.cwd());
+    LINES = yes(ENV.UNTANGLE_LINES);
+    settings();
+    for (const [file, m] of Object.entries(Module._cache || {})) if (file.includes("node_modules")) driverHooks(file, m && m.exports);
+    let found = { files: 0, functions: 0 };
+    if (!yes(ENV.UNTANGLE_INSPECTOR_OPEN)) try {
+      const { live } = await import("./untangle-node-live.mjs");
+      functions = live({ als, Frame, short, errText, secretName, keepSource, placeOf, register: (file, fns, text) => Object.assign(handleOf(file, fns), { text }), limits: () => ({ calls: MAX_CALLS, lines: LINES }) });
+      // MongoDB clients connected already, and their connections, which each keep their own switch
+      const mongo = Object.entries(Module._cache || {}).filter(([f]) => /[\\/]node_modules[\\/]mongodb[\\/]/.test(f)).map(([, m]) => m.exports).filter(Boolean);
+      const alive = (name) => [...new Set(mongo.map((e) => e[name]).filter((C) => typeof C === "function"))].flatMap((C) => functions.instances(C.prototype));
+      if (mongoWatch) for (const c of alive("MongoClient")) mongoWatch(c);
+      if (mongoWatch) for (const c of alive("Connection")) c.monitorCommands = true;
+      found = await functions.arm();
+    } catch (e) { found.error = e.message; if (functions) functions.stop(); functions = null; }
+    // While another debugger is connected, each pause would stop the program for it: the inspector is closed first,
+    // unless the program had it open itself. untangled attach keeps its connection until then (see node-attach.mjs).
+    const start = () => {
+      delete globalThis.__untangle$attaching;
+      if (!attached) return;
+      if (!yes(ENV.UNTANGLE_INSPECTOR_OPEN)) require("./node-import.cjs").close();
+      recording = true;
+    };
+    starting = setTimeout(start, 50); // its answer has been sent by then
+    // untangled attach renews this file while it runs: once it's gone, or two minutes old, recording stops by itself
+    const file = ENV.UNTANGLE_LEASE;
+    if (file) {
+      let missed = 0;
+      lease = setInterval(() => {
+        let kept = false;
+        try { kept = Date.now() - fs.statSync(file).mtimeMs < 120000; } catch { missed = 9; }
+        missed = kept ? 0 : missed + 1;
+        if (missed > 3) detach();
+      }, 1000);
+      lease.unref();
+    }
+    return found;
+  };
+  Object.assign(globalThis.__untangle, { attach, detach });
 }

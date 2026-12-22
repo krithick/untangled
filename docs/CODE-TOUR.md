@@ -77,6 +77,8 @@ curl -X POST localhost:8800/checkout
 
 *Try it:* add a `console.log` of the result in `transform` and start the example again. Reading what your own code turned into explains the design faster than any text.
 
+That's for a program Untangle starts. For one that's already running, `untangled attach` can't rewrite anything, so [`live`](../bin/untangle-node-live.mjs) sets breakpoints whose *condition* does the reporting. The program never stops at them.
+
 ### 3. The gateway calls `orders`, and the trace travels along
 
 The recorder adds a header to the outgoing call: `traceparent: 00-<trace id>-<this call's id>-01`. It's the header OpenTelemetry uses. The call is noted in the recording as a **hop**, with the same id.

@@ -336,10 +336,10 @@ test("the recorder works as it's mounted into a container (beside its own acorn)
 import net from "node:net";
 const listening = (port) => new Promise((resolve) => { const s = net.connect(port, "127.0.0.1"); s.once("connect", () => { s.destroy(); resolve(true); }); s.once("error", () => resolve(false)); s.setTimeout(500, () => { s.destroy(); resolve(false); }); });
 
-test("a Node service's database calls are recorded: pg, ioredis, node:sqlite, MongoDB and mysql2 (those whose server is running)", { timeout: 90000 }, async (t) => {
+for (const attached of [false, true]) test(`a Node service's database calls are recorded${attached ? ", attached to while it runs" : ""}: pg, ioredis, node:sqlite, MongoDB and mysql2 (those whose server is running)`, { timeout: 90000 }, async (t) => {
   const runs = tmp("node-db-runs"), port = 20000 + Math.floor(Math.random() * 20000), dir = path.join(root, "test/node-db");
-  const srv = spawn(process.execPath, ["server.mjs"], { cwd: dir, env: { ...process.env, PORT: String(port), NODE_OPTIONS: `--import=${pathToFileURL(path.join(root, "bin/untangle-node.mjs")).href}`,
-    UNTANGLE_SERVICE: "db", UNTANGLE_ROOT: dir, UNTANGLE_RUNS: runs, UNTANGLE_COLLECTOR: "" } });
+  const srv = spawn(process.execPath, ["server.mjs"], { cwd: dir, env: { ...process.env, PORT: String(port), ...(attached ? {} : { NODE_OPTIONS: `--import=${pathToFileURL(path.join(root, "bin/untangle-node.mjs")).href}`,
+    UNTANGLE_SERVICE: "db", UNTANGLE_ROOT: dir, UNTANGLE_RUNS: runs, UNTANGLE_COLLECTOR: "" }) } });
   let log = "";
   srv.stdout.on("data", (d) => { log += d; }); srv.stderr.on("data", (d) => { log += d; });
   const ask = async (route) => {
@@ -355,6 +355,18 @@ test("a Node service's database calls are recorded: pg, ioredis, node:sqlite, Mo
   const caller = (doc, hop) => doc.calls.find((c) => c.id === hop.caller).qualname;
   try {
     for (let i = 0; i < 100 && !log.includes("ready"); i++) await new Promise((r) => setTimeout(r, 100));
+    const mongo = await listening(27017);
+    if (attached) { // the drivers loaded and used, one client connected and kept, before it's attached to
+      for (const [route, p] of [["/pg", 5432], ["/redis", 6379], ["/mysql", 3306], ["/kept", 27017]]) if (await listening(p)) await (await fetch(`http://127.0.0.1:${port}${route}`)).text();
+      const r = spawnSync(process.execPath, [path.join(root, "bin/node-attach.mjs"), String(srv.pid), JSON.stringify({ UNTANGLE_SERVICE: "db", UNTANGLE_RUNS: runs })], { encoding: "utf8" });
+      assert.equal(r.status, 0, r.stderr);
+      await new Promise((x) => setTimeout(x, 150));
+    }
+    await t.test("MongoDB, a client connected before", { skip: !mongo && "MongoDB isn't running here" }, async () => {
+      const { doc, hops } = await ask("/kept");
+      const count = hops.find((h) => h.statement.startsWith("aggregate others"));
+      assert.deepEqual([count.db, caller(doc, doc.hops[hops.indexOf(count)])], ["untangle_test (mongodb)", "keptMongo"]);
+    });
     await t.test("node:sqlite", async () => {
       const { body, hops } = await ask("/sqlite");
       assert.equal(body.rows, 2);

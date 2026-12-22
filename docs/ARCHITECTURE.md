@@ -45,6 +45,8 @@ bin/
   untangle.js The `untangled` command: argument parsing, then starts local.js (or check, trace, run)
   flowtrace.py Records a Python program's calls (and with --lines, every line and its variables) for `untangled run`, whole runs or one request at a time, or attached to a running program (standard library only)
   untangle-node.mjs Records a Node program's requests, calls out, database calls and its functions line by line (loaded with --import; needs acorn)
+  untangle-node-live.mjs The same for a program already running: its functions through V8's debugger
+  node-attach.mjs, node-import.cjs  `untangled attach` for Node: gets the recorder into the process
 public/
   index.html  Landing page                  js/landing.js
   signup / login / forgot / reset .html     js/auth.js   (one script, four forms)
@@ -328,6 +330,23 @@ Loaded before the program with `node --import <its file URL>` (`untangled up` pu
 - **Values.** `short(v)`: requests, responses, promises and other event emitters by what they are (`<IncomingMessage POST /checkout>`), other values with `util.inspect` (depth 2, 10 items) after values under secret-looking keys are replaced; secret-looking parameter names are `<hidden>`, as in flowtrace.py.
 - **Sending.** Each finished request goes to `UNTANGLE_COLLECTOR` (gzipped, with `UNTANGLE_TOKEN`), on the original `http.request`, so it's never recorded; when that fails, into `UNTANGLE_RUNS` as a file (and for 5 s after, straight there). On SIGINT/SIGTERM and at exit, what hasn't been sent yet is written to the folder.
 - **In `up` and Compose** (`looksNode` in server/up.js: node, npm, npx, yarn, pnpm, nodemon, ts-node, tsx, nest, next). `startServices` adds `--import=<file URL>` to the service's `NODE_OPTIONS` and the `UNTANGLE_*` settings. `planCompose` keeps a Node service's command and adds `NODE_OPTIONS` (after the service's own) and the settings to its environment, and mounts the recorder at `/untangled/untangle-node.mjs` and acorn at `/untangled/node_modules/acorn`, where the recorder's `import "acorn"` finds it. `detectServices` finds a folder's `npm start` (not a frontend's dev server: vite, react-scripts, webpack...) or a file that starts a server.
+
+### Attaching to a running Node program (`bin/node-attach.mjs`, `bin/untangle-node-live.mjs`)
+
+`untangled attach` (bin/untangle.js) finds out whether the process or container is Python or Node (`targets`: the process given and its descendants that are Node, without npm, yarn or nodemon when there's something under them) and for Node runs `node-attach.mjs` on this machine, or copies it with the recorder and acorn into the container (`/tmp/untangled`) and runs it there with `docker exec`, as the program's own user.
+
+- **Getting in** (`attachTo`). SIGUSR1 (on Windows `process._debugProcess`) makes Node open its inspector; `Runtime.evaluate` loads the recorder through `node-import.cjs`, with the settings in `globalThis.__untangle$attach` rather than the environment, and calls `__untangle.attach(settings)`. The recorder closes the inspector 50 ms later. Four things to know before changing this:
+  - A process without a handler for SIGUSR1 dies of it. `whyNot` reads `SigCgt` in `/proc/<pid>/status`. `inspector.close()` takes Node's own handler away, so `close` in `node-import.cjs` puts one in its place that opens the inspector.
+  - Node (20 to 26) can crash when a client closes its connection while the program calls `inspector.close()`. So the client never hangs up first (`c.closed`), answers the close frame (else `inspector.close()` blocks the program), and only one attach runs at a time on a machine (`turn`, a lock file).
+  - While any other debugger is connected, a pause stops the program. A program started with `--inspect` is recorded without its functions.
+  - Nothing is signalled to stop. The recorder looks once a second for the file in `UNTANGLE_LEASE`, which `untangled attach` renews and removes on Ctrl+C; it detaches when the file is gone, or two minutes old, and then writes `<lease>.done-<pid>`.
+- **Functions that are loaded already** can't be rewritten: V8's live edit is gone since Node 26. `live()` uses V8's debugger from inside the program instead, in a session of `node:inspector` on its own thread. `plan` turns a file into breakpoints whose conditions are the reports: `__untangle$live.B(file, function, [args])` where a function starts, `.S(file, function, line, {variables}[, this])` before a statement, `.X` in a catch, `.R(…, value)` at a return of a plain value. The conditions are false, so V8 only evaluates them. A return with anything else has `.P`, which is true: the `Debugger.paused` event that follows has the value, and on the program's own thread it doesn't stop it.
+- **Which call is which.** Each running call is an entry in the request's AsyncLocalStorage, set with `enterWith` from the condition where it starts. A report finds its call by its function in the chain of entries (`find`), a new call its caller with the stack (`ownStack`), and `settle` ends the calls an error left.
+- **Errors** come from `Debugger.setPauseOnExceptions`. V8 says nothing of an error on a line whose breakpoint's condition was false, so a `throw`, a line's first run and a line where an error went by unseen before answer true. V8 before 13 evaluates a condition a second time as its line throws (`TWICE`), which `S` recognises.
+- **V8's compilers.** Sparkplug's machine code misses breakpoints set after it was made, so Sparkplug is off while attached and what it made is dropped with one collection. `Debugger.getPossibleBreakpoints` is asked for every file as soon as the debugger is enabled, with an end position: later, or without one, V8 from 13 on may answer that there are none.
+- **Cost** decides the rest: about 0.1 ms a condition, 1 ms and up a pause, more with thousands of breakpoints. So a function gets only its first breakpoint at the start and the others when it first runs (`equip`), a line loses its own after `HOT` times in a request, and `setBreakpointsActive` is on only while a request runs.
+
+Tests: `test/node-attach.test.js` records `test/attach/node` under `untangled up`'s recorder and by attaching, and compares every call, value, error and step. Run it with each Node version when changing any of this: `<node> --test test/node-attach.test.js`.
 
 ### `untangled up` and the Recorded page
 

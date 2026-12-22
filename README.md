@@ -14,7 +14,7 @@ Untangle turns Mermaid diagrams into something you can move, edit, walk through 
 - **Try without an account:** `/demo`; work stays in that browser.
 - **Accessible to keyboard and screen-reader users:** focus the canvas and use the arrow keys to move between boxes (participants and messages in a sequence diagram). Each one is described in plain language: "Pay?, decision. Comes from Cart. Leads to Charge card (Yes)". The **Text** tab gives the whole diagram as text, and one click writes a description into the file (Mermaid's `accTitle` and `accDescr`), so the diagram can be read on GitHub too.
 - **Step through your own code like a debugger:** `untangled debug app.py` (or `-m pytest`) runs a Python program, records every line it ran with the local variables at each, and opens a debugger page: step over, into and out, step back, breakpoints, the call stack and the variables, and follow a request from one service into the next. `untangled run app.py` also gives a sequence diagram of which function called which.
-- **Attach to a program that's already running:** `untangled attach <pid>` (or `--container api` for Docker Compose) starts recording a running Python 3.14 process without restarting it, and stops again on Ctrl+C.
+- **Attach to a program that's already running:** `untangled attach <pid>` (or `--container api` for Docker Compose) starts recording a running Node program, or a Python 3.14 one, without restarting it, and stops again on Ctrl+C.
 - **See the code flow of any request or method, across all your services:** run `untangled up` in the folder that holds your services (or your `docker-compose.yml`), Python or Node. It starts them all under the recorder, in their containers with Docker Compose, and opens a live page listing every request they handle and every method that ran. Search, then open a request's whole flow, or one call of a method and everything under it, and step through it with the code beside each step.
 - **Follow one API hit through your microservices:** run each Python service (FastAPI, Flask, Django, gRPC servers, Kafka consumers and others) with `untangled run --requests`, hit your API, and `untangled runs` gives one diagram per request. It starts at the client, goes through the first service's code, across each HTTP or gRPC call into the next service's code, and back, with the code line at every step. Each service is a coloured band of its own (the same colour in every diagram, picked from its name), with databases and Redis, Kafka topics, Celery, RQ, Dramatiq and arq queues, RabbitMQ, SQS, NATS (and JetStream), Redis Streams, Google Pub/Sub and Azure Service Bus, APScheduler jobs, and outside APIs in bands of their own; a call that failed is drawn on a red background where the error started.
 - **Diagrams from real traces:** upload a recorded trace (OpenTelemetry, Jaeger or Zipkin JSON) and get a sequence diagram of what actually happened: every call between services, databases and queues, in order, with replies, timings, failures, loops and parallel calls. Then step through it with Walkthrough.
@@ -110,14 +110,27 @@ npx github:krithick/untangled attach 4242
 npx github:krithick/untangled attach --container api
 ```
 
-This starts recording a Python process that's already running (a server, a worker), without restarting it, and opens the Recorded page, where each request it handles from then on shows up with its Debug link. Press Ctrl+C to stop: the program keeps running, without the recorder. `--container` takes a Docker container or a Docker Compose service name; the recordings are copied out of the container if the folder isn't mounted. They're kept in the project's store, as with `untangled up` (below); `--runs folder` also keeps each as a file there. Worker processes started by the same program (gunicorn, Celery's pool, uvicorn `--workers`) are attached too; `--no-children` attaches to the one process only.
+This starts recording a Node or Python program that's already running, without restarting it, and opens the Recorded page, where each request it handles from then on shows up with its Debug link. Press Ctrl+C to stop: the program keeps running, without the recorder.
 
-It needs:
+- **Which process:** the program's process id. For Node, the id of the `npm start` or shell that started it does too.
+- **Containers:** `--container` takes a Docker container or a Docker Compose service name. The recordings are copied out of the container if the folder isn't mounted.
+- **Worker processes** started by the same program (Node's `cluster`, gunicorn, Celery's pool, uvicorn `--workers`) are attached too; `--no-children` attaches to the one process only.
+- **Where they're kept:** in the project's store, as with `untangled up` (below); `--runs folder` also keeps each as a file there.
 
-- **Python 3.14 or newer in the program**, which added a supported way to run code in another Python process (`sys.remote_exec`). Older programs have to be started with `untangled run` or `untangled up` instead, and so does uWSGI, which `sys.remote_exec` can't attach to.
+Only calls that start after it attaches are recorded: a function that was already running (a request in progress, or a long `while True` loop) is skipped until it calls something new.
+
+**Node** (18.19 or newer) needs nothing else than being the same user as the program, or `sudo`.
+
+- **What's recorded** is what `untangled up` records: each request, its calls out and database calls (also of clients that connected before), and your functions line by line, those loaded long before included.
+- **How:** Untangle opens the program's inspector on `127.0.0.1:9229` for a moment, loads the recorder through it and closes it again. Nothing in the program is rewritten: the recorder uses the debugger's breakpoints from inside, and stopping removes them. Node writes "Debugger listening on..." to the program's log as this happens.
+- **It makes the program slower while a request runs:** about 0.1 ms for each line of yours, and 1 to 2 ms for a return whose value has to be fetched. A request recorded this way stops at 1,000 calls or 5,000 lines, and a line that comes up over and over is left out after 150 times. `--no-lines` records calls only. In between requests, and once you stop, there's next to nothing.
+- **If the inspector is open already** (`--inspect`, a debugger), requests, calls out and database calls are recorded, not your functions: Untangle's breakpoints would stop the program in your debugger.
+- **Not seen:** what the inner function of `a => b => a + b` returned (it's shown as such), and generator functions.
+
+**Python** needs:
+
+- **Python 3.14 or newer in the program**, which added a supported way to run code in another Python process (`sys.remote_exec`). Older programs have to be started with `untangled run` or `untangled up` instead, and so does uWSGI, which `sys.remote_exec` can't attach to. gRPC servers and channels created before you attached aren't linked to other services; HTTP, Celery and Kafka are.
 - **Permission to look into the process:** the same user as the program, or `sudo`. On Linux distributions that restrict `ptrace` (Ubuntu's default `kernel.yama.ptrace_scope=1`), use `sudo`, or set it to 0 with `sudo sysctl -w kernel.yama.ptrace_scope=0`. `untangled attach --container` runs the attach inside the container as the program's own user; if the host restricts `ptrace`, it runs that one command as the container's root with `docker exec --privileged`, so the container doesn't need other settings or a restart. On macOS, run it with `sudo`. On Windows, the same user account is enough (an administrator terminal for another user's program); a virtualenv's `python.exe` there is a launcher that runs the real interpreter as a child, and giving the launcher's process id attaches to that interpreter, with its worker processes.
-
-Only calls that start after it attaches are recorded: a function that was already running when you attached (a request in progress, or a long `while True` loop) is skipped until it calls something new. gRPC servers and channels created before you attached aren't linked to other services; HTTP, Celery and Kafka are.
 
 ### See any request or method, across all your services (`untangled up`)
 

@@ -44,6 +44,13 @@ function withSqlite() {
   return { rows: rows.length };
 }
 
+let kept = null; // connected once and kept, as a server does: before anything attaches to it
+async function keptMongo() {
+  const { MongoClient } = await import("mongodb");
+  kept ||= await new MongoClient(MONGO, { serverSelectionTimeoutMS: 3000 }).connect();
+  const n = await kept.db("untangle_test").collection("others").countDocuments({ none: 1 });
+  return { n };
+}
 async function withMongo() {
   const { MongoClient } = await import("mongodb");
   const client = new MongoClient(MONGO, { serverSelectionTimeoutMS: 3000 });
@@ -67,7 +74,7 @@ async function withMysql() {
   return { sum: Number(rows[0].sum), name: again[0].name };
 }
 
-const routes = { "/pg": withPg, "/redis": withRedis, "/sqlite": withSqlite, "/mongo": withMongo, "/mysql": withMysql };
+const routes = { "/pg": withPg, "/redis": withRedis, "/sqlite": withSqlite, "/mongo": withMongo, "/kept": keptMongo, "/mysql": withMysql };
 http.createServer(async (req, res) => {
   const route = routes[req.url];
   let status = 200, body;
