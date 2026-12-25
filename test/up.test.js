@@ -349,7 +349,7 @@ http.createServer(async (req, res) => {
     let hit;
     await until(async () => { hit = (await page()).hits.find((h) => h.title === "POST /buy?item=mug&qty=5"); return hit && hit.recordings === 4; }, "not every container's recording arrived", 40);
     assert.deepEqual((await page()).services.map((s) => [s.name, s.recorded]).sort(), [["api", true], ["gateway", true], ["redis", false], ["worker", true]]);
-    assert.deepEqual([hit.services, hit.errors], [["gateway", "api", "worker"], 2]);
+    assert.deepEqual([hit.services, hit.errors], [["gateway", "api", "worker"], 1], "one error, though it went up through two functions");
     assert.doesNotMatch(log, /couldn't send a recording/, "sent to Untangle, not left in the fallback folder");
     assert.ok(!fs.existsSync(path.join(dir, "untangled-runs")), "nothing written into the project");
     const dbg = await (await fetch(`http://localhost:${port + 1000}/api/debug?trace=${hit.trace}`)).json();
