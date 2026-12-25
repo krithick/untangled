@@ -21,7 +21,7 @@
      M.nodes[]    { id, key, text, shape, x, y, w, h, note, g, attrs[], members[], desc, stereo, generic }
                     id     internal, unique per page load ("n12"); never saved
                     key    the Mermaid identifier (table name, node id, participant alias)
-                    shape  flow:  rect | round | stadium | diamond | circle | sub | group
+                    shape  flow:  rect | round | stadium | diamond | circle | sub | cyl | group
                            state: state | start | end | choice | fork | join | group
                            class: class | group          seq: participant | actor
                     g      id of the group node it sits in (subgraph, composite state, namespace)
@@ -75,8 +75,8 @@ const RIGHT={"o|":"zeroOne","||":"one","o{":"zeroMany","|{":"oneMany"};
 const inv=o=>Object.fromEntries(Object.entries(o).map(([k,v])=>[v,k]));
 const LEFT_OUT=inv(LEFT),RIGHT_OUT=inv(RIGHT);
 const KIND_LABEL={one:"Exactly one",zeroOne:"Zero or one",oneMany:"One or more",zeroMany:"Zero or more"};
-const SHAPES={rect:"Rectangle",round:"Rounded",stadium:"Pill (start/end)",diamond:"Diamond (decision)",circle:"Circle",sub:"Subroutine"};
-const WRAP={rect:["[","]"],round:["(",")"],stadium:["([","])"],diamond:["{","}"],circle:["((","))"],sub:["[[","]]"]};
+const SHAPES={rect:"Rectangle",round:"Rounded",stadium:"Pill (start/end)",diamond:"Diamond (decision)",circle:"Circle",sub:"Subroutine",cyl:"Cylinder (database)"};
+const WRAP={rect:["[","]"],round:["(",")"],stadium:["([","])"],diamond:["{","}"],circle:["((","))"],sub:["[[","]]"],cyl:["[(",")]"]};
 const OPS={solid:["-->","---"],thick:["==>","==="],dotted:["-.->","-.-"]};
 const HEAD=32,ROW=22,PADX=12,LH=17;
 const $=id=>document.getElementById(id);
@@ -120,7 +120,7 @@ const SVG_CSS=`
 .fn-shape{fill:var(--panel);stroke:var(--svc,var(--node-line));stroke-width:1.4}
 .fn-shape.diamond{fill:var(--head)}
 .fn-shape.stadium,.fn-shape.circle{fill:var(--accent-soft);stroke:var(--accent)}
-.fn-sub{stroke:var(--node-line);stroke-width:1.2}
+.fn-sub{fill:none;stroke:var(--node-line);stroke-width:1.2}
 .fn-text{font:500 13px ${SYS};fill:var(--ink);pointer-events:none}
 .note-dot{fill:var(--accent);pointer-events:none}
 .edge-hit{fill:none;stroke:rgba(0,0,0,0);stroke-width:16}
@@ -260,17 +260,17 @@ function parseER(src){
   });
   return {kind:"er",dir:"TD",nodes:[...nodes.values()],edges,meta,errors};
 }
-const NODE_RE=/^\s*([A-Za-z0-9_]+)(?:\s*(\[\[([^\]]*)\]\]|\(\[([^\]]*)\]\)|\(\(([^)]*)\)\)|\[([^\]]*)\]|\(([^)]*)\)|\{([^}]*)\}))?/;
+const NODE_RE=/^\s*([A-Za-z0-9_]+)(?:\s*(\[\[([^\]]*)\]\]|\(\[([^\]]*)\]\)|\(\(([^)]*)\)\)|\[\(([^\]]*?)\)\]|\[([^\]]*)\]|\(([^)]*)\)|\{([^}]*)\}))?/;
 const LINK_RE=/^\s*(-->|---|==>|===|-\.->|-\.-)\s*(?:\|([^|]*)\|)?/;
 const LINK_T_RE=/^\s*(--|==|-\.)\s+(.+?)\s+(-->|---|==>|===|\.->|\.-)/;
 const cleanText=s=>{s=s.trim();if(/^".*"$/.test(s))s=s.slice(1,-1);return s.replace(/#quot;/g,'"')};
-/* flowchart / graph text → nodes and edges. Handles chains (a --> b --> c), six node shapes, three line
+/* flowchart / graph text → nodes and edges. Handles chains (a --> b --> c), seven node shapes, three line
    styles, edge labels and subgraphs (as group nodes). Styling lines (classDef, style, click) are skipped. */
 function parseFlow(src){
   const nodes=new Map(),edges=[],errors=[],meta={layout:{},bends:[],notes:{}};let dir="TD";const gstack=[];
   const def=m=>{const k=m[1];if(!nodes.has(k))nodes.set(k,{key:k,text:k,shape:"rect"});const n=nodes.get(k);
     if(gstack.length&&!n.g&&k!==gstack[gstack.length-1])n.g=gstack[gstack.length-1];
-    if(m[2]){const g=[3,4,5,6,7,8].find(i=>m[i]!==undefined);n.shape={3:"sub",4:"stadium",5:"circle",6:"rect",7:"round",8:"diamond"}[g];n.text=cleanText(m[g])||k}
+    if(m[2]){const g=[3,4,5,6,7,8,9].find(i=>m[i]!==undefined);n.shape={3:"sub",4:"stadium",5:"circle",6:"cyl",7:"rect",8:"round",9:"diamond"}[g];n.text=cleanText(m[g])||k}
     return k};
   src.split(/\r?\n/).forEach((raw,i)=>{
     let t=raw.trim().replace(/;\s*$/,"");if(!t)return;
@@ -607,7 +607,7 @@ function measure(n){
   if(n.shape==="diamond"){n.w=Math.max(120,t*1.45+48);n.h=Math.max(70,th*1.5+40)}
   else if(n.shape==="circle"){const d=Math.max(76,Math.max(t,th)+34);n.w=n.h=d}
   else if(n.shape==="stadium"){n.w=Math.max(110,t+48);n.h=Math.max(42,th+22)}
-  else{n.w=Math.max(100,t+(n.shape==="sub"?48:32));n.h=Math.max(42,th+22)}
+  else{n.w=Math.max(100,t+(n.shape==="sub"?48:32));n.h=Math.max(42,th+22)+(n.shape==="cyl"?14:0)}
   n.w=Math.ceil(n.w);n.h=Math.ceil(n.h);
 }
 const ctr=n=>({x:n.x+n.w/2,y:n.y+n.h/2});
@@ -819,8 +819,9 @@ function renderInner(plain){
       const w=n.w,h=n.h;let shape;
       if(n.shape==="diamond")shape=`<path class="fn-shape diamond" data-hit="node:${n.id}" d="M${w/2} 0L${w} ${h/2}L${w/2} ${h}L0 ${h/2}Z"/>`;
       else if(n.shape==="circle")shape=`<circle class="fn-shape circle" data-hit="node:${n.id}" cx="${w/2}" cy="${h/2}" r="${w/2}"/>`;
+      else if(n.shape==="cyl")shape=`<path class="fn-shape cyl" data-hit="node:${n.id}" d="M0 7A${w/2} 7 0 0 1 ${w} 7V${h-7}A${w/2} 7 0 0 1 0 ${h-7}Z"/><path class="fn-sub" d="M0 7A${w/2} 7 0 0 0 ${w} 7"/>`;
       else{const rx=n.shape==="stadium"?h/2:n.shape==="round"?14:5;shape=`<rect class="fn-shape ${n.shape}" data-hit="node:${n.id}" width="${w}" height="${h}" rx="${rx}"/>`+(n.shape==="sub"?`<path class="fn-sub" d="M9 0V${h}M${w-9} 0V${h}"/>`:"")}
-      const y0=h/2-(n.lines.length*LH)/2+12.5;
+      const y0=h/2-(n.lines.length*LH)/2+12.5+(n.shape==="cyl"?5:0);
       const txt=n.lines.map((l,i)=>T("fn-text",w/2,y0+i*LH,l,"node","middle")).join("");
       out+=`<g class="${cls}" transform="translate(${n.x},${n.y})">${shape}${txt}${noteDot}</g>`;
     }

@@ -64,7 +64,7 @@ curl -X POST localhost:8800/checkout
 `bin/untangle.js` reads the command line. For `up` it opens the store, starts the page's server, then starts your services and tells each one where to send its recordings.
 
 - [`detectServices`](../server/up.js) finds the services when there's no `untangled.json`.
-- [`startServices`](../server/up.js) starts each one: Python through `flowtrace.py`, Node with `NODE_OPTIONS=--import=…/untangle-node.mjs`.
+- [`startServices`](../server/up.js) starts each one: Python through `flowtrace.py`, Node with `NODE_OPTIONS=--require …/untangle-node.cjs`.
 - [`planCompose`](../server/compose.js) does the same for Docker Compose, by writing an override file that wraps the commands.
 
 *Try it:* `node ../../bin/untangle.js up --dry-run` prints the plan and stops.

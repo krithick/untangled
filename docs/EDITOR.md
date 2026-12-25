@@ -61,7 +61,7 @@ Every node has `id`, `key`, `text`, `shape`, `x`, `y`, `note` and `g`.
 
 | Kind | `shape` values | Extra fields |
 | --- | --- | --- |
-| flowchart | `rect` `round` `stadium` `diamond` `circle` `sub` `group` | |
+| flowchart | `rect` `round` `stadium` `diamond` `circle` `sub` `cyl` `group` | |
 | state | `state` `start` `end` `choice` `fork` `join` `group` | `desc` (text under the name) |
 | ER | (unused) | `attrs: [{type, name, keys: ["PK","FK","UK"], comment}]` |
 | class | `class` `group` | `members: ["+String id", "+save() bool"]`, `stereo`, `generic` |

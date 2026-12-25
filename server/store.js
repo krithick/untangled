@@ -28,6 +28,7 @@ const POLLED = new Set(["GET", "HEAD", "OPTIONS"]);
 /** What makes a request the repeat of another (repeatKey), from the summary of its first recording, or null. */
 export function repeatKey(s) {
   const r = s && s.request;
+  if (r && r.method === "JOB") return s.nErrors ? null : `${s.service || "service"}|JOB|${r.path}|`; // a scheduled job, every few seconds
   if (!r || !POLLED.has(String(r.method || "").toUpperCase())) return null;
   return `${s.service || "service"}|${String(r.method).toUpperCase()}|${r.path || "/"}|${r.status ?? ""}`;
 }

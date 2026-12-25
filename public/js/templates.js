@@ -20,7 +20,7 @@ window.UNTANGLE_TEMPLATES=[
     card --> ok
     ok -->|No| retry[Show error]
     retry -.-> pay
-    ok -->|Yes| placed[Order placed]
+    ok -->|Yes| placed[(Order saved)]
     cod --> placed
     placed --> accept{Restaurant accepts?}
     accept -->|No| refund[Cancel and refund]

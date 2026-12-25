@@ -361,8 +361,37 @@ function stitchTrace(group, opts) {
   const name = (k, n, actor) => { if (!names.has(k)) names.set(k, { name: n, actor }); return k; };
   const services = new Set(group.map((d) => d.service || "service"));
 
+  // A module is called by its last name, "orders: services"; when that says little (Django's views) or another module here
+  // ends the same, by its last two: "library: books.views"
+  const lastNames = new Map();
+  for (const d of group) for (const c of d.calls || []) if (c && !c.cls && c.module) { const k = `${d.service}|${String(c.module).split(".").pop()}`; if (!lastNames.has(k)) lastNames.set(k, new Set()); lastNames.get(k).add(c.module); }
+  const moduleName = (svc, m) => { const p = String(m).split("."), last = p[p.length - 1]; return p.length > 1 && (/^(views|__init__|index)$/.test(last) || (lastNames.get(`${svc}|${last}`) || new Set()).size > 1) ? p.slice(-2).join(".").replace(/\.__init__$/, "") : last; };
   const nodesOf = (d, entry, peer) => walker(d, peer).under(null, entry);
   const sigOf = (n, own) => (opts.fold ? `${n.from}>${n.to}:${n.label}:${n.quiet ? "" : n.reply}(${n.kids.map((k) => k.sig).join(",")})` : own); // untangled docs: the same calls out are one, too
+  /* A task or message is worked on by itself: whoever sent it goes on. What came of it is drawn where it was sent only
+     when it was over before its sender was (which may have waited for it); else after its sender, in the order things
+     happened: "reply 202", then "run send_receipt". late: recording → what's still to be drawn once it's over.
+     opts.later: tasks and topics known to outlive their sender ("celery|send_receipt"), whichever way it went this time. */
+  const late = new Map(), overAt = (d) => (d.startedAt != null && (d.took ?? d.duration) != null ? d.startedAt + (d.took ?? d.duration) : null);
+  const outlives = (c, d) => { const a = overAt(c), b = overAt(d); return (a != null && b != null && a > b) || !!(opts.later && c.messaging && opts.later.has(workKey(c.messaging))); };
+  const putOff = (d, list) => { if (!late.has(d)) late.set(d, []); late.get(d).push(...list); };
+  /** What came after recording c, once c is drawn in d: put off further when it outlives d too, else drawn here. */
+  const afterwards = (c, d) => {
+    const list = late.get(c) || [];
+    if (!list.length) return [];
+    late.delete(c);
+    const [stay, go] = [list.filter((x) => !d || !outlives(x.c, d)), list.filter((x) => d && outlives(x.c, d))];
+    if (go.length) putOff(d, go);
+    if (!opts.fold) stay.sort((a, b) => (a.c.startedAt || 0) - (b.c.startedAt || 0)); // untangled docs: as they were sent, which is the same every time
+    return stay.map((x) => x.n);
+  };
+  /** What a message sent by d led to (n: c's run), and what that led to in turn. */
+  const received = (d, c, n) => {
+    if (!outlives(c, d)) return [n, ...afterwards(c, d)];
+    putOff(d, [{ c, n }, ...(late.get(c) || [])]);
+    late.delete(c);
+    return [];
+  };
   const wsTarget = (h) => (h.kind === "ws" ? (reached.get(h.span) || []).find((x) => x.request && x.request.method === "WS") : null);
   /* For one recording: under(callId, from) is the list of messages made by that call (null: the request's
      top level), node(call, from) the message for one call, keyOf(call) the participant it runs in. */
@@ -371,7 +400,7 @@ function stitchTrace(group, opts) {
     const hopsBy = new Map();
     for (const h of d.hops || []) { const k = h.caller ?? null; if (!hopsBy.has(k)) hopsBy.set(k, []); hopsBy.get(k).push(h); }
     const keyOf = (c) => (c.name === "<script>" ? entry : name(`${svc}|${c.cls ? c.module + "." + c.cls : c.module}`,
-      `${svc}: ${c.cls || (c.module === "__main__" ? scriptName(d) : String(c.module).split(".").pop())}`));
+      `${svc}: ${c.cls || (c.module === "__main__" ? scriptName(d) : moduleName(d.service, c.module))}`));
     const fix = (c) => ({ ...c, file: rel(d, c.file), callFile: rel(d, c.callFile) });
     /* WebSocket messages, each under the innermost call running when it came or went (the handler awaiting receive
        or send): those of the connection this recording served, with whoever connected (peer: the client, or the
@@ -393,7 +422,7 @@ function stitchTrace(group, opts) {
       ...(evBy.get(id) || []).map((e) => ({ t: e.t, n: e.make(from) })),
       ...(kids.get(id) || []).map((c) => ({ t: c.start, n: c.name === "<script>" ? null : node(c, from) })),
       ...(id === null ? (kids.get(null) || []).filter((c) => c.name === "<script>").flatMap((c) => (kids.get(c.id) || []).map((k) => ({ t: k.start, n: node(k, from) }))) : []),
-      ...(hopsBy.get(id) || []).flatMap((h) => (h.outbox ? outboxNodes(d, h, from) : [hopNode(d, h, from)]).map((n) => ({ t: h.at, n }))),
+      ...(hopsBy.get(id) || []).flatMap((h) => (h.outbox ? outboxNodes(d, h, from) : hopNodes(d, h, from)).map((n) => ({ t: h.at, n }))),
     ].filter((x) => x.n).sort((a, b) => a.t - b.t).map((x) => x.n);
     const node = (c, from) => { const to = keyOf(c); return callNode(fix(c), from, to, under(c.id, to)); };
     return { under, node, keyOf, calls };
@@ -431,7 +460,11 @@ function stitchTrace(group, opts) {
   function outboxNodes(d, h, from) {
     const to = name(`outbox|${h.db}|${h.outbox.table}`, outboxName(h));
     const publishedAt = d.startedAt != null && h.at != null ? d.startedAt + h.at : null;
-    return eventNodes(h, from, to, whereAt(rel(d, h.callFile), h.callLine, h.callCode), (e) => (reached.get(e.span) || []).map((c) => consumeNode(c, to, publishedAt)));
+    return eventNodes(h, from, to, whereAt(rel(d, h.callFile), h.callLine, h.callCode), (e) => (reached.get(e.span) || []).flatMap((c) => received(d, c, consumeNode(c, to, publishedAt))));
+  }
+  function hopNodes(d, h, from) {
+    const n = hopNode(d, h, from), target = !hopSystem(h) && h.kind !== "sql" && h.kind !== "redis" && (reached.get(h.span) || [])[0];
+    return target ? [n, ...afterwards(target, d)] : [n];
   }
   function hopNode(d, h, from) {
     if (h.kind === "sql" || h.kind === "redis") { const [k, v] = storeOf(h); return (h.kind === "redis" ? redisNode : sqlNode)(h, from, name(k, v), whereAt(rel(d, h.callFile), h.callLine, h.callCode)); }
@@ -442,7 +475,7 @@ function stitchTrace(group, opts) {
       const n = { from, to, arrow: "-)", quiet: true, error: false, retAt: null,
         label: task ? `${sys === "pool" ? "submit" : "send task"} ${taskName(h.task)}` : `publish${h.key != null ? ` ${KEY_WORD[sys] || "key="}${h.key}` : ""}${h.count > 1 ? ` ${h.count} messages` : ""}`,
         callAt: whereAt(rel(d, h.callFile), h.callLine, h.callCode),
-        kids: (reached.get(h.span) || []).map((c) => consumeNode(c, to, publishedAt, h.topic)) };
+        kids: (reached.get(h.span) || []).flatMap((c) => received(d, c, consumeNode(c, to, publishedAt, h.topic))) };
       if (!task && (h.payload || h.headers)) n.sql = messageDetail(h, "sent", sys);
       if (task && h.args) n.sql = taskDetail(h, "sent", sys);
       n.sig = sigOf(n, `hop:${h.span}`);
@@ -472,8 +505,12 @@ function stitchTrace(group, opts) {
     const caller = focusCall.parent != null ? w.calls.find((c) => c.id === focusCall.parent) : null;
     const from = caller ? w.keyOf(caller) : entry;
     first.push(from);
-    top.push(w.node(focusCall, from));
+    top.push(w.node(focusCall, from), ...afterwards(focus));
   } else for (const r of roots) {
+    root1(r);
+    top.push(...afterwards(r));
+  }
+  function root1(r) {
     if (r.messaging && (TASK_SYSTEMS[r.messaging.system] || MESSAGE_SYSTEMS[r.messaging.system])) { // its sender wasn't recorded
       const from = placeOf(r.messaging.system, r.messaging);
       first.push(from);
@@ -527,6 +564,9 @@ function stitchTrace(group, opts) {
   return { source: res.source, slug, startedAt: root.startedAt || 0,
     stats: { kind: "code", services: services.size, recordings: group.length, calls, shown: res.shown, participants: res.participants, errors: res.errors, truncated: res.truncated } };
 }
+
+/** Names a task or topic, for opts.later. */
+export const workKey = (m) => `${m.system}|${m.task || m.topic}`;
 
 /* A WebSocket connection: "WebSocket /ws/lobby", answered with how it closed, how many messages and how long it lasted.
    Its messages (the first MAX_WS_DRAWN) are async messages between the client and the service, among the code they ran. */
@@ -606,6 +646,8 @@ function gqlRequest(body, path) {
   try { variables = p.get("variables") ? JSON.parse(p.get("variables")) : null; } catch { variables = null; }
   return { query, operationName: p.get("operationName") || undefined, variables };
 }
+/** The GraphQL operation a request posts ("Cart", "query { rooms }"), or null: every one goes to the same address. */
+export const gqlPosted = (body) => { const v = body ? gqlRequest(body, "") : null; return v && /\{/.test(v.query) ? gqlOperation(v) : null; };
 const gqlVars = (p) => (p && p.variables && typeof p.variables === "object" ? Object.entries(p.variables).map(([k, x]) => `${k}: ${JSON.stringify(x)}`).join(", ") : "");
 export function gqlSse(body, events, path) {
   const p = gqlRequest(body, path);
@@ -740,15 +782,30 @@ export function hitTitle(d) {
   if (d.request.method === "WS") return `${gqlLabels(d.request.messages, d.request.protocol) ? "GraphQL over WebSocket" : "WebSocket"} ${d.request.path}`;
   const gs = gqlSse(d.request.requestBody, d.request.events, d.request.path);
   if (gs) return gqlSseLabel(d.request.path, gs, d.request.multipart);
+  const op = d.request.method === "POST" && gqlPosted(d.request.requestBody);
+  if (op) return `POST ${String(d.request.path || "").split("?")[0]}: ${op}`;
   return d.request.method === "GRPC" ? `gRPC ${String(d.request.path || "").replace(/^\//, "")}` : `${d.request.method} ${d.request.path}`;
 }
 
 /* A short summary of each API hit (trace) without drawing it, for lists: newest first.
    [{ trace, title, startedAt, duration, services, recordings, calls, errors }]
    Takes whole recordings, or the summaries the recordings store keeps of them (recordingSummary). */
+/* A call that was cancelled didn't fail: the client went away from a stream, or asyncio stopped a task. */
+const CANCELLED = /^(asyncio\.|exceptions\.|concurrent\.futures\.)*(CancelledError|GeneratorExit)\b/;
+/* Errors raised in these calls: one that goes up through several of them is one. */
+const raisedIn = (calls) => { const under = new Set(calls.filter((c) => c.error && c.parent != null).map((c) => `${c.parent}|${c.error}`)); return calls.filter((c) => c.error && !CANCELLED.test(c.error) && !under.has(`${c.id}|${c.error}`)).length; };
 const failedHop = (h) => !!h.error || (h.kind === "grpc" ? !!h.status && h.status !== "OK" : h.status >= 500);
 const callCount = (d) => (d.summary ? d.nCalls : (d.calls || []).length);
-const errorCount = (d) => (d.summary ? d.nErrors : (d.calls || []).filter((c) => c.error).length + (d.hops || []).filter(failedHop).length);
+const errorCount = (d) => (d.summary ? d.nErrors : raisedIn(d.calls || []) + (d.hops || []).filter(failedHop).length);
+/* The services in the order a request reached them: from the first one, along its calls (their clocks may differ a little). */
+function serviceOrder(roots, group) {
+  const bySpan = new Map(), out = new Set(), seen = new Set(), at = (d) => d.startedAt || 0;
+  for (const d of group) if (d.parentSpan) { if (!bySpan.has(d.parentSpan)) bySpan.set(d.parentSpan, []); bySpan.get(d.parentSpan).push(d); }
+  const go = (d) => { if (seen.has(d)) return; seen.add(d); out.add(d.service || "service"); for (const h of d.hops || []) for (const c of hopSpans(h).flatMap((s) => bySpan.get(s) || [])) go(c); };
+  roots.forEach(go);
+  [...group].sort((a, b) => at(a) - at(b)).forEach(go);
+  return [...out];
+}
 export function summarizeRecordings(input) {
   const docs = linkOutbox((Array.isArray(input) ? input : [input]).filter((d) => d && d.format === "untangle-code-trace" && d.trace));
   const groups = new Map();
@@ -760,7 +817,8 @@ export function summarizeRecordings(input) {
     const root = roots[0] || group[0];
     const end = Math.max(...group.map((d) => (d.startedAt || 0) + (d.duration || 0)));
     out.push({ trace, title: root.summary ? root.title : hitTitle(root), startedAt: root.startedAt || 0, duration: Math.max(0, end - (root.startedAt || 0)),
-      services: [...new Set([...group].sort((a, b) => (a.startedAt || 0) - (b.startedAt || 0)).map((d) => d.service || "service"))], recordings: group.length,
+      services: serviceOrder(roots.length ? roots : [root], group), recordings: group.length,
+      ...(root.request && root.request.status != null ? { status: root.request.status } : {}),
       calls: group.reduce((t, d) => t + callCount(d), 0), errors: group.reduce((t, d) => t + errorCount(d), 0) });
   }
   return out.sort((a, b) => b.startedAt - a.startedAt);
@@ -791,7 +849,7 @@ export function recordingSummary(d) {
     service: d.service || "service", root: d.root || null, startedAt: d.startedAt || 0, duration: d.duration || 0,
     title: hitTitle(d), nCalls: callCount(d), nErrors: errorCount(d), hops,
     messaging: m ? { system: m.system, topic: m.topic, messageId: m.messageId, eventId: m.eventId } : null,
-    request: r ? { method: r.method, path: r.path, ...(r.route ? { route: r.route } : {}), status: r.status } : null, methods: [...methods.values()] };
+    request: r ? { method: r.method, path: r.path, ...(r.route ? { route: r.route } : {}), ...(r.view ? { view: r.view } : {}), status: r.status } : null, methods: [...methods.values()] };
 }
 
 /* ---------- shared by single runs and stitched runs ---------- */
@@ -938,10 +996,10 @@ const whereAt = (file, line, src) => (file && line ? `${file}:${line}${src ? " "
 /* A message for one recorded call: { from, to, label, reply, error, callAt, retAt, quiet (no reply line), kids, sig };
    arrow is optional ("->>" by default; Kafka uses "-)", an async message). */
 function callNode(c, from, to, kids) {
-  const hasValue = c.returns && c.returns !== "None";
-  const n = { from, to, kids, error: !!c.error,
+  const hasValue = c.returns && c.returns !== "None", cancelled = !!c.error && CANCELLED.test(c.error);
+  const n = { from, to, kids, error: !!c.error && !cancelled,
     label: c.name === "__init__" || (c.name === "constructor" && c.cls) ? `new ${c.cls || "object"}(${argText(c)})` : `${c.name}(${argText(c)})`,
-    reply: c.error ? `raises ${c.error}` : hasValue ? `returns ${c.returns}` : "returns",
+    reply: cancelled ? "cancelled" : c.error ? `raises ${c.error}` : hasValue ? `returns ${c.returns}` : "returns",
     callAt: whereAt(c.callFile, c.callLine, c.callCode) || whereAt(c.file, c.line, c.defCode),
     retAt: whereAt(c.file, c.returnLine, c.returnCode),
     quiet: (from === to || !!c.quiet) && !c.error && !hasValue }; // a call to itself that returns nothing: no reply line

@@ -26,7 +26,7 @@
 import inspector from "node:inspector";
 import v8 from "node:v8";
 import { fileURLToPath } from "node:url";
-import { parse, walk, varsOf, minified, inside } from "./untangle-node.mjs";
+import { parse, walk, varsOf, minified, inside, written, asWritten } from "./untangle-node.mjs";
 
 const NO_SPARKPLUG = /--no-?sparkplug|--jitless/.test(`${process.execArgv.join(" ")} ${process.env.NODE_OPTIONS || ""}`); // the program's own choice
 const TWICE = Number(process.versions.v8.split(".")[0]) < 13;
@@ -80,11 +80,12 @@ function firstOf(list) {
 
 /** The breakpoints of a file: { fns, points: [{ at, condition }], returns: Map(offset → function), loops, ranges }.
     fid: the file's number, for the reports. locations: V8's possible breakpoints, as [{ at, ret }] in order. */
-export function plan(source, sourceType, fid, locations, withLines) {
+export function plan(source, sourceType, fid, locations, withLines, file = null) {
   const arrows = [];
   const ast = parse(source, sourceType, { onToken: (t) => { if (t.type.label === "=>") arrows.push(t.end); } });
   if (!ast) return null;
-  const lines = source.split(/\r\n|\r|\n/);
+  const from = file ? written(source, file) : null, lines = from ? from.lines : source.split(/\r\n|\r|\n/); // compiled: the lines you wrote
+  if (from) asWritten(ast, from);
   if (minified(lines)) withLines = false;
   const throws = [], inLoop = new Set(), nodes = [], index = new Map(), ranges = [], steps = [], catches = [], ends = new Map();
   const fns = walk(ast, lines, withLines, {
@@ -178,7 +179,7 @@ export function plan(source, sourceType, fid, locations, withLines) {
   const points = [...parts].sort((a, b) => a[0] - b[0]).map(([at, p]) => ({ at, idx: p.idx, first: !!p.enter, condition: [p.enter, p.caught, p.outer, p.step, p.raise, p.ret].filter(Boolean).join("|") }));
   const blind = new Set(nodes.keys()); // functions whose return has no place of its own: seen to start, not what they give
   for (const p of places) if (p.ret) blind.delete(p.idx);
-  return { fns, points, pauses, loops, ranges, lines, entry, blind, inLoop };
+  return { fns, points, pauses, loops, ranges, lines, entry, blind, inLoop, from };
 }
 
 /** Gives, for an offset, the innermost function there (-1: none, or a generator). A function's own start is where the
@@ -389,7 +390,7 @@ export function live(r) {
           settle(s);
           if (TWICE) once(s.req.steps);
           s.pending = { text: errText(valueOf(params.data)), at: s.req.since() };
-          if (s.frame) s.frame.line = x.location.lineNumber + 1;
+          if (s.frame) s.frame.line = (p.f.from && p.f.from.lineAt(x.location.lineNumber + 1, x.location.columnNumber || 0)) || (p.f.from ? s.frame.line : x.location.lineNumber + 1);
           return;
         }
         return;
@@ -423,10 +424,10 @@ export function live(r) {
     for (let m; (m = breaks.exec(source));) starts.push(m.index + m[0].length);
     const places = script.places || placesIn(script);
     const fid = files.length;
-    const p = plan(source, script.isModule ? "module" : "script", fid, places.map((l) => ({ at: starts[l.lineNumber] + (l.columnNumber || 0), ret: l.type === "return" })), limits().lines);
+    const p = plan(source, script.isModule ? "module" : "script", fid, places.map((l) => ({ at: starts[l.lineNumber] + (l.columnNumber || 0), ret: l.type === "return" })), limits().lines, file);
     if (!p) return false;
-    const h = register(file, p.fns, p.lines);
-    const f = { fid, h, scriptId: script.scriptId, starts, owner: ownerOf(p.ranges), pauses: p.pauses, loops: p.loops, blind: p.blind, inLoop: p.inLoop, entry: p.entry, set: new Map(), rest: [] };
+    const h = register(p.from ? p.from.file : file, p.fns, p.lines);
+    const f = { fid, h, scriptId: script.scriptId, starts, owner: ownerOf(p.ranges), pauses: p.pauses, loops: p.loops, blind: p.blind, inLoop: p.inLoop, entry: p.entry, from: p.from, set: new Map(), rest: [] };
     files.push(f); byScript.set(script.scriptId, f); byUrl.set(script.url, f); byUrl.set(file, f);
     let line = 0;
     for (const { at, idx, first, condition } of p.points) {

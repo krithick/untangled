@@ -17,7 +17,7 @@
    No dependencies beyond Node itself. */
 import fs from "node:fs";
 import path from "node:path";
-import { stitchRecordings, linkOutbox, hopSpans, hopSystem, gqlOperation, placeName, hitTitle, TASK_SYSTEMS } from "../public/js/trace.js";
+import { stitchRecordings, workKey, linkOutbox, hopSpans, hopSystem, gqlOperation, placeName, hitTitle, TASK_SYSTEMS } from "../public/js/trace.js";
 import { withRoot } from "./runs.js";
 
 const MADE = '%% Made by "untangled docs" from a recorded request. Run it again to update this file: edits are replaced.';
@@ -57,9 +57,10 @@ const masker = (taint) => {
 export function maskSql(sql, db = "") {
   let t = String(sql || "").replace(/\$(\w*)\$[\s\S]*?\$\1\$/g, "?").replace(/(?:\b[xbne])?'(?:[^'\\]|''|\\.)*'?/gi, "?");
   if (/mysql|mariadb/i.test(db)) t = t.replace(/"(?:[^"\\]|\\.)*"?/g, "?");
-  t = t.replace(/(?<![\w$:."`%])-?\d+(?:\.\d+)?(?:e[+-]?\d+)?\b(?!["`])/gi, "?");
-  t = t.replace(/\(\s*(?:\?|%s|\$\d+|:\w+|%\(\w+\)s)(?:\s*,\s*(?:\?|%s|\$\d+|:\w+|%\(\w+\)s))+\s*\)/g, "(?)").replace(/\(\?\)(?:\s*,\s*\(\?\))+/g, "(?)");
-  return t.replace(/\s+/g, " ").trim();
+  t = t.replace(/^(\s*SELECT\s+)1\b/i, "$1one~").replace(/(?<![\w$:."`%])-?\d+(?:\.\d+)?(?:e[+-]?\d+)?\b(?!["`])/gi, "?");
+  const one = "(?:\\?|%s|\\$\\d+|:\\w+|%\\(\\w+\\)s)", row = `\\(\\s*${one}(?:\\s*,\\s*${one})*\\s*\\)`; // how many there are differs from one time to the next:
+  t = t.replace(new RegExp(`\\bIN\\s*${row}`, "gi"), "IN (?)").replace(new RegExp(`(${row})(?:\\s*,\\s*${row})+`, "g"), "$1"); // in IN (...), and the rows of an INSERT
+  return t.replace("one~", "1").replace(/\s+/g, " ").trim(); // SELECT 1 FROM: is there one
 }
 /** A MongoDB command: the same, for the values in its JSON; without it when it was cut short. */
 export function maskMongo(statement) {
@@ -77,7 +78,8 @@ export function kindOf(text) {
   if (/^[-+]?(\d|\.\d|inf\b|nan\b|Infinity\b|NaN\b)/.test(t)) return "a number";
   if (/^b['"]/.test(t)) return "bytes";
   if (/^[rfu]?['"`]/.test(t)) return "text";
-  if (/^[[(]/.test(t)) return /^\[(Function|class|AsyncFunction)/.test(t) ? "a function" : "a list";
+  if (t[0] === "(") return "a tuple";
+  if (t[0] === "[") return /^\[(Function|class|AsyncFunction)/.test(t) ? "a function" : "a list";
   if (/^\{/.test(t)) return "an object";
   if (/^<(function|bound method|built-in)/.test(t)) return "a function";
   if (/^<(async_)?(generator|coroutine)/.test(t)) return "a generator";
@@ -109,6 +111,9 @@ export function bare(d, { mask, routes, route }) {
   const close = (x) => (x.close ? { close: { code: x.close.code, by: x.close.by } } : {});
   const calls = (d.calls || []).filter((c) => c && c.id != null).map((c) => ({ id: c.id, parent: c.parent, module: c.module, cls: c.cls, name: c.name, qualname: c.qualname, file: c.file, line: c.line, start: c.start, end: c.end,
     ...code(c), defCode: c.defCode, returnLine: c.returnLine, returnCode: c.returnCode, args: (c.args || []).map(([n]) => [n, null]), returns: kindOf(c.returns), ...(c.error ? { error: errorKind(c.error) } : {}), quiet: true }));
+  // a callback that leads to nothing (a promise's, a timer's, a listener's): how it's done, not what
+  const leads = new Set([...calls.map((c) => c.parent), ...(d.hops || []).map((h) => h.caller)]);
+  for (let i = calls.length - 1; i >= 0; i--) if (calls[i].parent != null && !calls[i].error && !leads.has(calls[i].id) && /(^|\s)callback$|^anonymous$|^on [a-z]+$|<lambda>$/.test(calls[i].name || "")) calls.splice(i, 1);
   const hops = (d.hops || []).map((h) => {
     const x = { span: h.span, kind: h.kind, caller: h.caller, at: h.at, end: h.end, ...code(h), ...(h.error ? { error: errorKind(h.error) } : {}) };
     if (h.kind === "sql") return { ...x, db: h.db, mongo: h.mongo, statement: h.mongo ? maskMongo(h.statement) : maskSql(h.statement, h.db), quiet: true,
@@ -125,7 +130,7 @@ export function bare(d, { mask, routes, route }) {
   });
   const r = d.request, m = d.messaging;
   if (!(r && (r.messages || r.events)) && !hops.some((h) => h.messages || h.events)) settleOrder(calls, hops); // messages are placed by their times
-  return { format: d.format, version: d.version, language: d.language, service: d.service, root: d.root, trace: d.trace, span: d.span, parentSpan: d.parentSpan, startedAt: d.startedAt, duration: 0, viaOutbox: d.viaOutbox,
+  return { format: d.format, version: d.version, language: d.language, service: d.service, root: d.root, trace: d.trace, span: d.span, parentSpan: d.parentSpan, startedAt: d.startedAt, duration: 0, took: d.duration, viaOutbox: d.viaOutbox,
     command: (d.command || []).filter((a) => !String(a).startsWith("-")).slice(0, 1).map((a) => String(a).split(/[\\/]/).pop()),
     messaging: m ? { system: m.system, topic: m.topic && mask.key(m.topic), where: m.where, task: m.task, queue: m.queue, group: m.group, result: kindOf(m.result) } : null,
     request: r ? { method: r.method, path: route.path, status: r.status, ...(r.error ? { error: errorKind(r.error) } : {}), ...(r.job ? { job: { trigger: String(r.job.trigger || "").replace(/\W.*$/, "") } } : {}), ...messages(r), ...close(r), ...events(r) } : null,
@@ -144,8 +149,9 @@ function settleOrder(calls, hops) {
     for (let i = 0; i < list.length;) {
       let j = i + 1, end = list[i].to;
       while (j < list.length && list[j].from < end) end = Math.max(end, list[j++].to);
-      const times = list.slice(i, j).map((e) => e.from);
-      if (j - i > 1) list.slice(i, j).map((e) => [what(e), e]).sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : a[1].from - b[1].from)).forEach(([, e], n) => { e.x[e.at] = times[n]; });
+      // those made from one line of yours: gather(a(), b()). What a framework calls (FastAPI's dependencies) came in this order
+      const group = list.slice(i, j).filter(({ x }) => x.callFile && (!x.qualname || String(x.callCode || "").includes(x.name))), times = group.map((e) => e.from);
+      if (group.length > 1) group.map((e) => [what(e), e]).sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : a[1].from - b[1].from)).forEach(([, e], n) => { e.x[e.at] = times[n]; });
       i = j;
     }
   }
@@ -184,16 +190,16 @@ export function routeOf(d) {
   if (!r.route && [404, 405, 501].includes(answered)) return null; // nothing is there
   if (!calls && !(d.hops || []).length) return null;                    // a file it serves, a page of the framework's
   if (!r.route && r.method === "GET" && STATIC.test(String(r.path).split("?")[0])) return null;
-  const p = r.route || fromPath(d), op = r.method === "POST" && operation(r);
-  const path1 = p.length > 1 ? p.replace(/\/$/, "") : p;
+  const p = r.route || fromPath(d), op = r.method === "POST" && operation(r), unknown = !r.route && answered >= 400 && answered < 500;
+  const path1 = p.length > 1 && !r.route ? p.replace(/\/$/, "") : p; // a route the framework named, as it's written
   if (r.method === "WS") return { kind: "route", method: "WS", path: path1, title: `WebSocket ${path1}` };
-  return { kind: "route", method: r.method, path: path1, ...(op ? { op: op.name } : {}), title: `${r.method} ${path1}${op ? `: ${op.name}` : ""}` };
+  return { kind: "route", method: r.method, path: path1, ...(op ? { op: op.name } : {}), ...(unknown ? { unknown } : {}), title: `${r.method} ${path1}${op ? `: ${op.name}` : ""}` };
 }
 /** The route from a path, for a recording that doesn't say: a part that the function handling it was given as an
     argument is named after that, and one that looks like an id, or had to be escaped, is {id}. */
 function fromPath(d) {
   const args = [], top = handlerOf(d);
-  for (const c of [top, ...(d.calls || []).filter((x) => x.parent == null).slice(0, 5)]) for (const [n, v] of (c && c.args) || []) args.push([n, String(v ?? "").replace(/^(['"])([\s\S]*)\1$/, "$2")]);
+  for (const c of [top, ...(d.calls || []).slice(0, 30)]) for (const [n, v] of (c && c.args) || []) args.push([n, String(v ?? "").replace(/^(['"])([\s\S]*)\1$/, "$2")]);
   return String(d.request.path || "/").split("?")[0].split("/").map((t) => {
     if (!t) return t;
     let text = t; try { text = decodeURIComponent(t); } catch { /* as it is */ }
@@ -201,6 +207,8 @@ function fromPath(d) {
     return named ? `{${named[0]}}` : idLike(text) || t.includes("%") ? "{id}" : t;
   }).join("/");
 }
+/** "OrderView.post"; a function with no name of its own, by where it is: "server.js:12". */
+const handlerName = (c) => (/(^|\s)callback$|^anonymous$|<lambda>$/.test(c.name || "") ? `${String(c.file || "").split("/").pop()}:${c.line}` : String(c.qualname || c.name).replace(/^.*<locals>\.(?=\w+$)/, ""));
 const keyOf = (service, r) => [service, r.method, r.path, r.op || ""].join(" ");
 
 /** The recordings a request led to, itself first: through its calls, messages and tasks. */
@@ -211,16 +219,33 @@ function subtree(d, bySpan) {
 }
 /** The function that handles it: the outermost one most of the work happens under, past any middleware. */
 function handlerOf(d) {
-  const kids = new Map(), size = new Map();
-  for (const c of d.calls || []) { const p = c.parent ?? 0; if (!kids.has(p)) kids.set(p, []); kids.get(p).push(c); }
+  const calls = d.calls || [], view = (d.request || {}).view, kids = new Map(), size = new Map();
+  if (view && view.name && view.file) { // the framework said: this function or class of yours
+    const named = calls.find((c) => c.qualname === view.name && (!view.module || c.module === view.module || String(c.module).endsWith(`.${view.module}`) || String(view.module).endsWith(`.${c.module}`)))
+      || calls.find((c) => String(c.qualname).startsWith(`${view.name}.`)) || calls.find((c) => c.qualname === view.name);
+    return named || { qualname: view.name, name: view.name, file: view.file };
+  }
+  for (const c of calls) { const p = c.parent ?? 0; if (!kids.has(p)) kids.set(p, []); kids.get(p).push(c); }
   const count = (c) => { if (!size.has(c.id)) { size.set(c.id, 0); size.set(c.id, 1 + (kids.get(c.id) || []).reduce((t, k) => t + count(k), 0) + (d.hops || []).filter((h) => h.caller === c.id).length); } return size.get(c.id); };
+  const takes = (c, re) => (c.args || []).some(([n]) => re.test(n));
+  // JavaScript: what's given the request and the response handles it, and may pass both on (a router, a middleware): the last that has them
+  const web = calls.filter((c) => takes(c, /^(req|request)$/) && takes(c, /^(res|resp|response|reply)$/) && !takes(c, /^(err|error|e)$/) && !/^(log|send|write|end)/i.test(c.name));
+  const own = web.filter((c) => !takes(c, /^next$/)), last = (own.length ? own : web).at(-1);
+  if (last && (own.length || !/middleware/i.test(`${last.qualname} ${last.file}`))) { // else a framework's (Nest's) controller is called with neither
+    const main = /(^|\s)callback$|^anonymous$/.test(last.name || "") && (kids.get(last.id) || []).find((c) => count(c) > count(last) / 2 && count(c) > 1);
+    return main || last; // createServer((req, res) => signUp(...)): what most of it happens in, if there's such a one
+  }
   let list = kids.get(0) || [], best = null;
   while (list.length) {
-    best = list.reduce((a, b) => (count(b) >= count(a) ? b : a));
-    const passes = (best.args || []).some(([n]) => /^(call_next|get_response|next|handler|receive|send|start_response)$/.test(n)) || /middleware/i.test(best.qualname || "") || /(^|\s)callback$|^anonymous$|<lambda>$/.test(best.name || "");
+    // after one that failed, what's given the error only answers it
+    const real = list.some((c) => c.error) ? list.filter((c) => c.error || !takes(c, /^(e|err|error|exc|exception)$/)) : list;
+    best = (real.length ? real : list).reduce((a, b) => (count(b) >= count(a) ? b : a));
+    const passes = takes(best, /^(call_next|get_response|next|handler|receive|send|start_response)$/) || /middleware/i.test(best.qualname || "") || /(^|\s)callback$|^anonymous$|<lambda>$/.test(best.name || "");
     if (!passes || !(kids.get(best.id) || []).length) break;
     list = kids.get(best.id);
   }
+  // a page of a library's own (Django's login), with only a middleware of yours around it
+  if (view && view.name && best && (/middleware/i.test(`${best.qualname} ${best.file}`) || takes(best, /^(call_next|get_response)$/))) return { qualname: view.name.replace(/^.*<locals>\./, ""), name: view.name };
   return best;
 }
 
@@ -313,30 +338,36 @@ function madeBefore(out) {
     path) to pass over one. Gives [{ service, title, file, state: "new" | "updated" | "unchanged", stale, failed }]. */
 export function writeDocs({ root, out, traces, values = false, clean = false, only = null }) {
   files.clear();
-  const best = new Map(), seen = new Map();
+  const best = new Map(), seen = new Map(), later = new Map(), named = new Set(); // later: route → the tasks and topics seen to outlive the request that sent them // named: services whose framework says which route it matched
   for (const linked of traces((service, r) => (seen.get(keyOf(service, r)) || 0) >= CANDIDATES)) {
     const docs = linked.map((d) => withRoot(root, d)), bySpan = new Map();
     for (const d of docs) if (d.parentSpan) { if (!bySpan.has(d.parentSpan)) bySpan.set(d.parentSpan, []); bySpan.get(d.parentSpan).push(d); }
     for (const d of docs) {
       const service = d.service || "service", route = routeOf(d);
+      if (d.request && d.request.route) named.add(service);
       if (!route || (only && !only.includes(service))) continue;
       const key = keyOf(service, route), n = seen.get(key) || 0;
       if (n >= CANDIDATES) continue;
       seen.set(key, n + 1);
       const own = subtree(d, bySpan), score = rank(own), had = best.get(key);
+      if (!later.has(key)) later.set(key, new Set());
+      for (const c of own) { const by = c.messaging && own.find((x) => x !== c && (x.hops || []).some((h) => hopSpans(h).includes(c.parentSpan))); if (by && c.startedAt + c.duration > by.startedAt + by.duration) later.get(key).add(workKey(c.messaging)); }
       if (!had || higher(score, had.score)) best.set(key, { service, route, docs: own, bySpan, score });
     }
   }
+  // Turned away before the framework had matched a route (a middleware's 401): that's of no route, and the one it was
+  // meant for has its own diagram, from when it was let in
+  for (const [key, b] of best) if (b.route.unknown && named.has(b.service)) best.delete(key);
   const before = madeBefore(out), byKey = new Map([...before].map(([f, v]) => [keyOf(v.info.service, v.info), f])), taken = new Set([...before.keys()].map((f) => f.toLowerCase()));
   const results = [], all = new Map([...before].map(([f, v]) => [f, v.info]));
   for (const [key, { service, route, docs, bySpan, score }] of [...best].sort((a, b) => (a[0] < b[0] ? -1 : 1))) {
     const routes = new Map(docs.filter((d) => d.parentSpan).map((d) => [d.parentSpan, routeOf(d) || { path: null }])), mask = masker(tainted(docs));
     const drawn = values ? docs : docs.map((d) => bare(d, { mask, routes, route: d === docs[0] ? route : routes.get(d.parentSpan) || routeOf(d) || { path: "/" } }));
     const top = handlerOf(docs[0]), rel = top && top.file && docs[0].root ? path.relative(root, path.join(docs[0].root, top.file)).split(path.sep).join("/") : null;
-    const info = { service, kind: route.kind, method: route.method, path: route.path, ...(route.op ? { op: route.op } : {}), title: route.title, ...(top ? { runs: top.qualname || top.name } : {}), ...(rel && !rel.startsWith("..") ? { file: rel } : {}),
+    const info = { service, kind: route.kind, method: route.method, path: route.path, ...(route.op ? { op: route.op } : {}), title: route.title, ...(top ? { runs: handlerName(top) } : {}), ...(rel && !rel.startsWith("..") ? { file: rel } : {}),
       ...(failed(docs[0]) ? { only: errorKind((docs[0].request || {}).status) } : {}), links: linksOf(drawn, bySpan) };
     const comment = `${MADE}\n%% route: ${JSON.stringify(info)}`;
-    const text = values ? stitchRecordings(docs, { base: root, title: route.title, comment })[0].source : draw(drawn, { base: root, title: route.title, comment });
+    const text = values ? stitchRecordings(docs, { base: root, title: route.title, comment })[0].source : draw(drawn, { base: root, title: route.title, comment, later: later.get(key) });
     let file = byKey.get(key);
     if (!file) { file = nameOf(service, route); for (let n = 2; taken.has(file.toLowerCase()); n++) file = nameOf(service, route).replace(/\.mmd$/, `-${n}.mmd`); taken.add(file.toLowerCase()); }
     const state = !before.has(file) ? "new" : before.get(file).text === text ? "unchanged" : "updated";

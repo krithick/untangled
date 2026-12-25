@@ -405,7 +405,8 @@ class Request:
         self.c_stream = None              # wsgi under a server in C (uWSGI): what c_stream_frame has seen of the body
         self.job = None                   # a scheduled job's run (APScheduler): {id, trigger, scheduled, result}
         self.scope = self.environ = None  # asgi's scope, wsgi's environ: where a framework leaves the route it matched
-        self.route = None                 # that route, when it was seen on the way (see note_route)
+        self.route = self.view = None     # that route, when it was seen on the way (see note_route); Django's view: (name, module)
+        self.web_request = None           # Django's request object
 
     def ws_message(self, direction, msg):
         """A WebSocket message received (websocket.receive) or sent (websocket.send)."""
@@ -486,6 +487,9 @@ def frame_finished(frame, m):
     return bool(m.get("error"))
 
 
+TEMPLATE_FILE = re.compile(r"\.(html?|xhtml|xml|txt|jinja2?|j2|tpl|tmpl|mako|md|svg|css|js|json|ya?ml|sql)$", re.I)
+
+
 class Recorder:
     """Who called whom comes from the live frame chain (frame.f_back), not a stack per thread: when coroutine A
     awaits B, B's frame points back to A's while it runs. self.frames maps every frame being followed to its
@@ -522,6 +526,7 @@ class Recorder:
         self.stopped = False        # set at exit: threads still running (grpc's, a server's) must stop calling in
         self.detached = False       # untangled attach, then detach: requests still open aren't saved
         self._inside = {}  # file name -> is it part of the project?
+        self._templates = {}  # a template's file -> is it the project's
         self.entries = None  # --entry: a function's qualified name -> the modules it's wanted in (None: any)
 
     # ---- helpers ----
@@ -558,8 +563,9 @@ class Recorder:
         if hit is None:
             real = os.path.realpath(filename) if filename and not filename.startswith("<") else ""
             hit = bool(real) and real != THIS and os.path.normcase(real).startswith(self._root_case) and \
-                "site-packages" not in real and "dist-packages" not in real and os.path.isfile(real)
-            # (a file that isn't there: code compiled under a made-up name, such as Sanic's TouchUp naming it after the method)
+                "site-packages" not in real and "dist-packages" not in real and os.path.isfile(real) and not TEMPLATE_FILE.search(real)
+            # (a file that isn't there: code compiled under a made-up name, such as Sanic's TouchUp naming it after the method;
+            # a template's: Jinja compiles it under its own name, but the lines aren't the template's, see template_line)
             if not hit and real and ("site-packages" in real or "dist-packages" in real):
                 hit = self.installed_copy(real)
             self._inside[filename] = hit
@@ -606,6 +612,37 @@ class Recorder:
     @staticmethod
     def code_line(filename, line):
         return linecache.getline(filename, line).strip()[:160] if line else ""
+
+    def template_line(self, f):
+        """(file, line) in a template of the project, if this frame is rendering that: Jinja's compiled code, or a
+        node of Django's. A query a template makes ({{ book.author.name }}) is made there, not where render() is."""
+        try:
+            jinja = f.f_globals.get("__jinja_template__")
+            if jinja is not None:
+                name, line = jinja.filename, jinja.get_corresponding_lineno(f.f_lineno)
+            elif f.f_code.co_name == "render_annotated" and f.f_code.co_filename.replace("\\", "/").endswith("django/template/base.py"):
+                node = f.f_locals["self"]
+                name, line = node.origin.name, node.token.lineno
+            else:
+                return None
+            hit = self._templates.get(name)
+            if hit is None:
+                real = os.path.realpath(name)
+                hit = self._templates[name] = os.path.normcase(real).startswith(self._root_case) and "site-packages" not in real and os.path.isfile(real)
+            return (name, line) if hit and line else None
+        except Exception:
+            return None
+
+    def site(self, f):
+        """The nearest line of yours from this frame up: (file, line) in your code, or in a template it's rendering."""
+        while f is not None:
+            if self.inside(f.f_code.co_filename):
+                return f.f_code.co_filename, f.f_lineno
+            at = self.template_line(f)
+            if at is not None:
+                return at
+            f = f.f_back
+        return None
 
     def parent(self, frame):
         """The nearest followed frame up the chain: the call that made this one (None at a request's edge)."""
@@ -1095,14 +1132,11 @@ class Recorder:
         # the line that made the call: the nearest project frame up the chain (for a coroutine, the one awaiting it);
         # in a task of its own, the frame of the call that created the task, paused at that line
         f = self.frame_of(parent) if from_task else None
-        if f is None:
-            f = caller
-            while f is not None and not self.inside(f.f_code.co_filename):
-                f = f.f_back
-        if f is not None and (parent is not None or f is caller):
-            rec["callFile"] = self.rel(f.f_code.co_filename)
-            rec["callLine"] = f.f_lineno
-            rec["callCode"] = self.code_line(f.f_code.co_filename, f.f_lineno)
+        at = self.site(caller if f is None else f)
+        if at is not None and (parent is not None or (caller is not None and at[0] == caller.f_code.co_filename and at[1] == caller.f_lineno)):
+            rec["callFile"] = self.rel(at[0])
+            rec["callLine"] = at[1]
+            rec["callCode"] = self.code_line(*at)
         rec["defCode"] = self.code_line(code.co_filename, code.co_firstlineno)
         if self.lines:
             rec["step"] = len(req.steps)  # its first step's index
@@ -1335,33 +1369,31 @@ class Recorder:
         project frames above them; there the call running when that task was created (RUNNING) is used, and
         its frame, paused at the line that awaits the call."""
         f = sys._getframe(2)
-        caller, line_frame = None, None
-        while f is not None and (caller is None or line_frame is None):
+        caller, at = None, self.site(f)
+        while f is not None and caller is None:
             m = self.frames.get(f)
-            if caller is None and isinstance(m, dict):
+            if isinstance(m, dict):
                 caller = m
-            if line_frame is None and self.inside(f.f_code.co_filename):
-                line_frame = f
             f = f.f_back
         if caller is None:
             running = RUNNING.get()
             if running is not None and running[0] is req and isinstance(running[1], dict):
                 caller = running[1]
                 # a project frame found above this task is whatever started the event loop (asyncio.run), not the call
-                line_frame = self.frame_of(caller) or line_frame
-        return caller, line_frame
+                of = self.frame_of(caller)
+                at = self.site(of) if of is not None else at
+        return caller, at
 
     def frame_of(self, rec):
         return next((f for f, m in list(self.frames.items()) if m is rec), None)
 
     def new_hop(self, req, fields):
-        caller, line_frame = self.callsite(req)
+        caller, at = self.callsite(req)
         hop = dict(fields, caller=caller["id"] if caller else None, at=req.since(time.perf_counter()))
         if self.lines:
             hop["step"] = len(req.steps)  # made during the step before this index (the debugger shows it there)
-        if line_frame is not None:
-            hop.update(callFile=self.rel(line_frame.f_code.co_filename), callLine=line_frame.f_lineno,
-                       callCode=self.code_line(line_frame.f_code.co_filename, line_frame.f_lineno))
+        if at is not None:
+            hop.update(callFile=self.rel(at[0]), callLine=at[1], callCode=self.code_line(*at))
         req.hops.append(hop)
         return hop
 
@@ -1539,14 +1571,16 @@ class Recorder:
         self.open_messages.discard(req)
         self.finish(req)
 
-    @staticmethod
-    def request_doc(req):
+    def request_doc(self, req):
         if req.kind == "run":
             return None
         doc = {"method": req.method, "path": req.path}
         route = route_of(req)
         if route:
             doc["route"] = route
+        if req.view:
+            name, module, file = req.view
+            doc["view"] = {"name": name, "module": module, "file": self.rel(file) if file and self.inside(file) else None}
         if req.status is not None:
             doc["status"] = req.status
         if req.error:
@@ -1616,11 +1650,14 @@ def note_route(req, locs):
         rule = getattr(getattr(own, "url_rule", None), "rule", None)
         if isinstance(rule, str):
             req.route = (own.script_root or "") + rule
+            req.view = view_of(sys.modules["flask"].current_app.view_functions.get(own.url_rule.endpoint))
             return
         if kind in ("django", "rest_framework"):
+            req.web_request = r  # a middleware's call: which view it is isn't known yet
             m = getattr(r, "resolver_match", None)
             if m is not None and m.route is not None:
                 req.route = "/" + m.route.lstrip("^/")
+                req.view = view_of(m.func)
         elif kind == "aiohttp":
             res = getattr(getattr(getattr(r, "match_info", None), "route", None), "resource", None)
             req.route = getattr(res, "canonical", None)
@@ -1631,13 +1668,32 @@ def note_route(req, locs):
         pass
 
 
+def view_of(view):
+    """What a route runs, as its framework says: (name, module, file). A class of yours may run none of your functions
+    (Django's ListView), and one of a library's (its login page) isn't yours."""
+    if view is None:
+        return None
+    while hasattr(view, "func") and not hasattr(view, "__qualname__"):  # functools.partial
+        view = view.func
+    view = getattr(view, "view_class", None) or getattr(view, "cls", None) or view  # Django's and Flask's; REST framework's
+    if not hasattr(view, "__qualname__"):
+        view = type(view)
+    module = getattr(view, "__module__", None)
+    return view.__qualname__, module, getattr(sys.modules.get(module), "__file__", None)
+
+
 def route_of(req):
     """The route the web framework matched, its parameters as {name}; None when it isn't known (http.server, a 404)."""
     try:
         path = (req.path or "").partition("?")[0]
+        if req.route is None and req.kind == "wsgi" and req.web_request is None and req.frame is not None:
+            req.web_request = req.frame.f_locals.get("request")  # Django's handler, when no function of yours was given it
+        if req.route is None and req.web_request is not None:
+            note_route(req, {"request": req.web_request})
         route = req.route
         if route is None and isinstance(req.scope, dict):
             route = route_in_scope(req.scope, path)
+            req.view = view_of(req.scope.get("endpoint"))
         if not isinstance(route, str) or not route:
             return None
         for part in _ROUTE_PARTS:
@@ -3984,7 +4040,11 @@ def install_sql_hooks(rec):
         def execute(self, sql, params, many, executor):
             try:
                 settings = self.db.settings_dict
-                name = "%s (%s)" % (settings.get("NAME") or self.db.alias, self.db.vendor)
+                name = str(settings.get("NAME") or self.db.alias)
+                if self.db.vendor == "sqlite":
+                    name = sqlite_name(name)
+                else:
+                    name = "%s (%s)" % (name, self.db.vendor)
             except Exception:
                 name = "database"
             pending = start_sql(rec, name, sql, params, many)
@@ -7286,7 +7346,7 @@ def attach_one(what, pid, opts):
         return 0
     if answer == "already":
         print("untangled: process %d is already being recorded" % pid)
-        return 0
+        return 5
     if answer in ("detached", "not attached"):
         print("untangled: process %d: %s" % (pid, "stopped recording; it goes on running" if answer == "detached" else "wasn't being recorded"))
         return 0

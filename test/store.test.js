@@ -152,3 +152,16 @@ test("a request repeated as it was (polling) keeps its newest 3; the older ones 
     assert.equal(store.hits(t0 + 60_000).length, 6, "repeats: 0 folds nothing");
   } finally { store.close(); }
 });
+
+test("a scheduled job's runs are folded like polling, but not one that failed", () => {
+  const store = new RecordingStore(path.join(tmp("fold-jobs"), "s")), t0 = Date.parse("2026-12-01T10:00:00Z");
+  try {
+    for (let i = 0; i < 8; i++) store.add(rec({ service: "chat", trace: `c${String(i).padStart(31, "0")}`, span: `j${i}`, request: { method: "JOB", path: "cleanup" }, startedAt: t0 + i * 3000,
+      ...(i === 1 ? { calls: [{ id: 1, parent: null, name: "cleanup", qualname: "cleanup", file: "jobs.py", line: 1, args: [], start: 0, end: 1, error: "ValueError: no" }] } : {}) }), { now: t0 + i * 3000 + 5 });
+    store.settle(t0 + 120_000);
+    const jobs = store.hits(t0 + 120_000);
+    assert.equal(jobs.length, 4, "the newest 3, and the one that failed");
+    assert.equal(jobs.filter((h) => h.errors).length, 1);
+    assert.equal(jobs[0].folded.count, 4);
+  } finally { store.close(); }
+});

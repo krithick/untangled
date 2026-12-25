@@ -1,7 +1,7 @@
 /* Tests of the trace → sequence diagram converter (public/js/trace.js). Run with: npm test */
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { traceToMermaid, readSpans } from "../public/js/trace.js";
+import { traceToMermaid, readSpans, stitchRecordings, summarizeRecordings } from "../public/js/trace.js";
 
 const T0 = 1_700_000_000_000; // ms
 const ns = (ms) => String(BigInt(Math.round((T0 + ms) * 1000)) * 1000n);
@@ -195,4 +195,35 @@ test("untangled run -m: a module run (here unittest) records the code it calls i
   const { source } = codeFlowToMermaid(JSON.parse(fs.readFileSync(path.join(dir, "run.json"), "utf8")));
   assert.match(source, /participant unittest\n\s+participant TestCalc\n\s+participant calc/);
   assert.match(source, /TestCalc->>calc: total\(xs=\[1, 2\]\)\n\s+calc->>calc: price\(x=1\)\n\s+calc-->>calc: returns 2/);
+});
+
+test("background work is drawn when it happened: after the reply that didn't wait for it, a retry after the attempt that failed; what the sender waited for, inside it", () => {
+  let n = 0;
+  const id = () => String(++n).padStart(16, "0"), trace = "a".repeat(32), call = (i, name, more = {}) => ({ id: i, parent: null, module: "app", cls: null, name, qualname: name, file: "app.py", line: i, args: [], start: 1, end: 2, ...more });
+  const doc = (service, startedAt, duration, more) => ({ format: "untangle-code-trace", version: 2, language: "python", service, root: "/x", trace, span: id(), parentSpan: null, startedAt, duration, messaging: null, hops: [], calls: [], ...more });
+  const task = (startedAt, duration, by, status, hops = [], error) => doc("worker", startedAt, duration, { parentSpan: by, messaging: { system: "celery", task: "tasks.charge", queue: "celery" }, request: { method: "TASK", path: "tasks.charge", status }, hops, calls: [call(1, "charge", error ? { error } : {})] });
+  const send = (caller = 1) => ({ span: id(), kind: "celery", task: "tasks.charge", queue: "celery", caller, at: 1.5 });
+  const [s1, s2] = [send(), send()];
+  const web = doc("web", 1000, 5, { request: { method: "POST", path: "/pay", status: 202 }, calls: [call(1, "pay")], hops: [s1] });
+  const lines = (docs, opts) => stitchRecordings(docs, opts)[0].source.split("\n").map((l) => l.trim()).filter((l) => /reply|run charge|RETRY|raises|SUCCESS/.test(l) && !l.startsWith("%%")).map((l) => l.replace(/^.*?: /, "").replace(/ · .*/, ""));
+  const first = task(1003, 10, s1.span, "RETRY", [s2], "Retry: in 0.2s"), again = task(1200, 3, s2.span, "SUCCESS");
+  const order = ["reply 202", "run charge", "raises Retry: in 0.2s", "RETRY", "run charge"];
+  assert.deepEqual(lines([web, first, again]).slice(0, 5), order);
+  assert.deepEqual(lines([again, first, web]).slice(0, 5), order, "in whatever order they come in");
+  // over before its sender was: inside it, unless it's known to outlive it other times (untangled docs draws it the same every time)
+  const quick = task(1002, 1, s1.span, "SUCCESS");
+  assert.deepEqual(lines([web, quick]), ["run charge", "reply 202"]);
+  assert.deepEqual(lines([web, quick], { later: new Set(["celery|tasks.charge"]) }), ["reply 202", "run charge"]);
+  // sent by a service that another one called: after that one's reply too, when it was still running then
+  const h = { span: id(), method: "POST", host: "web:80", path: "/pay", caller: 1, at: 0.5, end: 6, status: 202 }, gateway = doc("gateway", 999, 8, { request: { method: "POST", path: "/buy", status: 200 }, calls: [call(1, "buy")], hops: [h] });
+  assert.deepEqual(lines([gateway, { ...web, parentSpan: h.span }, first, again]).slice(0, 3), ["reply 202", "reply 200", "run charge"]);
+});
+
+test("the Recorded page's line for a request: the operation it posts, how it was answered, each error once, its services in the order it reached them", () => {
+  const trace = "b".repeat(32), doc = (service, startedAt, more) => ({ format: "untangle-code-trace", version: 2, language: "python", service, root: "/x", trace, span: service, parentSpan: null, startedAt, duration: 5, messaging: null, hops: [], calls: [], ...more });
+  const call = (id, parent, error) => ({ id, parent, module: "app", name: "f", qualname: "f", file: "a.py", line: id, args: [], start: id, end: id + 1, ...(error ? { error } : {}) });
+  const web = doc("web", 1000.4, { request: { method: "POST", path: "/graphql/", status: 404, requestBody: '{"query":"query { rooms { name } }"}' }, calls: [call(1, null, "NotFound: 7"), call(2, 1, "NotFound: 7"), call(3, 2, "NotFound: 7"), call(4, null, "CancelledError: Cancelled by scope")],
+    hops: [{ span: "h1", method: "GET", host: "t", path: "/", caller: 3, at: 1, end: 2, status: 200 }] });
+  const [hit] = summarizeRecordings([doc("tickets", 1000.1, { parentSpan: "h1", request: { method: "GET", path: "/", status: 200 } }), web]); // a clock slightly behind
+  assert.deepEqual([hit.title, hit.status, hit.errors, hit.services], ["POST /graphql/: query { rooms }", 404, 1, ["web", "tickets"]]);
 });

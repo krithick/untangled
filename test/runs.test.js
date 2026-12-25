@@ -236,7 +236,7 @@ for msg in KafkaConsumer("events", group_id="audit"):
     assert.deepEqual(d.messaging.headers.filter(([k]) => k !== "traceparent"), [["source", "cli"], ["api_token", "<hidden>"]]);
   }
   const [r] = stitchRecordings(fs.readdirSync(runs).filter((f) => f.endsWith(".json")).map((f) => JSON.parse(fs.readFileSync(path.join(runs, f), "utf8"))));
-  assert.match(r.source, /producer__send_py-\)events__Kafka_topic_: publish key=1\n\s+events__Kafka_topic_-\)audit: consume \(group audit\)( · [\d.]+ m?s later)?\n\s+audit->>audit__consume_py: handle\(msg=/,
+  assert.match(r.source, /producer__send_py-\)events__Kafka_topic_: publish key=1\n[\s\S]* +events__Kafka_topic_-\)audit: consume \(group audit\)( · [\d.]+ m?s later)?\n\s+audit->>audit__consume_py: handle\(msg=/,
     "the script publishes (it's the start of the trace), the topic delivers, and the consumer's code follows");
   assert.match(r.source, /%% code: \d+ producer\/send\.py:5 producer\.send\("events"/, "the publish points at the line that sent it");
 });
@@ -827,7 +827,7 @@ test("Celery: each task sent is followed into the worker process that ran it, fa
     [["reserve_stock", "1001", "8"], ["reserve_stock", "1002", null], ["send_receipt", "1001", "'sent'"], ["send_receipt", "1002", "'sent'"]]);
 
   const [r] = stitchRecordings(docs);
-  assert.match(r.source, /api__send_py-\)celery__Celery_queue_: send task reserve_stock\n\s+celery__Celery_queue_-\)worker: run reserve_stock · [\d.]+ ms later\n\s+worker->>worker__tasks: reserve_stock\(order_id=1001, item='tea', qty=2\)/);
+  assert.match(r.source, /api__send_py-\)celery__Celery_queue_: send task reserve_stock\n[\s\S]* +celery__Celery_queue_-\)worker: run reserve_stock · [\d.]+ ms later\n\s+worker->>worker__tasks: reserve_stock\(order_id=1001, item='tea', qty=2\)/);
   assert.match(r.source, /worker--xcelery__Celery_queue_: FAILURE: OutOfStock: no mug left/);
   assert.match(r.source, /worker-->>celery__Celery_queue_: SUCCESS · returns 8\n/);
   assert.match(r.source, /%% sql: \d+ \{"k":"celery","q":"tasks\.reserve_stock","d":"sent","id":"[^"]+","queue":"celery","a":\[\["order_id","1001"\],\["item","'tea'"\],\["qty","2"\]\]\}/);
@@ -1236,7 +1236,7 @@ for msg in KafkaConsumer("time.weeks", group_id="billing"):
   assert.notEqual(billing.trace, time.trace, "no traceparent travelled with it");
   const all = stitchRecordings(docs);
   assert.equal(all.length, 1, "one flow: the request and its consumer");
-  assert.match(all[0].source, /time__Weeks-\)event_outbox__time_db_: event WeekSubmitted → time\.weeks\n\s+event_outbox__time_db_-\)billing: consume from time\.weeks \(group billing\)( · [\d.]+ m?s later)?\n\s+billing->>billing__Invoices: add_week\(payload=/);
+  assert.match(all[0].source, /time__Weeks-\)event_outbox__time_db_: event WeekSubmitted → time\.weeks\n[\s\S]* +event_outbox__time_db_-\)billing: consume from time\.weeks \(group billing\)( · [\d.]+ m?s later)?\n\s+billing->>billing__Invoices: add_week\(payload=/);
 });
 
 test("a recording made where its code isn't in this folder (a container's /app) finds the same files here, unchanged", () => {

@@ -196,11 +196,12 @@ about 0.1 ms for each line of yours it runs, and 1 to 2 ms for some returns. --n
   if (opts["--container"]) {
     const sh = (argv) => cp.spawnSync("docker", argv, { encoding: "utf8" });
     let name = opts["--container"], info = sh(["inspect", name]);
-    if (info.status !== 0) { // a Compose service name?
-      const id = sh(["compose", "ps", "-q", name]).stdout?.trim().split("\n")[0];
+    if (info.status !== 0) { // a Compose service name? Its compose file is here, or where untangled up looks for it
+      const { findComposeFile } = await import("../server/compose.js"), file = findComposeFile(root);
+      const id = [[], ...(file ? [["-f", file]] : [])].map((f) => sh(["compose", ...f, "ps", "-q", name]).stdout?.trim().split("\n")[0]).find(Boolean);
       if (id) { name = id; info = sh(["inspect", name]); }
     }
-    if (info.status !== 0) { console.error(`No container named ${opts["--container"]} (docker ps lists them; a Compose service works from its project folder).`); process.exit(1); }
+    if (info.status !== 0) { console.error(`No running container named ${opts["--container"]}, and no Compose service of that name in ${root} (docker ps lists the containers).`); process.exit(1); }
     const c = JSON.parse(info.stdout)[0];
     let pid = opts.pids[0] || "1";
     // The program may be behind an init or a shell: the first Python or Node process at or below that one
@@ -274,7 +275,9 @@ about 0.1 ms for each line of yours it runs, and 1 to 2 ms for some returns. --n
     const py = opts["--python"] || pyOf(pid[0]) || process.env.PYTHON || (process.platform === "win32" ? "python" : "python3");
     attachCmd = () => { let ok = null; for (const p of pid) { const r = cp.spawnSync(py, [tracer, "attach", p, "--runs", runs, ...(opts["--root"] ? ["--root", opts["--root"]] : []), ...common], { stdio: "inherit" }); if (r.error) { console.error(r.error.message); process.exit(1); } ok = ok === 0 ? 0 : r.status; } return { status: ok }; };
     detachAll = () => { for (const p of pid) cp.spawnSync(py, [tracer, "detach", p, "--children"], { stdio: "inherit" }); };
-    const all = processes(), python = (p) => /python/i.test(String((all.get(Number(p)) || {}).exe || "").split(/[\\/]/).pop());
+    const all = processes(), gone = all.size ? pid.filter((p) => !all.has(Number(p))) : [];
+    if (gone.length) { console.error(`There's no process ${gone.join(" or ")}.`); process.exit(1); }
+    const python = (p) => /python/i.test(String((all.get(Number(p)) || {}).exe || "").split(/[\\/]/).pop());
     const node = pid.filter((p) => !python(p) && targets(all, Number(p), !opts["--no-children"]).length);
     if (node.length) { // Node programs (and with them, perhaps, Python ones)
       const attachedTo = [...new Set(node.flatMap((p) => targets(all, Number(p), !opts["--no-children"])))];
@@ -301,6 +304,7 @@ about 0.1 ms for each line of yours it runs, and 1 to 2 ms for some returns. --n
     }
   }
   const r = attachCmd();
+  if (r.status === 5) { console.error("Its requests go to the page of the untangled command that is recording it. To start over, stop that one first."); process.exit(1); }
   if (r.status !== 0) process.exit(r.status || 1);
   const timer = sync ? setInterval(sync, 2000) : null;
   const { createLocalApp } = await import("../server/local.js");
@@ -444,6 +448,7 @@ routes that weren't recorded this time are kept.
     process.exit(0);
   }
   const out = take("-o") || take("--out") || "docs/flows", runs = take("--runs"), only = take("--only"), values = has("--values"), clean = has("--clean"), asJson = has("--json");
+  has("--no-open"); // nothing is opened: fine
   const odd = rest.find((a) => a.startsWith("-"));
   if (odd || rest.length > 1) { console.error(`Unknown option ${odd || rest[1]}. See: untangled docs --help`); process.exit(1); }
   let root;
@@ -496,7 +501,7 @@ untangled.json, to check and edit:
 (.venv, venv) is used when there is one; or set "python". uvicorn's, hypercorn's, Flask's and Django's reloaders
 are followed (the server they restart is recorded too); other servers' --reload is left out while recording.
 Node services (node, npm start, npx, nodemon...) are recorded too: their requests, calls out, database calls, and your
-functions line by line (loaded with NODE_OPTIONS=--import; Node 18.19 or newer).
+functions line by line (loaded with NODE_OPTIONS=--require; Node 18.19 or newer).
 
 The recordings are kept outside the folder, in ~/.untangled/projects/ (UNTANGLE_HOME moves it): the newest 2,000
 requests, for 7 days, up to 500 MB; a request polled again and again as it was keeps its newest 3. Change that in
@@ -521,9 +526,12 @@ To record or skip particular services: { "compose": { "record": ["name"], "skip"
   const { readConfig, detectServices, writeConfig, startServices, describeService, CONFIG } = await import("../server/up.js");
   const dryRun = has("--dry-run"), noOpen2 = has("--no-open"), only = take("--only"), port = Number(take("--port")) || 4747;
   const composeFile = take("--compose-file");
-  const root = realpath(path.resolve(rest[0] || "."));
   const useCompose = has("--compose") || !!composeFile, useLocal = has("--local"), noLines = has("--no-lines");
   const varsPerLine = take("--vars-per-line");
+  const odd = rest.find((a) => a.startsWith("-")) || rest[1]; // what's left is the folder
+  if (odd) { console.error(`Unknown option ${odd}. See: untangled up --help`); process.exit(1); }
+  if (rest[0] && !fs.existsSync(rest[0])) { console.error(`There's no folder ${rest[0]}.`); process.exit(1); }
+  const root = realpath(path.resolve(rest[0] || "."));
   if (varsPerLine != null) {
     if (!/^\d+$/.test(varsPerLine)) { console.error("--vars-per-line takes a number (0: every turn of a loop)."); process.exit(1); }
     process.env.UNTANGLE_VARS_PER_LINE = varsPerLine; // the services inherit it; with Compose it goes into their containers
@@ -536,7 +544,7 @@ To record or skip particular services: { "compose": { "record": ["name"], "skip"
     let cfg;
     const found = detectServices(root);
     if (!found.length) {
-      console.error(`Couldn't find any services in ${root}.\nList them in ${CONFIG}, like:\n  { "services": [ { "name": "api", "dir": "api", "run": "uvicorn main:app --port 8000" } ] }`);
+      console.error(`Couldn't find any services in ${root}.\nLooked in it and the folders in it for: a compose file, a Procfile, a Django project, a Python file that starts a server, a FastAPI, Starlette or Flask app (or a create_app() that makes one), a Celery app, and a package.json with a start script.\nTell Untangle how to start yours in a file named ${CONFIG} there, like:\n  { "services": [ { "name": "api", "dir": "api", "run": "uvicorn main:app --port 8000" } ] }`);
       process.exit(1);
     }
     console.log(`Found ${found.length} service${found.length === 1 ? "" : "s"}:`);
@@ -585,7 +593,7 @@ To record or skip particular services: { "compose": { "record": ["name"], "skip"
     keptLine(store, root);
     process.exit(0);
   });
-  process.on("SIGTERM", async () => { await running.stop(); process.exit(0); });
+  for (const signal of ["SIGTERM", "SIGHUP"]) process.on(signal, async () => { await running.stop(); process.exit(0); }); // SIGHUP: its terminal was closed
   await new Promise(() => {}); // runs until Ctrl+C (above): the editor start-up below is for the other commands
 }
 if (args[0] === "check") {
@@ -639,13 +647,11 @@ else if (isDiagram) {
   openPath = "/f/" + path.relative(root, target).split(path.sep).map(encodeURIComponent).join("/");
 } else if (isMarkdown) {
   if (!fs.existsSync(target)) { console.error(`${args[0]} doesn't exist.`); process.exit(1); }
-  const { findMermaidBlocks } = await import("../server/markdown.js");
-  const blocks = findMermaidBlocks(fs.readFileSync(target, "utf8"));
-  if (!blocks.length) { console.error(`${args[0]} has no \`\`\`mermaid blocks to edit.`); process.exit(1); }
   const cwd = process.cwd();
   root = target.startsWith(cwd + path.sep) ? cwd : path.dirname(target);
   const rel = path.relative(root, target).split(path.sep).join("/");
-  // Opens the document in the Markdown viewer, with each diagram live in place.
+  // Opens the document in the Markdown viewer, with each diagram live in place (it may have none: untangled docs' page
+  // for one service links to them).
   openPath = "/m/" + rel.split("/").map(encodeURIComponent).join("/");
 } else { console.error(`${args[0]} is not a folder, a .mmd file or a Markdown file.`); process.exit(1); }
 

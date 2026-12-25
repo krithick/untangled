@@ -4,8 +4,9 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import net from "node:net";
 import { spawn, spawnSync } from "node:child_process";
-import { splitCommand, recorderArgs, detectServices, readConfig, winQuote, describeService } from "../server/up.js";
+import { splitCommand, recorderArgs, detectServices, readConfig, winQuote, describeService, asInFile } from "../server/up.js";
 import { createLocalApp, createIngestApp } from "../server/local.js";
 import { RecordingStore, storeDir } from "../server/store.js";
 
@@ -228,7 +229,7 @@ test("Compose: the compose file is found in a folder below (deploy/compose/), an
   assert.deepEqual(by.views.command.slice(0, 3), ["uv", "run", "python"]);
   assert.deepEqual(by.views.command.slice(-3), ["-m", "uvicorn", "views_service.main:app"]);
   assert.deepEqual(plan.override.services.views.entrypoint, [], "the uv entrypoint is folded into the command");
-  assert.deepEqual([by.tool.recorded, plan.override.services.tool.command, plan.override.services.tool.environment.NODE_OPTIONS.includes("untangle-node.mjs")], [true, undefined, true],
+  assert.deepEqual([by.tool.recorded, plan.override.services.tool.command, plan.override.services.tool.environment.NODE_OPTIONS.includes("untangle-node.cjs")], [true, undefined, true],
     "uv run node: Node, recorded through NODE_OPTIONS, its command as it was");
 });
 
@@ -450,9 +451,9 @@ test("Node services are found (a start script, or a file that starts a server) a
   const plan = planCompose(config, { runs: "/inbox", tracer: "/t.py", nodeRecorder: "/u/untangle-node.mjs", collector: { url: "http://host.docker.internal:1/api/ingest", token: "t" }, hostGateway: true });
   const web = plan.override.services.web;
   assert.equal(web.command, undefined, "its own command, as it is");
-  assert.equal(web.environment.NODE_OPTIONS, "--max-old-space-size=512 --import=file:///untangled/untangle-node.mjs", "the service's own NODE_OPTIONS kept");
+  assert.equal(web.environment.NODE_OPTIONS, "--max-old-space-size=512 --require /untangled/untangle-node.cjs", "the service's own NODE_OPTIONS kept");
   assert.deepEqual([web.environment.UNTANGLE_SERVICE, web.environment.UNTANGLE_ROOT, web.environment.UNTANGLE_COLLECTOR], ["web", "/srv/web", "http://host.docker.internal:1/api/ingest"]);
-  assert.deepEqual(web.volumes.map((v) => v.replace(/^.*?:(?=\/untangled)/, "")), ["/untangled/untangle-node.mjs:ro", "/untangled/node_modules/acorn:ro", "/untangled/runs"]);
+  assert.deepEqual(web.volumes.map((v) => v.replace(/^.*?:(?=\/untangled)/, "")), ["/untangled/untangle-node.mjs:ro", "/untangled/untangle-node.cjs:ro", "/untangled/node_modules/acorn:ro", "/untangled/runs"]);
   assert.ok(plan.services.find((s) => s.name === "web").recorded);
   assert.equal(web.environment.UNTANGLE_LINES, "1", "line by line, unless --no-lines");
   const callsOnly = planCompose(config, { runs: "/inbox", tracer: "/t.py", nodeRecorder: "/u/untangle-node.mjs", lines: false });
@@ -468,4 +469,49 @@ test("up --dry-run says how each service would start and whether it's recorded, 
   assert.match(line({ run: "node a.js", record: false }), /note: not recorded \("record": false\)/);
   assert.match(line({ run: "redis-server" }), /note: not recorded: started as it is/);
   assert.match(line({ run: "python" }), /^x: can't be started: /);
+});
+
+test("services are found where they have to be run from: a package's relative imports, a folder shared by services, create_app(), Celery", () => {
+  const found = (files) => { const dir = tmp("home"); write(dir, files); return { dir, list: detectServices(dir).map((s) => [s.name, s.dir, s.run]) }; };
+  const shop = found({ "app/__init__.py": "", "app/main.py": "from fastapi import FastAPI\nfrom . import models\nfrom .routers import books\n\napp = FastAPI()\n", "app/models.py": "", "app/routers/books.py": "" });
+  assert.deepEqual(shop.list, [[path.basename(shop.dir), ".", "uvicorn app.main:app --port 8000"]], "from . import: run from the folder the package is in, and it's the project itself");
+  const win = process.platform === "win32" ? " --pool=solo" : "";
+  assert.deepEqual(found({
+    "api/app.py": "from flask import Flask\nfrom common.db import connect\nfrom api.routes.orders import bp\n\ndef create_app():\n    app = Flask(__name__)\n    return app\n", "api/routes/orders.py": "bp = 1\n", "common/db.py": "",
+    "worker/celery_app.py": "from celery import Celery\ncelery = Celery('worker')\n", "worker/tasks.py": "from worker.celery_app import celery\nfrom common.db import connect\n\n@celery.task\ndef send(): pass\n",
+  }).list, [["api", ".", "flask --app api.app:create_app run --port 8000"], ["worker", ".", `celery -A worker.tasks worker --loglevel=info${win}`]], "the worker starts with the file that has the tasks");
+  assert.deepEqual(found({ "shop/__init__.py": "from flask import Flask\n\ndef create_app(config=None):\n    return Flask(__name__)\n" }).list.map((s) => s.slice(1)), [[".", "flask --app shop:create_app run --port 8000"]]);
+  assert.deepEqual(found({ "api/main.py": "from fastapi import FastAPI\ndef create_app(db):\n    return FastAPI()\n" }).list, [], "one that needs arguments can't be started by name");
+  assert.deepEqual(found({ "api/main.py": "import redis\nfrom fastapi import FastAPI\napp = FastAPI()\n", "redis/redis.conf": "" }).list, [["api", "api", "uvicorn main:app --port 8000"]], "a folder of settings isn't the redis it imports");
+  assert.deepEqual(found({ "proj/celery.py": "from celery import Celery\napp = Celery('proj', include=['proj.tasks'])\n", "proj/tasks.py": "from .celery import app\n@app.task\ndef a(): pass\n" }).list.map((s) => s.slice(1)), [[".", `celery -A proj.celery worker --loglevel=info${win}`]]);
+});
+
+test("where Node shows the line an error came from, it's the one in the file, not what the recorder made of it", () => {
+  const dir = tmp("as-in-file"), file = path.join(dir, "server.js");
+  fs.writeFileSync(file, "function start() {\n  throw new Error('no database');\n}\n");
+  const clean = asInFile();
+  assert.deepEqual([`${file}:2`, "  __untangle$f&&__untangle$f.l(2,{});throw new Error('no database');", "      ^", "", "Error: no database", "    at start"].map(clean), [`${file}:2`, "  throw new Error('no database');", null, "", "Error: no database", "    at start"]);
+  assert.deepEqual([`${file}:2`, "  throw 1", "  ^"].map(asInFile()), [`${file}:2`, "  throw 1", "  ^"], "other output stays as it is");
+});
+
+test("untangled up: options before the folder, what a stopped service says, and Ctrl+C stops what npm started too", { skip: process.platform === "win32" && "signals", timeout: 60000 }, async () => {
+  const dir = tmp("up-stop"), cli = path.join(import.meta.dirname, "..", "bin", "untangle.js");
+  const port = await new Promise((r) => { const s = net.createServer().listen(0, "127.0.0.1", () => { const p = s.address().port; s.close(() => r(p)); }); });
+  write(dir, { "web/package.json": JSON.stringify({ scripts: { start: "node server.js" } }), "web/server.js": `require("http").createServer((q, s) => s.end("hi")).listen(${port}, "127.0.0.1");\n`,
+    "broken/package.json": JSON.stringify({ scripts: { start: "node server.js" } }), "broken/server.js": "function start() {\n  throw new Error('no database');\n}\nstart();\n" });
+  const env = { ...process.env, UNTANGLE_HOME: tmp("up-stop-home") }, run = (...args) => spawnSync(process.execPath, [cli, "up", ...args], { cwd: dir, env, encoding: "utf8" });
+  assert.match(run("--no-lines", "--dry-run").stdout, /web/, "--no-lines isn't the folder's name");
+  assert.match(run("--nope").stderr, /Unknown option --nope/);
+  const up = spawn(process.execPath, [cli, "up", "--no-open", "--no-lines", "--port", String(port + 1)], { cwd: dir, env });
+  let out = ""; up.stdout.on("data", (d) => { out += d; }); up.stderr.on("data", (d) => { out += d; });
+  const answers = async () => { try { return await (await fetch(`http://127.0.0.1:${port}/`, { headers: { connection: "close" } })).text(); } catch { return null; } };
+  const until = async (ok) => { for (let i = 0; i < 200; i++) { if (await ok()) return; await new Promise((r) => setTimeout(r, 100)); } throw new Error(out); };
+  await until(async () => (await answers()) === "hi" && /broken \| ended by itself/.test(out));
+  assert.match(out, /broken \| ended by itself \(exit code 1\)/);
+  assert.match(out, /broken \| {3}throw new Error\('no database'\);/, "the line as it's in the file");
+  const t = Date.now();
+  up.kill("SIGINT"); // only Untangle's own process, as an editor's stop button does
+  await new Promise((r) => up.once("exit", r));
+  assert.equal(await answers(), null, "npm, its shell and the server have all stopped");
+  assert.ok(Date.now() - t < 9000, "without waiting to be killed");
 });

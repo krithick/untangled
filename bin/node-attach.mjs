@@ -215,7 +215,7 @@ async function main([pids, settings, ...flags]) {
   const all = processes(), base = JSON.parse(settings), wanted = new Set();
   for (const p of pids.split(",").map(Number)) for (const t of targets(all, p, !flags.includes("--no-children"))) wanted.add(t);
   if (!wanted.size) { process.stderr.write(`untangled: there's no Node process ${pids}.\n`); return 1; }
-  let ok = 0, denied = 0;
+  let ok = 0, denied = 0, had = 0;
   for (const pid of wanted) {
     try {
       const r = await attachTo(pid, all.get(pid), base);
@@ -224,12 +224,12 @@ async function main([pids, settings, ...flags]) {
       else if (r.wasOpen) process.stdout.write(`untangled: recording process ${pid}: requests, calls out and database calls, but not your functions, because its inspector was open already (--inspect) and each of Untangle's breakpoints would stop the program in a connected debugger\n`);
       else if (r.error) process.stdout.write(`untangled: recording process ${pid}: requests, calls out and database calls, but not your functions (${r.error})\n`);
       else process.stdout.write(`untangled: recording process ${pid}: ${r.functions} functions in ${r.files} file${r.files === 1 ? "" : "s"}${r.gone ? ` (${r.gone} more aren't in its memory any more: it only used them while it started)` : ""}\n`);
-      ok++;
+      if (r.up || r.already) had++; else ok++;
     } catch (e) {
       if (e.code === "EPERM") denied++;
       process.stderr.write(`untangled: couldn't attach to process ${pid}: ${e.message}\n`);
     }
   }
-  return ok ? 0 : denied ? 4 : 1;
+  return ok ? 0 : denied ? 4 : had ? 5 : 1; // 5: all of them are being recorded already
 }
 if (process.argv[1] && pathToFileURL(fs.realpathSync(process.argv[1])).href === import.meta.url) main(process.argv.slice(2)).then((code) => { process.exitCode = code; });

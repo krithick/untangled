@@ -15,7 +15,6 @@ sequenceDiagram
     gateway->>gateway__server: createServer callback(req, res)
     gateway__server->>gateway__server: paymentsUp()
     gateway__server->>gateway__server: anonymous(resolve)
-    gateway__server->>gateway__server: get callback(res)
     rect rgba(220,38,38,0.08)
         gateway__server->>payments: GET /
         loop repeated
@@ -30,6 +29,5 @@ sequenceDiagram
 %% code: 2 gateway/server.mjs:31 else if (req.method === "GET" && req.url === "/status") out = { status: 200, body: { payments: await paymentsUp() } },
 %% code: 3 gateway/server.mjs:23 return new Promise((resolve) => {
 %% code: 4 gateway/server.mjs:24 http.get(PAYMENTS + "/", (res) => { res.resume(), resolve(true), }).on("error", () => resolve(false)), // any answer: it
-%% code: 5 gateway/server.mjs:24 http.get(PAYMENTS + "/", (res) => { res.resume(), resolve(true), }).on("error", () => resolve(false)), // any answer: it
-%% code: 6 payments/app.py:44 def log_message(self, *args):
-%% code: 8 gateway/server.mjs:23
+%% code: 5 payments/app.py:44 def log_message(self, *args):
+%% code: 7 gateway/server.mjs:23 return new Promise((resolve) => {

@@ -94,7 +94,7 @@ Check that `re` doesn't also match non-data lines (titles, sections, settings). 
 Example: hexagon, written `id{{text}}` in Mermaid. All in `editor.js`.
 
 1. **Name it.** Add `hex:"Hexagon"` to `SHAPES` and `hex:["{{","}}"]` to `WRAP` (how it's written back).
-2. **Parse it.** Add an alternative to `NODE_RE` and its group number to the map in `parseFlow`'s `def()`. Put `\{\{([^}]*)\}\}` **before** the plain `\{([^}]*)\}` alternative, or `{{` will be read as a diamond. Adding a group shifts the later group numbers, so update the map (`{3:"sub", 4:"stadium", ...}`) and the list of indexes it scans.
+2. **Parse it.** Add an alternative to `NODE_RE` and its group number to the map in `parseFlow`'s `def()`. Put `\{\{([^}]*)\}\}` **before** the plain `\{([^}]*)\}` alternative, or `{{` will be read as a diamond. Adding a group shifts the later group numbers, so update the map (`{3:"sub", 4:"stadium", ...}`; the cylinder, `[(text)]`, is a finished example) and the list of indexes it scans.
 3. **Size it.** Add a branch in `measure()` if it needs more room than a rectangle.
 4. **Draw it.** In `renderInner()`, in the flowchart branch, add the SVG for the shape. Give the element `class="fn-shape hex"` and `data-hit="node:${n.id}"` so it's selectable and styled.
 5. **Attach lines.** If the outline isn't a rectangle, add a case to `border()`, and add the shape to `POINTY` if lines should all meet at the middle of a side.

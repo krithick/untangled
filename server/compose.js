@@ -156,9 +156,9 @@ export function planCompose(config, { runs, images = {}, record = [], skip = [],
       if (!hostRoot) plan.notes.push("its code isn't mounted from this folder: the debugger shows the same files here if it finds them, else what the recording kept");
       const own = svc.environment && svc.environment.NODE_OPTIONS;
       override.services[name] = {
-        environment: { ...recorderEnv(), ...sendTo, NODE_OPTIONS: `${own ? own + " " : ""}--import=file:///untangled/untangle-node.mjs`, UNTANGLE_SERVICE: name,
+        environment: { ...recorderEnv(), ...sendTo, NODE_OPTIONS: `${own ? own + " " : ""}--require /untangled/untangle-node.cjs`, UNTANGLE_SERVICE: name,
           UNTANGLE_ROOT: root, ...(hostRoot ? { UNTANGLE_HOST_ROOT: hostRoot } : {}), UNTANGLE_RUNS: "/untangled/runs", UNTANGLE_LINES: lines ? "1" : "" },
-        volumes: [`${nodeRecorder}:/untangled/untangle-node.mjs:ro`, `${ACORN}:/untangled/node_modules/acorn:ro`, `${runs}:/untangled/runs`],
+        volumes: [`${nodeRecorder}:/untangled/untangle-node.mjs:ro`, `${nodeRecorder.replace(/\.mjs$/, ".cjs")}:/untangled/untangle-node.cjs:ro`, `${ACORN}:/untangled/node_modules/acorn:ro`, `${runs}:/untangled/runs`],
         ...hosts,
       };
       continue;

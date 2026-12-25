@@ -17,6 +17,9 @@ function ago(t) {
 const ms = (v) => (v >= 1000 ? `${(v / 1000).toFixed(1)} s` : v >= 10 ? `${Math.round(v)} ms` : `${Number(v).toFixed(1)} ms`);
 const plural = (n, w) => `${n} ${w}${n === 1 ? "" : "s"}`;
 const failed = (n) => (n ? ` · <span class="bad">${n} failed</span>` : "");
+/* How a request was answered: "200", "404"; an error it raised on the way is red only when that's why it failed. */
+const answered = (h) => (h.status == null || h.status === "OK" || h.status === "SUCCESS" ? "" : `<span class="st${h.status >= 500 || !/^\d+$/.test(h.status) ? " bad" : h.status >= 400 ? " warn" : ""}" title="How it was answered">${esc(h.status)}</span> · `);
+const raised = (h) => (!h.errors ? "" : typeof h.status === "number" && h.status < 500 ? ` · ${plural(h.errors, "error")} handled` : ` · <span class="bad">${plural(h.errors, "error")}</span>`);
 const argText = (args) => args.map(([n, v]) => `${n}=${v}`).join(", ");
 const size = (b) => (b >= 1024 * 1024 ? `${(b / 1024 / 1024).toFixed(b >= 100 * 1024 * 1024 ? 0 : 1)} MB` : `${Math.max(1, Math.round(b / 1024))} KB`);
 function storeText(st) {
@@ -45,9 +48,9 @@ function render() {
   if (empty) return;
   let rows;
   if (tab === "hits") {
-    const list = useful.filter((h) => has(h.title, ...h.services));
+    const list = useful.filter((h) => has(h.title, h.status, ...h.services));
     rows = list.map((h) => `<li class="with-dbg"><button class="row" data-trace="${esc(h.trace)}" title="Open its flow as a diagram"><span class="fname"><b>${esc(h.title)}</b><span class="svc">${esc(h.services.join(" → "))}</span></span>` +
-      `<span class="fmeta">${plural(h.calls, "call")}${failed(h.errors)} · ${ms(h.duration)} · ${ago(h.startedAt)}${foldedText(h.folded)}</span></button>` +
+      `<span class="fmeta">${answered(h)}${plural(h.calls, "call")}${raised(h)} · ${ms(h.duration)} · ${ago(h.startedAt)}${foldedText(h.folded)}</span></button>` +
       `<button class="dbg-link pin" data-pin="${esc(h.trace)}" aria-pressed="${!!h.pinned}" title="${h.pinned ? "Pinned: kept whatever the limits. Click to unpin" : "Keep it whatever the limits"}">${h.pinned ? "Pinned" : "Pin"}</button>` +
       `<a class="dbg-link" href="/debug?trace=${encodeURIComponent(h.trace)}" title="Step through it line by line">Debug</a></li>`);
   } else {

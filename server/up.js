@@ -15,17 +15,18 @@
    --root is the whole folder, so code shared between services is recorded too. No dependencies beyond Node. */
 import fs from "node:fs";
 import path from "node:path";
-import { spawn } from "node:child_process";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { spawn, spawnSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
 
 const TRACER = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "bin", "flowtrace.py");
-/* The Node recorder, loaded into a Node service with NODE_OPTIONS=--import (bin/untangle-node.mjs). */
+/* The Node recorder (bin/untangle-node.mjs), and what loads it into a Node service with NODE_OPTIONS=--require. */
 export const NODE_RECORDER = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "bin", "untangle-node.mjs");
+export const NODE_LOADER = NODE_RECORDER.replace(/\.mjs$/, ".cjs");
 const NODE_PROGRAMS = new Set(["node", "nodejs", "npm", "npx", "yarn", "pnpm", "nodemon", "ts-node", "tsx", "nest", "next"]);
 /** Does this command start Node (node, npm start, npx, nodemon...)? Its first word, without a path or .cmd/.exe. */
 export const looksNode = (tokens) => !!tokens && !!tokens.length && NODE_PROGRAMS.has(String(tokens[0]).split(/[\\/]/).pop().replace(/\.(cmd|exe|ps1)$/i, "").toLowerCase());
 /** NODE_OPTIONS with the Node recorder added to what was there. */
-export const withNodeRecorder = (existing) => `${existing ? existing + " " : ""}--import=${pathToFileURL(NODE_RECORDER).href}`;
+export const withNodeRecorder = (existing, loader = NODE_LOADER) => `${existing ? existing + " " : ""}--require "${loader.replace(/\\/g, "/")}"`; // in quotes a backslash would escape
 export const CONFIG = "untangled.json";
 const SKIP = new Set(["node_modules", "venv", "env", "__pycache__", "site-packages", "dist", "build", "docs", "doc", "tests", "test",
   "untangled-runs", "migrations", "static", "templates", "scripts", "notebooks"]);
@@ -115,8 +116,28 @@ export function findPython(root, dir, given) {
   return process.env.PYTHON || (process.platform === "win32" ? "python" : "python3");
 }
 
-/** What looks like a service in one folder: [{ run, why }] (a Procfile may give several). */
-function detectIn(dir, port) {
+/* A function that makes the app, instead of a variable that holds it: create_app() */
+const FACTORY = /^def (create_app|make_app|get_app)\s*\(([^)]*)\)/m;
+const factoryIn = (text) => { const m = FACTORY.exec(text); return m && m[2].split(",").every((p) => !p.trim() || /[=*]/.test(p)) ? m[1] : null; }; // called without arguments
+const hasPython = (d) => { try { return fs.readdirSync(d).some((f) => f.endsWith(".py")); } catch { return false; } };
+/** The folder a Python file has to be run from for its imports to be found, between its own and root: "from . import
+    models" needs the one its package is in, "from common.db import connect" the one with common in it. */
+function homeOf(root, dir, text, file = "") {
+  let home = /^(__init__|celery)\.py$/.test(path.basename(file)) && dir !== root ? path.dirname(dir) : dir; // a package's own file; one that would hide the library
+  const up = (d) => { if (d.length < home.length) home = d; };
+  const dots = Math.max(0, ...[...text.matchAll(/^\s*from\s+(\.+)[\w.]*\s+import\b/gm)].map((m) => m[1].length));
+  if (dots) { let d = dir; for (let i = 0; i < dots && d !== root; i++) d = path.dirname(d); up(d); }
+  for (const m of text.matchAll(/^\s*(?:from\s+(\w+)[\w.]*\s+import\b|import\s+(\w+))/gm)) {
+    const name = m[1] || m[2];
+    for (let d = dir; ; d = path.dirname(d)) {
+      if (fs.existsSync(path.join(d, `${name}.py`)) || (isDir(path.join(d, name)) && hasPython(path.join(d, name)))) { up(d); break; }
+      if (d === root || d === path.dirname(d)) break;
+    }
+  }
+  return home;
+}
+/** What looks like a service in one folder: [{ run, why, dir }] (a Procfile may give several). dir: where to run it. */
+function detectIn(dir, port, root = dir) {
   const procfile = path.join(dir, "Procfile");
   if (fs.existsSync(procfile)) {
     const procs = readSmall(procfile).split("\n").map((l) => l.match(/^([\w-]+)\s*:\s*(.+)$/)).filter(Boolean)
@@ -129,19 +150,52 @@ function detectIn(dir, port) {
   const ordered = [...PREFERRED.filter((f) => files.includes(f)), ...files.filter((f) => !PREFERRED.includes(f)).sort()];
   for (const f of ordered) {
     const text = readSmall(path.join(dir, f));
-    if (MAIN.test(text) && (PREFERRED.includes(f) || SERVES.test(text))) return [{ run: `python ${f}`, why: `${f} starts it` }];
+    if (!MAIN.test(text) || !(PREFERRED.includes(f) || SERVES.test(text))) continue;
+    const home = homeOf(root, dir, text);
+    return [home === dir ? { run: `python ${f}`, why: `${f} starts it` } : { run: `python -m ${moduleOf(home, path.join(dir, f))}`, why: `${f} starts it`, dir: home }];
   }
   // An ASGI or Flask app without a __main__ block: in this folder, or a package one level down (app/main.py).
   const candidates = [...ordered.map((f) => [f]), ...fs.readdirSync(dir).filter((d) => !d.startsWith(".") && !SKIP.has(d) && isDir(path.join(dir, d)) && fs.existsSync(path.join(dir, d, "__init__.py")))
-    .flatMap((d) => ["main.py", "app.py", "api.py", "server.py"].filter((f) => fs.existsSync(path.join(dir, d, f))).map((f) => [d, f]))];
+    .flatMap((d) => ["main.py", "app.py", "api.py", "server.py", "__init__.py"].filter((f) => fs.existsSync(path.join(dir, d, f))).map((f) => [d, f]))];
   for (const parts of candidates) {
-    const text = readSmall(path.join(dir, ...parts)), mod = parts.join(".").replace(/\.py$/, "");
+    const file = path.join(dir, ...parts), text = readSmall(file), home = homeOf(root, path.dirname(file), text, file), from = home.length < dir.length ? home : dir;
+    const at = { dir: from, port: true }, mod = moduleOf(from, file), where = parts.join("/"), make = factoryIn(text);
     let m = ASGI_APP.exec(text);
-    if (m) return [{ run: `uvicorn ${mod}:${m[1]} --port ${port()}`, why: `${m[2]} app in ${parts.join("/")}`, port: true }];
+    if (m) return [{ run: `uvicorn ${mod}:${m[1]} --port ${port()}`, why: `${m[2]} app in ${where}`, ...at }];
     m = FLASK_APP.exec(text);
-    if (m) return [{ run: `flask --app ${mod}:${m[1]} run --port ${port()}`, why: `Flask app in ${parts.join("/")}`, port: true }];
+    if (m) return [{ run: `flask --app ${mod}:${m[1]} run --port ${port()}`, why: `Flask app in ${where}`, ...at }];
+    if (make && /\bFlask\(/.test(text)) return [{ run: `flask --app ${mod}:${make} run --port ${port()}`, why: `Flask app made by ${make}() in ${where}`, ...at }];
+    if (make && /\b(FastAPI|Starlette)\(/.test(text)) return [{ run: `uvicorn ${mod}:${make} --factory --port ${port()}`, why: `app made by ${make}() in ${where}`, ...at }];
   }
   return detectNode(dir);
+}
+const moduleOf = (home, file) => path.relative(home, file).split(path.sep).join(".").replace(/\.py$/, "").replace(/\.__init__$/, "");
+
+/* Celery's workers: a file that makes a Celery app. The one to start it with is the one with the tasks, when that's
+   another file and the app isn't told where they are. */
+const CELERY_APP = /^(\w+)\s*(?::\s*\w+\s*)?=\s*(?:celery\.)?Celery\(/m;
+function detectCelery(root) {
+  const files = [];
+  const go = (dir, depth) => {
+    let list; try { list = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
+    for (const e of list) {
+      if (e.isFile() && e.name.endsWith(".py") && files.length < 400) files.push(path.join(dir, e.name));
+      else if (e.isDirectory() && depth < 3 && !e.name.startsWith(".") && !SKIP.has(e.name)) go(path.join(dir, e.name), depth + 1);
+    }
+  };
+  go(root, 0);
+  const text = new Map(files.map((f) => [f, readSmall(f)])), out = [];
+  for (const [f, t] of text) {
+    const m = CELERY_APP.exec(t);
+    if (!m) continue;
+    let start = f, home = homeOf(root, path.dirname(f), t, f);
+    if (!/\binclude\s*=|autodiscover_tasks|\bimports\s*=/.test(t) && !new RegExp(`@(${m[1]}\\.task|shared_task)\\b`).test(t)) {
+      const name = path.basename(f, ".py"), users = [...text].filter(([o, x]) => o !== f && new RegExp(`^\\s*(from\\s+[\\w.]*\\b${name}\\s+import|import\\s+[\\w.]*\\b${name}\\b|from\\s+\\.\\s+import\\s+.*\\b${name}\\b)`, "m").test(x) && /@(\w+\.task|shared_task)\b/.test(x));
+      if (users.length === 1) { start = users[0][0]; const h = homeOf(root, path.dirname(start), users[0][1]); if (h.length < home.length) home = h; }
+    }
+    out.push({ dir: home, file: f, run: `celery -A ${moduleOf(home, start)} worker --loglevel=info${process.platform === "win32" ? " --pool=solo" : ""}`, why: `Celery app in ${path.relative(root, f).split(path.sep).join("/")}` });
+  }
+  return out;
 }
 
 /* A Node service: package.json's start script, else a file that starts a server. A frontend's dev server (Vite,
@@ -163,14 +217,21 @@ function detectNode(dir) {
 /** Looks for services in root's folders (or root itself, for a single app). Ports it has to pick start at 8000. */
 export function detectServices(root) {
   let next = 8000;
-  const port = () => next++;
+  const port = () => next++, rel = (d) => path.relative(root, d).split(path.sep).join("/") || ".";
   const found = [];
   const dirs = fs.readdirSync(root).filter((d) => !d.startsWith(".") && !SKIP.has(d) && isDir(path.join(root, d))).sort();
   for (const d of dirs) {
-    const hits = detectIn(path.join(root, d), port);
-    for (const h of hits) found.push({ name: hits.length > 1 ? `${d}-${h.proc}` : d, dir: d, run: h.run, why: h.why, pickedPort: !!h.port });
+    const hits = detectIn(path.join(root, d), port, root);
+    for (const h of hits) found.push({ name: hits.length > 1 ? `${d}-${h.proc}` : d, dir: h.dir ? rel(h.dir) : d, run: h.run, why: h.why, pickedPort: !!h.port });
   }
   if (!found.length) for (const h of detectIn(root, port)) found.push({ name: h.proc || path.basename(root), dir: ".", run: h.run, why: h.why, pickedPort: !!h.port });
+  if (found.length === 1 && found[0].dir === "." && /^(app|src|server|backend)$/.test(found[0].name)) found[0].name = path.basename(root); // the project itself, whose code is in app/
+  if (!found.some((s) => /\bcelery\b/.test(s.run))) for (const c of detectCelery(root)) {
+    const taken = new Set(found.map((s) => s.name)), folder = path.relative(root, path.dirname(c.file)).split(path.sep)[0];
+    let name = [folder, "worker", `${folder || path.basename(root)}-worker`].find((n) => n && !taken.has(n)) || "worker";
+    for (let n = 2; taken.has(name); n++) name = `worker-${n}`;
+    found.push({ name, dir: rel(c.dir), run: c.run, why: c.why, pickedPort: false });
+  }
   return found;
 }
 
@@ -215,9 +276,29 @@ export function describeService(root, s) {
   return `${s.name}: in ${s.dir}, ${findPython(root, path.resolve(root, s.dir), s.python)} flowtrace.py ${r.args.join(" ")}${r.notes.map((n) => `\n  note: ${n}`).join("")}`;
 }
 
+/** For a service's output, a line at a time: where Node shows the line an error came from ("/app/server.js:12", then the
+    line itself), what the recorder has written into it is left out: the line as it is in the file, without the ^^^ under it. */
+export function asInFile() {
+  let at = null, skip = false;
+  return (line) => {
+    if (skip && /^\s*\^+\s*$/.test(line)) { skip = false; return null; }
+    skip = false;
+    const place = /^(file:\/\/\S+|(?:\/|[A-Za-z]:\\).+):(\d+)$/.exec(line);
+    if (at && line.includes("__untangle")) {
+      const [, file, n] = at;
+      at = null;
+      skip = true;
+      try { return fs.readFileSync(file.startsWith("file:") ? fileURLToPath(file) : file, "utf8").split(/\r\n|\r|\n/)[n - 1] ?? line; } catch { return line; }
+    }
+    at = place;
+    return line;
+  };
+}
+
 /** Starts the services. Returns { services: () => status list, stop: () => Promise }. log(line) prints. */
 export function startServices(root, cfg, { runs, only, lines: recordLines = true, env: recorderEnv = {}, log = console.log } = {}) {
-  const width = Math.max(...cfg.services.map((s) => s.name.length));
+  const width = Math.max(...cfg.services.map((s) => s.name.length)), windows = process.platform === "win32";
+  let stopping = false;
   const color = process.stdout.isTTY && !process.env.NO_COLOR;
   const state = [];
   cfg.services.forEach((s, i) => {
@@ -236,7 +317,7 @@ export function startServices(root, cfg, { runs, only, lines: recordLines = true
       st.notes = parsed.notes;
       python = findPython(root, dir, s.python);
       child = spawn(python, [TRACER, "--requests", ...(recordLines ? ["--lines"] : []), "--runs", runs, "--service", s.name, "--root", root, ...parsed.args],
-        { cwd: dir, env: { ...process.env, ...parsed.env, ...(s.env || {}), ...recorderEnv, PYTHONUNBUFFERED: "1" }, stdio: ["ignore", "pipe", "pipe"] });
+        { cwd: dir, env: { ...process.env, ...parsed.env, ...(s.env || {}), ...recorderEnv, PYTHONUNBUFFERED: "1" }, stdio: ["ignore", "pipe", "pipe"], detached: !windows });
     } else { // not Python (a Node gateway, a database...), or "record": false: started as it is, so the others can reach it
       const { tokens, env } = splitCommand(s.run);
       python = tokens[0];
@@ -250,27 +331,37 @@ export function startServices(root, cfg, { runs, only, lines: recordLines = true
         st.recorded = false;
         st.notes = ["not recorded: started as it is"];
       }
-      const opts = { cwd: dir, env: runEnv, stdio: ["ignore", "pipe", "pipe"] };
+      const opts = { cwd: dir, env: runEnv, stdio: ["ignore", "pipe", "pipe"], detached: !windows };
       // On Windows through cmd.exe (npm, yarn and the like are .cmd files), as one command line: given separately,
       // the arguments would reach it unquoted, and a path with a space in it ("C:\Program Files\...") would break
       child = process.platform === "win32" ? spawn(tokens.map(winQuote).join(" "), [], { ...opts, shell: true }) : spawn(tokens[0], tokens.slice(1), opts);
     }
     for (const n of st.notes) log(tag + "note: " + n);
     st.child = child;
-    const lines = (stream) => { let buf = ""; stream.on("data", (d) => { buf += d; let j; while ((j = buf.indexOf("\n")) >= 0) { log(tag + buf.slice(0, j).replace(/\r$/, "")); buf = buf.slice(j + 1); } }); stream.on("end", () => buf && log(tag + buf)); };
+    const lines = (stream) => { let buf = ""; const clean = asInFile(); stream.on("data", (d) => { buf += d; let j; while ((j = buf.indexOf("\n")) >= 0) { const l = clean(buf.slice(0, j).replace(/\r$/, "")); if (l !== null) log(tag + l); buf = buf.slice(j + 1); } }); stream.on("end", () => buf && log(tag + buf)); };
     lines(child.stdout); lines(child.stderr);
     child.on("spawn", () => { st.state = "running"; st.pid = child.pid; });
     child.on("error", (e) => { st.state = "failed"; st.error = e.code === "ENOENT" ? `Couldn't find ${python}.${parsed ? ` Set "python" for this service in ${CONFIG}.` : ""}` : e.message; log(tag + st.error); });
-    child.on("exit", (code, signal) => { if (st.state !== "failed") st.state = "exited"; st.code = code ?? signal; });
+    child.on("exit", (code, signal) => {
+      if (st.state !== "failed") st.state = "exited";
+      st.code = code ?? signal;
+      if (stopping) log(`${tag}stopped`);
+      else log(`${tag}ended by itself (${signal || `exit code ${code}`}): it isn't running or recorded any more${code ? ". Its last lines above say why" : ""}`);
+    });
   });
   const services = () => state.map(({ child, ...s }) => s);
+  // Each service is started as the leader of a process group of its own (not on Windows), so what it starts in turn
+  // (npm: a shell, which starts node) is told to stop as well, once each, whether or not this has a terminal
+  const tell = (st, signal) => { try { if (windows) st.child.kill(signal); else process.kill(-st.child.pid, signal); return true; } catch { return false; } };
   async function stop() {
-    const alive = state.filter((s) => s.child && s.child.exitCode === null && s.child.signalCode === null);
-    const exited = alive.map((s) => new Promise((r) => s.child.once("exit", r)));
-    for (const s of alive) { try { s.child.kill("SIGINT"); } catch { /* gone */ } }
-    const timer = setTimeout(() => alive.forEach((s) => { try { s.child.kill("SIGKILL"); } catch { /* gone */ } }), 10000);
-    await Promise.all(exited);
-    clearTimeout(timer);
+    stopping = true;
+    const mine = state.filter((s) => s.child && s.child.pid);
+    if (windows) for (const s of mine) if (s.recorded !== undefined && s.child.exitCode === null) spawnSync("taskkill", ["/pid", String(s.child.pid), "/t", "/f"], { stdio: "ignore" }); // started through cmd.exe
+    for (const s of mine) tell(s, "SIGINT");
+    const running = () => mine.filter((s) => (windows ? s.child.exitCode === null && s.child.signalCode === null : tell(s, 0)));
+    for (let waited = 0; running().length && waited < 10000; waited += 50) await new Promise((r) => setTimeout(r, 50));
+    for (const s of running()) tell(s, "SIGKILL");
   }
+  process.once("exit", () => { if (!stopping) for (const s of state) if (s.child && s.child.pid) tell(s, "SIGTERM"); }); // ended some other way
   return { services, stop };
 }

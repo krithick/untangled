@@ -4,7 +4,7 @@
    The recordings are the same as the Python recorder's (bin/flowtrace.py), sent to Untangle (UNTANGLE_COLLECTOR,
    with UNTANGLE_TOKEN) or written to UNTANGLE_RUNS when it can't be reached.
 
-   Loaded before the program: node --import <this file's URL> app.js. `untangled up` does it through NODE_OPTIONS, so
+   Loaded before the program: node --require untangle-node.cjs app.js (see there why not --import). `untangled up` does it through NODE_OPTIONS, so
    it also reaches the node that npm start, nodemon or a cluster's workers start.
 
    How:
@@ -109,6 +109,81 @@ export function parse(source, sourceType, more = {}) {
   try { return acorn.parse(source, { ...options, locations: true, ...more }); } catch { return null; }
 }
 
+/* ---------------- compiled code (TypeScript, Babel): the file you wrote, from its source map ---------------- */
+
+const DIGITS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+/** A source map's mappings: for each line of the compiled code, [column, line in the source or -1, the segment's other
+    numbers as they are] in order. */
+function segmentsOf(mappings) {
+  const out = [], at = [0, 0, 0, 0, 0]; // column, source, line, column there, name
+  for (const text of mappings.split(";")) {
+    const line = [];
+    at[0] = 0;
+    let field = 0, value = 0, shift = 0;
+    const done = () => { if (field) line.push(field > 1 ? [at[0], at[2], at[1], at[3], field > 4 ? at[4] : -1] : [at[0], -1]); field = 0; };
+    for (const ch of text) {
+      if (ch === ",") { done(); continue; }
+      const n = DIGITS.indexOf(ch);
+      if (n < 0) return null;
+      value += (n & 31) * 2 ** shift;
+      if (n & 32) { shift += 5; continue; }
+      at[field++] += value % 2 ? -Math.floor(value / 2) : value / 2;
+      value = shift = 0;
+    }
+    done();
+    out.push(line);
+  }
+  return out;
+}
+function mappingsOf(segments) {
+  const at = [0, 0, 0, 0, 0];
+  const digits = (n) => { let v = n < 0 ? -n * 2 + 1 : n * 2, t = ""; do { const d = v % 32; v = Math.floor(v / 32); t += DIGITS[d + (v ? 32 : 0)]; } while (v); return t; };
+  const put = (i, n) => { const t = digits(n - at[i]); at[i] = n; return t; };
+  return segments.map((line) => { at[0] = 0; return line.map(([col, src, file, there, name]) => put(0, col) + (src < 0 ? "" : put(1, file) + put(2, src) + put(3, there) + (name < 0 ? "" : put(4, name)))).join(","); }).join(";");
+}
+const MAPPED = /\/\/[#@] sourceMappingURL=(\S+)[ \t]*(?=\s*$)/;
+/** What a compiled file was compiled from: { file, lines, lineAt(line, column) → the line there or 0, map, inline }, or
+    null when it wasn't, or its source isn't one file of this project. */
+export function written(source, file, root) {
+  const url = (MAPPED.exec(source.slice(-200)) || (source.includes("sourceMappingURL=data:") ? MAPPED.exec(source.slice(source.lastIndexOf("sourceMappingURL=data:") - 4)) : null) || [])[1];
+  if (!url) return null;
+  try {
+    const data = /^data:[^,]*?(;base64)?,(.*)$/.exec(url), at = data ? file : path.resolve(path.dirname(file), decodeURIComponent(url));
+    const map = JSON.parse(data ? (data[1] ? Buffer.from(data[2], "base64").toString("utf8") : decodeURIComponent(data[2])) : fs.readFileSync(at, "utf8"));
+    if (!Array.isArray(map.sources) || map.sources.length !== 1 || typeof map.mappings !== "string") return null; // a bundle: as it is
+    const from = map.sources[0], own = from.startsWith("file:") ? fileURLToPath(from) : path.resolve(path.dirname(at), map.sourceRoot || "", from);
+    if (!inside(own, root)) return null;
+    const lines = fs.readFileSync(own, "utf8").split(/\r\n|\r|\n/), segments = segmentsOf(map.mappings);
+    if (!segments) return null;
+    const lineAt = (line, column) => { // the last place on the line, at or before the column, that comes from the source
+      const list = segments[line - 1] || [];
+      let lo = 0, hi = list.length;
+      while (lo < hi) { const mid = (lo + hi) >> 1; if (list[mid][0] <= column) lo = mid + 1; else hi = mid; }
+      const s = list[lo - 1];
+      return s && s[1] >= 0 && s[1] < lines.length ? s[1] + 1 : 0;
+    };
+    const any = (line, from, to) => (segments[line - 1] || []).some((s) => s[1] >= 0 && s[0] >= from && s[0] < to);
+    return { file: own, lines, lineAt, any, map, segments, inline: data ? url : null };
+  } catch { return null; }
+}
+/** Gives each node of a tree the lines it has in the source it was compiled from (0: what the compiler added). */
+export function asWritten(ast, from) {
+  const go = (n) => {
+    if (n.loc) {
+      const { start, end } = n.loc, added = /Function/.test(n.type) && start.line === end.line && !from.any(start.line, start.column, end.column); // () => x, among what the compiler adds
+      const first = added ? 0 : from.lineAt(start.line, start.column), last = from.lineAt(end.line, Math.max(0, end.column - 1));
+      n.loc = { start: { line: first, column: start.column }, end: { line: Math.max(first, last), column: end.column } };
+    }
+    for (const k of Object.keys(n)) {
+      if (k === "loc") continue;
+      const v = n[k];
+      if (Array.isArray(v)) { for (const c of v) if (c && typeof c.type === "string") go(c); }
+      else if (v && typeof v.type === "string") go(v);
+    }
+  };
+  go(ast);
+}
+
 /** Goes through a file's functions (all but generators) and, with withLines, their statements, and tells sink where
     each thing is to be reported: the transform below writes the reports into the source, untangled attach sets
     breakpoints there. Gives the functions: [name, qualname, class, line, params, its first line, async, last line].
@@ -159,7 +234,7 @@ export function walk(ast, lines, withLines, sink) {
     let scope = outer.filter((v) => !hidden.has(v)), line = 0;
     for (const n of list) {
       if (n.directive || n.type === "FunctionDeclaration" || n.type === "EmptyStatement") continue;
-      if (n.type !== "BlockStatement" && n.loc.start.line !== line) { sink.step(n, scope, self, depth); line = n.loc.start.line; }
+      if (n.type !== "BlockStatement" && n.loc.start.line && n.loc.start.line !== line) { sink.step(n, scope, self, depth); line = n.loc.start.line; }
       inner(n, scope, self, depth);
       scope = [...scope, ...declares(n)];
     }
@@ -170,11 +245,12 @@ export function walk(ast, lines, withLines, sink) {
     let within = cls;
     if (node.type === "ClassDeclaration" || node.type === "ClassExpression") within = node.id ? node.id.name : (parent && parent.type === "VariableDeclarator" && parent.id.type === "Identifier" ? parent.id.name : "anonymous class");
     const isFn = node.type === "FunctionDeclaration" || node.type === "FunctionExpression" || node.type === "ArrowFunctionExpression";
-    if (isFn && !node.generator) {
+    if (isFn && !node.generator && node.loc.start.line) { // 0: a helper the compiler added
       const name = nameOf(node, parent, grand), method = !!parent && (parent.type === "MethodDefinition" || parent.type === "PropertyDefinition");
-      const owner = method ? cls : null, all = node.params.flatMap((p) => boundNames(p)), params = all.slice(0, 12);
+      const owner = method ? cls : null, home = cls, all = node.params.flatMap((p) => boundNames(p)), params = all.slice(0, 12);
       const line = node.loc.start.line, idx = fns.length;
-      fns.push([name, owner ? `${owner}.${name}` : name, owner, line, params, (lines[line - 1] || "").trim().slice(0, 200), node.async ? 1 : 0, node.loc.end.line]);
+      fns.push([name, owner ? `${owner}.${name}` : name, home, line, // home: a callback in a method belongs to the class too
+         params, (lines[line - 1] || "").trim().slice(0, 200), node.async ? 1 : 0, node.loc.end.line]);
       // this, in a method (not a constructor: before super() it can't be read)
       const self = (method || (parent && parent.type === "Property" && parent.method)) && node.type === "FunctionExpression" && name !== "constructor";
       sink.fn(node, idx, params, all, depth);
@@ -196,20 +272,22 @@ export function walk(ast, lines, withLines, sink) {
 }
 /** The variables of a scope, as the object literal a report is given: {a,b} */
 export const varsOf = (scope) => `{${[...new Set(scope)].filter((n) => !NOT_SHOWN.has(n)).slice(-40).join(",")}}`;
-/** Minified code: a line says nothing. */
+/** Minified code: a line of it says nothing. */
 export const minified = (lines) => lines.some((l) => l.length > 5000);
 
 /** The source with each function of the file wrapped to record its calls and, with lines, each statement it runs with
     the variables at that point; or null when there's nothing to do (no functions, or not plain JavaScript). The
     wrapping adds no line breaks: line numbers stay as they were. strict: throw, rather than give null, when what
     was made doesn't parse (for the tests). */
-export function transform(source, file, sourceType = "module", { lines: withLines = false, strict = false } = {}) {
+export function transform(source, file, sourceType = "module", { lines: withLines = false, strict = false, text = source } = {}) {
+  const H = "__untangle$" + crypto.createHash("sha1").update(file).digest("hex").slice(0, 8);
+  if (source.includes(`var ${H}=`)) return null; // wrapped already
   const ast = parse(source, sourceType);
   if (!ast) return null;
-  const lines = source.split(/\r\n|\r|\n/);
+  const from = written(source, file), lines = from ? from.lines : text.split(/\r\n|\r|\n/); // text: as it's in the file, when that isn't what runs
+  if (from) asWritten(ast, from);
   if (minified(lines)) withLines = false;
   const edits = []; // [position, kind (0 close, 1 open), depth, text]
-  const H = "__untangle$" + crypto.createHash("sha1").update(file).digest("hex").slice(0, 8);
   // before each statement: __untangle$f&&__untangle$f.l(line,{the variables there})
   const note = (node, scope, self) => `${FRAME}&&${FRAME}.l(${node.loc.start.line},${varsOf(scope)}${self ? ",this" : ""});`;
   const fns = walk(ast, lines, withLines, {
@@ -235,8 +313,9 @@ export function transform(source, file, sourceType = "module", { lines: withLine
   if (!fns.length) return null;
   let top = ast.body.length ? ast.body[0].start : source.length, k = 0;
   while (k < ast.body.length && ast.body[k].type === "ExpressionStatement" && ast.body[k].directive) top = ast.body[k++].end; // after "use strict"
-  const head = `var ${H}=globalThis.__untangle?globalThis.__untangle.f(${JSON.stringify(file)},${JSON.stringify(fns)}):null;`;
-  edits.push([top, 1, -1, k ? ";" + head : head]);
+  const head = `var ${H}=globalThis.__untangle?globalThis.__untangle.f(${JSON.stringify(from ? from.file : file)},${JSON.stringify(fns)}):null;`;
+  const uses = /["'](node:)?sqlite["']/.test(source) ? "globalThis.__untangle&&globalThis.__untangle.sqlite&&globalThis.__untangle.sqlite();" : ""; // before it opens a database
+  edits.push([top, 1, -1, (k ? ";" : "") + head + uses]);
   // at one place: closes first (the innermost first), then opens (the outermost first)
   edits.sort((a, b) => a[0] - b[0] || a[1] - b[1] || (a[1] === 0 ? b[2] - a[2] : a[2] - b[2]));
   let out = "", last = 0;
@@ -244,20 +323,44 @@ export function transform(source, file, sourceType = "module", { lines: withLine
   out += source.slice(last);
   // Never break the program: code that doesn't parse once wrapped (a mistake here) runs as it was, unrecorded
   if (!parse(out, sourceType)) { if (strict) throw new Error(`what was made of ${file} doesn't parse`); return null; }
-  return out;
+  return from && from.inline ? moved(out, source, from, edits) : out;
+}
+/** TypeScript that Node runs itself, as the JavaScript it makes of it: types blanked out, every line where it was. */
+function stripped(source) {
+  const warn = process.emitWarning; // "Type Stripping is an experimental feature"
+  process.emitWarning = () => {};
+  try { return nodeModule.stripTypeScriptTypes(source); } catch { return null; } finally { process.emitWarning = warn; }
+}
+/** What was wrapped, with the source map it carries moved along with it: the program's own error stacks (tsx puts a
+    whole file on a few lines) go on naming the lines you wrote. */
+function moved(out, source, from, edits) {
+  const starts = [0];
+  for (let i = source.indexOf("\n"); i >= 0; i = source.indexOf("\n", i + 1)) starts.push(i + 1);
+  let e = 0;
+  const segments = from.segments.map((line, n) => {
+    let extra = 0;
+    while (e < edits.length && edits[e][0] < starts[n]) e++;
+    return line.map((s) => {
+      while (e < edits.length && edits[e][0] <= starts[n] + s[0]) extra += edits[e++][3].length;
+      return [s[0] + extra, ...s.slice(1)];
+    });
+  });
+  const map = Buffer.from(JSON.stringify({ ...from.map, mappings: mappingsOf(segments) })).toString("base64");
+  return out.replace(from.inline, () => `data:application/json;charset=utf-8;base64,${map}`);
 }
 
 /* ---------------- the load hook (the ES modules of the program), when this file runs as one ---------------- */
 
-export async function load(url, context, nextLoad) {
-  const result = await nextLoad(url, context);
-  if (result.format !== "module" || !url.startsWith("file:") || result.source == null) return result;
+export async function load(url, context, nextLoad) { return wrapped(url, await nextLoad(url, context)); }
+function wrapped(url, result) {
+  const typed = result.format === "module-typescript";
+  if (!(result.format === "module" || typed) || !url.startsWith("file:") || result.source == null) return result;
   let file;
   try { file = fileURLToPath(url); } catch { return result; }
   if (!inside(file)) return result;
   const source = typeof result.source === "string" ? result.source : Buffer.from(result.source).toString("utf8");
-  const changed = transform(source, file, "module", { lines: LINES });
-  return changed == null ? result : { ...result, source: changed };
+  const js = typed ? stripped(source) : source, changed = js == null ? null : transform(js, file, "module", { lines: LINES, text: source });
+  return changed == null ? result : { ...result, format: "module", source: changed };
 }
 
 /* ---------------- recording (the program's own thread) ---------------- */
@@ -454,7 +557,7 @@ function install() {
     z(vars, self) { this.tail = this.changed(vars, self); }
     left(e) { this.leftWith(errText(e)); }
     leftWith(text) { this.req.lastError = text; this.push({ c: this.rec.id, l: this.line, x: text }); this.push({ c: this.rec.id, l: this.line, e: text }); }
-    returned(v) { this.push({ c: this.rec.id, l: this.line, ...(this.tail ? { v: this.tail } : {}), r: varText(v) }); this.rec.returnLine = this.line; }
+    returned(v) { this.rec.returnCode = ((textOf(this.file) || [])[this.line - 1] || "").trim().slice(0, 200) || undefined; this.push({ c: this.rec.id, l: this.line, ...(this.tail ? { v: this.tail } : {}), r: varText(v) }); this.rec.returnLine = this.line; }
   }
   /** The whole text of a function that ran, once a request, so the debugger can show it without the file. */
   const keepSource = (req, h, meta) => {
@@ -565,6 +668,8 @@ function install() {
     try {
       let t = r.route || (req.route && typeof req.route.path === "string" ? (req.baseUrl || "") + req.route.path : null);
       if (typeof t !== "string") return null;
+      const parts = (p) => String(p).split("?")[0].split("/").filter(Boolean).length;
+      if (!r.route && !/[*{(?+]/.test(t) && parts(t) !== parts(r.path)) return null; // where it's mounted was lost: better none than half of it
       t = t.replace(/:(\w+)(\([^)]*\))?[?*+]?/g, "{$1}").replace(/\{\/?\*(\w+)\}|\/\*(\w+)/g, (m, a, b) => `/{${a || b}}`.replace(/^\/(?=\{)/, m.startsWith("/") || m.startsWith("{/") ? "/" : "")); // Express 5: /*rest
       return t.length > 1 ? t.replace(/\/$/, "") : t || "/";
     } catch { return null; }
@@ -573,7 +678,10 @@ function install() {
     if (req.route || req.calls.length > 50) return;
     const a = args[0];
     if (!a || typeof a !== "object" || util.types.isProxy(a)) return;
-    try { const t = (a.routeOptions && a.routeOptions.url) || (a.req && a.res && a._matchedRoute); if (typeof t === "string") req.route = t; } catch { /* not theirs */ }
+    try { const t = (a.routeOptions && a.routeOptions.url) || (a.req && a.res && a._matchedRoute); if (typeof t === "string") req.route = t;
+      // Express: now, while the router it's in is at work. By the time a request has failed, where that's mounted is forgotten
+      else if (a.route && typeof a.route.path === "string") req.route = (a.baseUrl || "") + a.route.path;
+    } catch { /* not theirs */ }
   };
   function toDoc(r, req, res) {
     const outHeaders = [...Object.entries(res.getHeaders ? res.getHeaders() : {}), ...(r.headersOut || [])];
@@ -848,10 +956,14 @@ function install() {
       if (!sqlite || !sqlite.StatementSync) return;
       sqliteDone = true;
       const run = (fn, statement, params, rowsOf, self, args) => {
-        const p = startSql("sqlite (sqlite)", statement, params && params.length ? (params.length === 1 ? params[0] : params) : null);
+        const p = startSql(`${dbs.get(self) || nameOf(self) || "sqlite"} (sqlite)`, statement, params && params.length ? (params.length === 1 ? params[0] : params) : null);
         if (!p) return fn.apply(self, args);
         try { const r = fn.apply(self, args); endSql(p, { rows: rowsOf(r) }); return r; } catch (e) { endSql(p, { error: e }); throw e; }
       };
+      const dbs = new WeakMap(); // a statement → its database's file
+      const nameOf = (db) => { try { return typeof db.location === "function" ? path.basename(db.location() || "") || "memory" : null; } catch { return null; } }; // Node 22.16 or newer tells
+      const prepare = owner(sqlite.DatabaseSync.prototype, "prepare");
+      if (prepare) wrap(prepare, "prepare", (fn) => function (...args) { const s = fn.apply(this, args), n = nameOf(this); if (n) dbs.set(s, n); return s; });
       const rows = { run: (r) => r && Number(r.changes), get: (r) => (r === undefined ? 0 : 1), all: (r) => (Array.isArray(r) ? r.length : undefined) };
       for (const name of Object.keys(rows)) {
         const o = owner(sqlite.StatementSync.prototype, name);
@@ -861,6 +973,8 @@ function install() {
       if (db) wrap(db, "exec", (fn) => function (sql) { return run(fn, sql, null, () => undefined, this, arguments); });
     } catch { /* not recorded */ }
   }
+
+  if (!ATTACHED) globalThis.__untangle.sqlite = sqliteHooks;
 
   /* ---- sending a recording: to Untangle, else into the folder ---- */
   const unsent = new Map(); // id → [doc, text]: sent at exit into the folder if Untangle hasn't answered yet
@@ -914,8 +1028,11 @@ function install() {
   const compile = Module.prototype._compile;
   Module.prototype._compile = function (content, filename, ...rest) {
     if (!ATTACHED && inside(filename)) {
-      try { const changed = transform(String(content), filename, rest[0] === "module" ? "module" : "script", { lines: LINES }); if (changed != null) content = changed; }
-      catch { /* as it is */ }
+      try {
+        const text = String(content), typed = /^(module|commonjs)-typescript$/.exec(rest[0]), kind = typed ? typed[1] : rest[0], js = typed ? stripped(text) : text;
+        const changed = js == null ? null : transform(js, filename, kind === "module" ? "module" : "script", { lines: LINES, text });
+        if (changed != null) { content = changed; if (typed) rest[0] = kind; }
+      } catch { /* as it is */ }
     }
     const out = compile.call(this, content, filename, ...rest);
     if (filename.includes("node_modules")) driverHooks(filename, this.exports);
@@ -928,7 +1045,22 @@ function install() {
     return out;
   };
   if (!ATTACHED && typeof nodeModule.register === "function") {
-    try { nodeModule.register(new URL("?hooks", import.meta.url)); } catch { /* ES modules then aren't wrapped */ }
+    const { register, registerHooks } = nodeModule, ours = new URL("?hooks", import.meta.url);
+    try { register.call(nodeModule, ours); } catch { /* ES modules then aren't wrapped */ }
+    // The hooks registered last are given the others' result: again after any the program adds, which may be what makes
+    // JavaScript of its files (tsx). A file that's wrapped already is left alone.
+    let n = 0;
+    nodeModule.register = function (...args) {
+      const r = register.apply(this, args);
+      try { register.call(nodeModule, `${ours.href}&n=${++n}`); } catch { /* as before */ }
+      return r;
+    };
+    if (typeof registerHooks === "function") nodeModule.registerHooks = function (...args) {
+      const r = registerHooks.apply(this, args);
+      try { registerHooks.call(nodeModule, { load: (url, context, nextLoad) => wrapped(url, nextLoad(url, context)) }); } catch { /* as before */ }
+      return r;
+    };
+    nodeModule.syncBuiltinESMExports();
   }
 
   /* ---- untangled attach: this file was loaded into a program already running (bin/node-attach.mjs does it) ---- */

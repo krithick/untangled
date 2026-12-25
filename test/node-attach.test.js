@@ -8,9 +8,9 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { spawn, spawnSync } from "node:child_process";
-import { pathToFileURL } from "node:url";
 import { targets, isNode } from "../bin/node-attach.mjs";
 import { plan } from "../bin/untangle-node-live.mjs";
+import { withNodeRecorder } from "../server/up.js";
 
 const root = path.join(import.meta.dirname, ".."), dir = path.join(root, "test/attach/node"), win = process.platform === "win32";
 const tmp = (name) => fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), `untangle-${name}-`)));
@@ -20,7 +20,7 @@ const freePort = () => new Promise((r) => { const s = net.createServer().listen(
 
 /** Starts the app; mode "up": under the recorder. Gives { child, get(path), log() }. */
 async function start(mode, runs, { args = [], file = "app.cjs", cwd = dir, env = {} } = {}) {
-  const recorder = { UNTANGLE_ROOT: cwd, UNTANGLE_RUNS: runs, UNTANGLE_LINES: "1", UNTANGLE_SERVICE: "app", UNTANGLE_COLLECTOR: "", NODE_OPTIONS: `--import=${pathToFileURL(path.join(root, "bin/untangle-node.mjs")).href}` };
+  const recorder = { UNTANGLE_ROOT: cwd, UNTANGLE_RUNS: runs, UNTANGLE_LINES: "1", UNTANGLE_SERVICE: "app", UNTANGLE_COLLECTOR: "", NODE_OPTIONS: withNodeRecorder() };
   const child = spawn(process.execPath, [...args, file], { cwd, env: { ...process.env, PORT: "0", ...env, ...(mode === "up" ? recorder : {}) } });
   let log = "", ended = null;
   child.stdout.on("data", (d) => { log += d; }); child.stderr.on("data", (d) => { log += d; }); child.on("exit", (code, signal) => { ended = signal || code; });
@@ -164,7 +164,7 @@ test("attaching to a program that's being recorded already changes nothing, and 
   try {
     const first = attach(app.child.pid, one), second = attach(app.child.pid, two);
     assert.match(first.out, /recording process/);
-    assert.deepEqual([second.status, /is already being recorded/.test(second.out)], [0, true], second.out);
+    assert.deepEqual([second.status, /is already being recorded/.test(second.out)], [5, true], second.out);
     const done = first.detach(), third = attach(app.child.pid, two); // before the program has looked whether the first is still there
     assert.match(third.out, /recording process/, third.out);
     await done;

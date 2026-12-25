@@ -9,10 +9,11 @@ import http from "node:http";
 import vm from "node:vm";
 import { spawn, spawnSync } from "node:child_process";
 import { pathToFileURL } from "node:url";
-import { transform, inside } from "../bin/untangle-node.mjs";
+import { transform, inside, written } from "../bin/untangle-node.mjs";
 import { createLocalApp } from "../server/local.js";
 import { RecordingStore } from "../server/store.js";
 import * as D from "../public/js/debugmodel.js";
+import { withNodeRecorder } from "../server/up.js";
 
 const root = path.join(import.meta.dirname, "..");
 const tmp = (name) => fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), `untangle-${name}-`)));
@@ -183,7 +184,7 @@ http.createServer(async (req, res) => {
   res.end(String(await checkout("t0ken")));
 }).listen(${port}, "127.0.0.1", () => console.log("ready"));
 `);
-  const srv = spawn(process.execPath, ["shop.mjs"], { cwd: dir, env: { ...process.env, NODE_OPTIONS: `--import=${pathToFileURL(path.join(root, "bin/untangle-node.mjs")).href}`, UNTANGLE_LINES: "1", UNTANGLE_ROOT: dir, UNTANGLE_RUNS: runs, UNTANGLE_COLLECTOR: "", UNTANGLE_VARS_PER_LINE: "" } });
+  const srv = spawn(process.execPath, ["shop.mjs"], { cwd: dir, env: { ...process.env, NODE_OPTIONS: withNodeRecorder(), UNTANGLE_LINES: "1", UNTANGLE_ROOT: dir, UNTANGLE_RUNS: runs, UNTANGLE_COLLECTOR: "", UNTANGLE_VARS_PER_LINE: "" } });
   let log = "";
   srv.stdout.on("data", (d) => { log += d; }); srv.stderr.on("data", (d) => { log += d; });
   try {
@@ -230,7 +231,7 @@ test("secrets stay out of a Node recording: in objects of a class, in JSON and f
     '  res.setHeader("location", `/next?token=${P}`);',
     '  res.end(JSON.stringify({ access_token: P, items: Array.from({ length: 30 }, (_, i) => i) }));',
     `}).listen(${port}, "127.0.0.1", () => console.log("ready"));`, ""].join("\n"));
-  const srv = spawn(process.execPath, ["server.cjs"], { cwd: dir, env: { ...process.env, NODE_OPTIONS: `--import=${pathToFileURL(path.join(root, "bin/untangle-node.mjs")).href}`, UNTANGLE_ROOT: dir, UNTANGLE_RUNS: runs, UNTANGLE_COLLECTOR: "" } });
+  const srv = spawn(process.execPath, ["server.cjs"], { cwd: dir, env: { ...process.env, NODE_OPTIONS: withNodeRecorder(), UNTANGLE_ROOT: dir, UNTANGLE_RUNS: runs, UNTANGLE_COLLECTOR: "" } });
   let log = "";
   srv.stdout.on("data", (d) => { log += d; }); srv.stderr.on("data", (d) => { log += d; });
   try {
@@ -258,14 +259,14 @@ test("only the program's own files are wrapped: not node_modules, not other fold
 
 /* Starts the example's three services, recorded and sending to a collector (null: writing into runs), and gives
    their ports. */
-async function startExample(dir, { collector = null, token = "", recorder = path.join(root, "bin/untangle-node.mjs"), runs }) {
+async function startExample(dir, { collector = null, token = "", recorder = path.join(root, "bin/untangle-node.cjs"), runs }) {
   const base = 20000 + Math.floor(Math.random() * 20000), [pay, ord, gw] = [base, base + 1, base + 2];
   const send = collector ? { UNTANGLE_COLLECTOR: collector, UNTANGLE_TOKEN: token } : {};
   const procs = [
     spawn(PY3, [path.join(root, "bin/flowtrace.py"), "--requests", "--runs", runs, "--service", "payments", "--root", dir, "payments/app.py"], { cwd: dir, env: { ...process.env, ...send, PORT: String(pay) } }),
     spawn(PY3, [path.join(root, "bin/flowtrace.py"), "--requests", "--runs", runs, "--service", "orders", "--root", dir, "orders/app.py"], { cwd: dir, env: { ...process.env, ...send, PORT: String(ord), PAYMENTS_URL: `http://127.0.0.1:${pay}` } }),
     spawn(process.execPath, ["server.mjs"], { cwd: path.join(dir, "gateway"), env: { ...process.env, ...send, PORT: String(gw), ORDERS_URL: `http://127.0.0.1:${ord}`, PAYMENTS_URL: `http://127.0.0.1:${pay}`,
-      NODE_OPTIONS: `--import=${pathToFileURL(recorder).href}`, UNTANGLE_SERVICE: "gateway", UNTANGLE_ROOT: dir, UNTANGLE_RUNS: runs } }),
+      NODE_OPTIONS: withNodeRecorder("", recorder), UNTANGLE_SERVICE: "gateway", UNTANGLE_ROOT: dir, UNTANGLE_RUNS: runs } }),
   ];
   let out = "";
   for (const p of procs) { p.stdout.on("data", (d) => { out += d; }); p.stderr.on("data", (d) => { out += d; }); }
@@ -317,9 +318,9 @@ test("a Node service is recorded with the Python ones: one checkout from the Nod
 test("the recorder works as it's mounted into a container (beside its own acorn), and writes files when it can't send", { skip: !python && "python3 isn't installed", timeout: 60000 }, async () => {
   const dir = tmp("node-alone"), mount = tmp("node-mount"), runs = tmp("node-runs");
   copyExample(dir);
-  fs.copyFileSync(path.join(root, "bin/untangle-node.mjs"), path.join(mount, "untangle-node.mjs"));
+  for (const f of ["untangle-node.mjs", "untangle-node.cjs"]) fs.copyFileSync(path.join(root, "bin", f), path.join(mount, f));
   fs.cpSync(path.dirname(path.join(root, "node_modules/acorn/package.json")), path.join(mount, "node_modules/acorn"), { recursive: true });
-  const ex = await startExample(dir, { collector: "http://127.0.0.1:9/api/ingest", token: "x", recorder: path.join(mount, "untangle-node.mjs"), runs });
+  const ex = await startExample(dir, { collector: "http://127.0.0.1:9/api/ingest", token: "x", recorder: path.join(mount, "untangle-node.cjs"), runs });
   try {
     await fetch(`http://127.0.0.1:${ex.gw}/checkout`, { method: "POST" });
     const checkout = () => fs.readdirSync(runs).filter((f) => f.includes("-gateway-") && f.endsWith(".json"))
@@ -334,11 +335,12 @@ test("the recorder works as it's mounted into a container (beside its own acorn)
 
 /* ---- database calls: test/node-db/server.mjs, one route per driver, each run when its server is listening ---- */
 import net from "node:net";
+import nodeModule from "node:module";
 const listening = (port) => new Promise((resolve) => { const s = net.connect(port, "127.0.0.1"); s.once("connect", () => { s.destroy(); resolve(true); }); s.once("error", () => resolve(false)); s.setTimeout(500, () => { s.destroy(); resolve(false); }); });
 
 for (const attached of [false, true]) test(`a Node service's database calls are recorded${attached ? ", attached to while it runs" : ""}: pg, ioredis, node:sqlite, MongoDB and mysql2 (those whose server is running)`, { timeout: 90000 }, async (t) => {
   const runs = tmp("node-db-runs"), port = 20000 + Math.floor(Math.random() * 20000), dir = path.join(root, "test/node-db");
-  const srv = spawn(process.execPath, ["server.mjs"], { cwd: dir, env: { ...process.env, PORT: String(port), ...(attached ? {} : { NODE_OPTIONS: `--import=${pathToFileURL(path.join(root, "bin/untangle-node.mjs")).href}`,
+  const srv = spawn(process.execPath, ["server.mjs"], { cwd: dir, env: { ...process.env, PORT: String(port), ...(attached ? {} : { NODE_OPTIONS: withNodeRecorder(),
     UNTANGLE_SERVICE: "db", UNTANGLE_ROOT: dir, UNTANGLE_RUNS: runs, UNTANGLE_COLLECTOR: "" }) } });
   let log = "";
   srv.stdout.on("data", (d) => { log += d; }); srv.stderr.on("data", (d) => { log += d; });
@@ -407,4 +409,91 @@ for (const attached of [false, true]) test(`a Node service's database calls are 
         "query and execute, through mysql2/promise");
     });
   } finally { srv.kill("SIGKILL"); }
+});
+
+/* ---- TypeScript ---- */
+const strip = nodeModule.stripTypeScriptTypes, quiet = (fn) => { const w = process.emitWarning; process.emitWarning = () => {}; try { return fn(); } finally { process.emitWarning = w; } };
+const compiles = !!strip && quiet(() => { try { return !!strip("enum A { B }", { mode: "transform" }); } catch { return false; } }) || "this Node can't compile TypeScript"; // 22 and 24 can: 26 only strips types
+const SHOP_TS = `enum Kind { Book = "book", Pen = "pen" }
+
+interface Item { kind: Kind; qty: number }
+
+export class Shop {
+  constructor(private readonly prices: Record<string, number>) {}
+
+  total(items: Item[]): number {
+    let sum = 0;
+    for (const item of items) {
+      sum += this.priceOf(item);
+    }
+    return sum;
+  }
+
+  private priceOf(item: Item): number {
+    const price: number = this.prices[item.kind];
+    if (process.env.FAIL) throw new Error("no price");
+    return [price].map((p) => p * item.qty)[0];
+  }
+}
+`;
+const lineOf = (text, part) => text.split("\n").findIndex((l) => l.includes(part)) + 1;
+
+test("compiled TypeScript is recorded as what you wrote: its file and its lines", { skip: compiles !== true && compiles }, () => {
+  const dir = tmp("node-ts"), at = (f) => path.join(dir, f);
+  fs.mkdirSync(at("src")); fs.mkdirSync(at("dist"));
+  fs.writeFileSync(at("src/shop.ts"), SHOP_TS);
+  const js = quiet(() => strip(SHOP_TS, { mode: "transform", sourceMap: true, sourceUrl: "x" })), [, data] = /sourceMappingURL=data:[^,]*,(\S+)/.exec(js), map = JSON.parse(Buffer.from(data, "base64").toString());
+  const seen = (out) => { const [, file, fns] = /\.f\((".*?"),(\[\[.*?\]\])\):null/.exec(out); return { file: JSON.parse(file), fns: JSON.parse(fns).map((f) => [f[1], f[3], f[5]]), steps: [...out.matchAll(/f\.l\((\d+)/g)].map((m) => Number(m[1])) }; };
+  // as tsc writes it: a map in a file of its own
+  fs.writeFileSync(at("dist/shop.js.map"), JSON.stringify({ ...map, sources: ["../src/shop.ts"] }));
+  const code = js.replace(/\n*\/\/# sourceMappingURL=\S+\s*$/, "\n//# sourceMappingURL=shop.js.map\n");
+  assert.notEqual(lineOf(code, "priceOf(item) {"), lineOf(SHOP_TS, "private priceOf"), "compiled, it's on another line");
+  const from = written(code, at("dist/shop.js"), dir);
+  assert.equal(from.file, at("src/shop.ts"));
+  // the root is this process's own folder unless told: the transform is run where the project is
+  const r = spawnSync(process.execPath, ["--input-type=module", "-e", `import fs from "node:fs"; const { transform } = await import(${JSON.stringify(pathToFileURL(path.join(root, "bin/untangle-node.mjs")).href)});
+    const inline = process.argv[2].replace("shop.js.map", "data:application/json;base64," + Buffer.from(JSON.stringify({ ...JSON.parse(fs.readFileSync(process.argv[1] + ".map", "utf8")), sources: [process.argv[3]] })).toString("base64"));
+    console.log(JSON.stringify([transform(process.argv[2], process.argv[1], "module", { lines: true, strict: true }), transform(inline, process.argv[3], "module", { lines: true, strict: true })]));`,
+    "--", at("dist/shop.js"), code, at("src/shop.ts")], { encoding: "utf8", env: { ...process.env, UNTANGLE_ROOT: dir, NODE_OPTIONS: "" } });
+  assert.equal(r.status, 0, r.stderr);
+  for (const out of JSON.parse(r.stdout)) {
+    const { file, fns, steps } = seen(out);
+    assert.equal(file, at("src/shop.ts"));
+    assert.deepEqual(fns.filter(([n]) => n !== "Shop.constructor" && n !== "anonymous"), [["Shop.total", 8, "total(items: Item[]): number {"], ["Shop.priceOf", 16, "private priceOf(item: Item): number {"], ["map callback", 19, "return [price].map((p) => p * item.qty)[0];"]]); // anonymous: what the compiler makes of the enum, run once as the file loads
+    assert.ok([9, 10, 11, 13, 17, 18, 19].every((n) => steps.includes(n)) && steps.every((n) => n > 0 && n <= 21), String(steps));
+  }
+});
+
+test("a program whose files are compiled as they're required (ts-node) starts as it does without the recorder, and is recorded; so is TypeScript that Node runs itself", { timeout: 60000 }, async () => {
+  const dir = tmp("node-hooked"), file = (f, t) => fs.writeFileSync(path.join(dir, f), t);
+  file("package.json", "{}");
+  file("shop.ts", SHOP_TS.replace("export class", "exports.Shop = class") );
+  // as ts-node/register does it: the extension is one that require() knows how to compile
+  file("hook.cjs", `const m = require("node:module"), fs = require("node:fs"); process.emitWarning = () => {};
+    m._extensions[".ts"] = (mod, f) => mod._compile(m.stripTypeScriptTypes(fs.readFileSync(f, "utf8"), { mode: "transform", sourceMap: true, sourceUrl: f }), f);`);
+  file("app.ts", `const http = require("node:http");\nconst { Shop } = require("./shop");\ntype Reply = { end(t: string): void };\n\nconst shop = new Shop({ book: 5 });\nhttp.createServer(function handle(req: unknown, res: Reply): void {\n  res.end(String(shop.total([{ kind: "book", qty: 2 }])));\n}).listen(0, "127.0.0.1", function () { console.log("PORT " + this.address().port); });\n`);
+  file("own.mts", `import http from "node:http";\n\ninterface Item { qty: number }\n\nfunction double(item: Item): number {\n  return item.qty * 2;\n}\nhttp.createServer(function handle(req, res: http.ServerResponse) {\n  res.end(String(double({ qty: 4 })));\n}).listen(0, "127.0.0.1", function () { console.log("PORT " + (this as any).address().port); });\n`);
+  const ask = async (args) => {
+    const runs = tmp("node-hooked-runs");
+    const p = spawn(process.execPath, args, { cwd: dir, env: { ...process.env, NODE_OPTIONS: withNodeRecorder(), UNTANGLE_ROOT: dir, UNTANGLE_RUNS: runs, UNTANGLE_LINES: "1", UNTANGLE_COLLECTOR: "" } });
+    let out = ""; p.stdout.on("data", (d) => { out += d; }); p.stderr.on("data", (d) => { out += d; });
+    try {
+      let port; for (let i = 0; i < 100 && !(port = /PORT (\d+)/.exec(out)) && p.exitCode === null; i++) await new Promise((r) => setTimeout(r, 50));
+      assert.ok(port, out);
+      const text = await (await fetch(`http://127.0.0.1:${port[1]}/`)).text();
+      let doc; for (let i = 0; i < 60 && !doc; i++) { const f = fs.readdirSync(runs).find((x) => x.endsWith(".json")); if (f) doc = JSON.parse(fs.readFileSync(path.join(runs, f), "utf8")); else await new Promise((r) => setTimeout(r, 50)); }
+      assert.ok(doc, out);
+      return { text, calls: doc.calls.map((c) => [c.qualname, c.file, c.line]), sources: doc.sources, out };
+    } finally { p.kill("SIGKILL"); }
+  };
+  if (compiles === true) {
+    const hooked = await ask(["-r", "./hook.cjs", "app.ts"]);
+    assert.equal(hooked.text, "10");
+    assert.deepEqual(hooked.calls, [["handle", "app.ts", 6], ["Shop.total", "shop.ts", 8], ["Shop.priceOf", "shop.ts", 16], ["map callback", "shop.ts", 19]]);
+    assert.equal(hooked.sources["shop.ts"][16], "  private priceOf(item: Item): number {", "the source kept is the TypeScript");
+  }
+  if (!process.features.typescript) return;
+  const own = await ask(["own.mts"]);
+  assert.deepEqual([own.text, own.calls], ["8", [["handle", "own.mts", 8], ["double", "own.mts", 5]]]);
+  assert.equal(own.sources["own.mts"][5], "function double(item: Item): number {");
 });

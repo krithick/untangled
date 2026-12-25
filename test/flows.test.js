@@ -8,9 +8,9 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { spawn, spawnSync } from "node:child_process";
-import { pathToFileURL } from "node:url";
 import { writeDocs, fromStore, maskSql, maskMongo, kindOf, errorKind, idLike, routeOf, tidy, servicesChart } from "../server/docs.js";
 import { RecordingStore, storeDir } from "../server/store.js";
+import { withNodeRecorder } from "../server/up.js";
 
 const root = path.join(import.meta.dirname, ".."), win = process.platform === "win32", PY3 = process.env.UNTANGLE_TEST_PYTHON || (win ? "python" : "python3");
 const tmp = (name) => fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), `untangle-${name}-`)));
@@ -20,7 +20,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const until = async (ok, what, ms = 20000) => { for (const end = Date.now() + ms; Date.now() < end;) { const r = await ok(); if (r) return r; await sleep(60); } throw new Error(what()); };
 const freePort = () => new Promise((r) => { const s = net.createServer().listen(0, "127.0.0.1", () => { const { port } = s.address(); s.close(() => r(port)); }); });
 const recordings = (runs) => fs.readdirSync(runs).filter((f) => f.endsWith(".json")).map((f) => JSON.parse(fs.readFileSync(path.join(runs, f), "utf8")));
-const recorder = path.join(root, "bin/flowtrace.py"), nodeRecorder = `--import=${pathToFileURL(path.join(root, "bin/untangle-node.mjs")).href}`;
+const recorder = path.join(root, "bin/flowtrace.py"), nodeRecorder = withNodeRecorder();
 const run = (cmd, args, options) => { const child = spawn(cmd, args, options); let log = ""; child.stdout.on("data", (d) => { log += d; }); child.stderr.on("data", (d) => { log += d; }); return { child, log: () => log }; };
 const docsCommand = (args, cwd) => spawnSync(process.execPath, ["--disable-warning=ExperimentalWarning", path.join(root, "bin/untangle.js"), "docs", ...args], { cwd, encoding: "utf8" });
 
@@ -83,15 +83,15 @@ test("nothing that went through the app gets into what untangled docs writes: ar
 test("what's masked: literals in SQL and MongoDB commands, ids in paths and keys; a value becomes what kind of thing it is", () => {
   const sql = (s, db) => maskSql(s, db);
   assert.equal(sql("SELECT *  FROM t1 WHERE name = 'O''Brien' AND age > 41.5 AND x = $1 AND y = :who"), "SELECT * FROM t1 WHERE name = ? AND age > ? AND x = $1 AND y = :who");
-  assert.equal(sql("INSERT INTO a (b, c) VALUES (1, 'x'), (2, 'y')"), "INSERT INTO a (b, c) VALUES (?)");
-  assert.equal(sql("SELECT 1 FROM a WHERE id IN (%(id_1)s, %(id_2)s, %(id_3)s) LIMIT 10"), "SELECT ? FROM a WHERE id IN (?) LIMIT ?");
+  assert.equal(sql("INSERT INTO a (b, c) VALUES (1, 'x'), (2, 'y')"), "INSERT INTO a (b, c) VALUES (?, ?)", "one row, however many there were");
+  assert.equal(sql("SELECT 1 FROM a WHERE id IN (%(id_1)s, %(id_2)s, %(id_3)s) LIMIT 10"), "SELECT 1 FROM a WHERE id IN (?) LIMIT ?");
   assert.equal(sql('UPDATE "users2" SET note = E\'it\\\'s Ann\' WHERE k = $tag$secret$tag$'), 'UPDATE "users2" SET note = ? WHERE k = ?');
   assert.equal(sql('SELECT `a` FROM b WHERE c = "Ann"', "shop (mysql)"), "SELECT `a` FROM b WHERE c = ?");
   assert.equal(sql("SELECT x FROM y WHERE z = 'cut off in the mid"), "SELECT x FROM y WHERE z = ?");
   assert.equal(maskMongo('find items {"filter":{"name":"Ann","n":{"$in":[1,2]}},"limit":5}'), 'find items {"filter":{"name":"?","n":{"$in":["?"]}},"limit":"?"}');
   assert.equal(maskMongo('insert items {"documents":[{"name":"An'), "insert items");
   assert.deepEqual(["42", "ws1", "9f3c2b1a", "ann@x.org", "v1", "users", "oauth2", "sha256"].map(idLike), [true, true, true, true, false, false, false, false]);
-  const kinds = { "'Ann'": "text", '"Ann"': "text", "b'x'": "bytes", "[1, 2]": "a list", "('Ann',)": "a list", "{'a': 'Ann'}": "an object", "{ a: 'Ann' }": "an object", "12.5": "a number", True: "true or false", None: null, undefined: null,
+  const kinds = { "'Ann'": "text", '"Ann"': "text", "b'x'": "bytes", "[1, 2]": "a list", "('Ann',)": "a tuple", "{'a': 'Ann'}": "an object", "{ a: 'Ann' }": "an object", "12.5": "a number", True: "true or false", None: null, undefined: null,
     "Order(id=5, who='Ann')": "Order", "Cart { who: 'Ann' }": "Cart", "Map(2) { 'Ann' => 1 }": "Map", "<Response [200]>": "Response", "<shop.models.Order object at 0x7f>": "Order", "<Color.RED: 'Ann'>": "Color", "datetime.datetime(2026, 1, 2)": "datetime",
     "2026-01-02T03:04:05.000Z": "a date", "<function f at 0x1>": "a function", "[Function: f]": "a function", "<hidden>": "a hidden value", "Ann": "a value" };
   for (const [text, kind] of Object.entries(kinds)) assert.equal(kindOf(text), kind, text);
@@ -170,7 +170,7 @@ test("a diagram stays readable: repeats become loops, the deepest calls go first
   write(out, [recording("s", { method: "GET", path: "/loop", status: 200 }, loop)]);
   assert.match(read("GET-loop.mmd"), /loop repeated\n\s+\w+->>\w+: find\(n\)\n\s+\w+->>\w+: save\(n\)\n\s+end/);
   // two calls at the same time, whichever starts first
-  const both = (first, second) => recording("s", { method: "GET", path: "/both", status: 200 }, [call(1, null, "handler", { end: 9 }), call(2, 1, first, { start: 2, end: 6, callFile: "app.py", callLine: 4 }), call(3, 1, second, { start: 3, end: 5, callFile: "app.py", callLine: 4 })]);
+  const both = (first, second) => recording("s", { method: "GET", path: "/both", status: 200 }, [call(1, null, "handler", { end: 9 }), call(2, 1, first, { start: 2, end: 6, callFile: "app.py", callLine: 4, callCode: "gather(prices(), stock())" }), call(3, 1, second, { start: 3, end: 5, callFile: "app.py", callLine: 4, callCode: "gather(prices(), stock())" })]);
   write(out, [both("prices", "stock")]);
   assert.equal(write(out, [both("stock", "prices")]).results[0].state, "unchanged");
 });
@@ -198,7 +198,7 @@ const FRAMEWORKS = [
   ["Django", "django_app.py", "django", { "/p/3/": "/p/{pk}/", "/r/2024/": "/r/{year}/", "/in/deep/ab": "/in/deep/{s}" }],
   ["aiohttp", "aiohttp_app.py", "aiohttp", { "/a/1/b/2": "/a/{id}/b/{n}" }],
   ["Sanic", "sanic_app.py", "sanic", { "/a/3/b/bob": "/a/{n}/b/{name}" }],
-  ["Express", "express_app.cjs", null, { "/": "/", "/u/7": "/u/{id}", "/n/12/x": "/n/{n}/x", "/none": undefined }],
+  ["Express", "express_app.cjs", null, { "/": "/", "/u/7": "/u/{id}", "/n/12/x": "/n/{n}/x", "/shop/item/7": "/shop/item/{id}", "/none": undefined }],
 ];
 for (const [name, file, module, paths] of FRAMEWORKS) test(`the route a request matched is recorded: ${name}`, { skip: !!module && !has(module) && `${module} isn't installed`, timeout: 60000 }, async () => {
   const runs = tmp("routes"), port = await freePort(), cwd = path.join(root, "test/routes"), env = { ...process.env, UNTANGLE_COLLECTOR: "" };
@@ -211,4 +211,51 @@ for (const [name, file, module, paths] of FRAMEWORKS) test(`the route a request 
     await until(() => want.every(([u, route]) => route === undefined || of(u)), () => `${recordings(runs).map((d) => d.request.path)} ${s.log()}`);
     for (const [u, route] of want) { const d = of(u); if (d) assert.equal(d.request.route, route, u); }
   } finally { s.child.kill("SIGKILL"); }
+});
+
+/** Starts a Python site under the recorder, gets the pages, and gives their recordings and the docs made of them. */
+async function site(file, urls, args = []) {
+  const runs = tmp("site"), port = await freePort(), cwd = path.join(root, "test/templates"), s = run(PY3, [recorder, "--requests", "--lines", "--runs", runs, "--root", cwd, file, String(port), ...args], { cwd, env: { ...process.env, UNTANGLE_COLLECTOR: "" } });
+  try {
+    await until(() => new Promise((r) => { const c = net.connect(port, "127.0.0.1"); c.once("connect", () => { c.destroy(); r(true); }); c.once("error", () => r(false)); }), s.log);
+    for (const u of urls) await (await fetch(`http://127.0.0.1:${port}${u}`, { redirect: "manual" })).text();
+    const of = (u) => recordings(runs).find((d) => d.request.path === u);
+    await until(() => urls.every(of), s.log);
+    const out = path.join(tmp("site-docs"), "flows"), docs = urls.map(of);
+    write(out, docs, { root: cwd });
+    return { docs, index: fs.readFileSync(path.join(out, "README.md"), "utf8") };
+  } finally { s.child.kill("SIGKILL"); }
+}
+
+test("what a template asks for is on the template's line, and a route's function is the one the framework runs: Flask with Jinja", { skip: !has("flask") && "flask isn't installed", timeout: 60000 }, async () => {
+  const { docs: [books, boom], index } = await site("flask_site.py", ["/books", "/boom"]);
+  assert.deepEqual(books.calls.map((c) => [c.qualname, c.callFile, c.callLine]), [["books", undefined, undefined], ["author_of", "pages/books.html", 3], ["author_of", "pages/books.html", 3]], "no functions of the compiled template");
+  assert.equal(books.calls[1].callCode, "<li>{{ author_of(book) }}</li>");
+  assert.deepEqual(books.request.view, { name: "books", module: "__main__", file: "flask_site.py" });
+  assert.deepEqual(boom.calls.map((c) => c.qualname), ["boom", "failed"]);
+  assert.match(index, /GET \/boom\]\(.*\| \[`boom`\]/, "not the error handler that answered");
+});
+
+test("Django: a query a template makes is on its line there (N+1), and a view that runs no function of yours is still the route's", { skip: !has("django") && "django isn't installed", timeout: 60000 }, async () => {
+  const { docs: [shelf, out], index } = await site("django_site.py", ["/shelf/", "/out/"], [path.join(tmp("site-db"), "site.db")]);
+  assert.deepEqual(shelf.hops.map((h) => [h.callFile, h.callLine, h.db]), [["pages/shelf.html", 2, "site.db (sqlite)"], ["pages/shelf.html", 3, "site.db (sqlite)"], ["pages/shelf.html", 3, "site.db (sqlite)"]], "and the database without the folder it's in");
+  assert.deepEqual([shelf.request.route, shelf.request.view], ["/shelf/", { name: "Shelf", module: "__main__", file: "django_site.py" }]);
+  assert.equal(out.request.view.file, null, "a library's own view");
+  assert.match(index, /GET \/shelf\/\]\(.*\| \[`Shelf`\]\(.*django_site\.py\)/);
+});
+
+test("which function a route runs, and the order things came in", () => {
+  const out = path.join(tmp("flows-runs"), "flows"), index = () => fs.readFileSync(path.join(out, "README.md"), "utf8"), read = (f) => fs.readFileSync(path.join(out, "s", f), "utf8");
+  const req = (path, status = 200) => ({ method: "GET", path, route: path, status }), web = [["req", "<IncomingMessage>"], ["res", "<ServerResponse>"]];
+  write(out, [
+    recording("s", req("/js"), [call(1, null, "requestId", { args: [...web, ["next", "f"]] }), call(2, null, "show", { args: web }), call(3, 2, "find"), call(4, null, "sendJson", { args: [["res", "x"]] })]),
+    recording("s", req("/plain"), [call(1, null, "createServer callback", { args: web, file: "server.js", line: 20 }), call(2, 1, "delay")]),
+    recording("s", req("/nest"), [call(1, null, "use", { qualname: "IdMiddleware.use", args: [...web, ["next", "f"]] }), call(2, 1, "canActivate"), call(3, 1, "dashboard", { qualname: "Board.dashboard" }), call(4, 3, "count")]),
+    // FastAPI's dependencies, then the function, all called from the middleware's line
+    recording("s", req("/deps"), [call(1, null, "timing", { end: 9 }), ...["get_db", "customer", "create_order"].map((n, i) => call(i + 2, 1, n, { start: 2 + i, end: 8, callFile: "main.py", callLine: 3, callCode: "await call_next(request)" }))]),
+    recording("s", { method: "POST", path: "/api/7/x", status: 401 }, [call(1, null, "auth")]), // turned away before its route was known
+  ]);
+  for (const [route, fn] of [["js", "show"], ["plain", "server.js:20"], ["nest", "Board.dashboard"]]) assert.match(index(), new RegExp(`GET /${route}\\]\\(.*\\| \`${fn}\` `), index());
+  assert.match(read("GET-deps.mmd"), /get_db[\s\S]*customer[\s\S]*create_order/);
+  assert.doesNotMatch(index(), /api\/7|\{id\}/);
 });

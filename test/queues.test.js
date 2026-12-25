@@ -90,7 +90,7 @@ test("RQ: each job queued is followed into the work horse that ran it, failures 
   assert.equal(failed.request.error, "Declined: amount must be positive");
 
   const [r] = stitchRecordings(load(s.runs));
-  assert.match(r.source, /api__send_py-\)billing_\w+__RQ_queue_: send task charge\n\s+billing_\w+__RQ_queue_-\)worker: run charge · [\d.]+ m?s later\n\s+worker->>worker__tasks_rq: charge\(order_id=1001, amount=25, card_token=‹hidden›\)/);
+  assert.match(r.source, /api__send_py-\)billing_\w+__RQ_queue_: send task charge\n[\s\S]* +billing_\w+__RQ_queue_-\)worker: run charge · [\d.]+ m?s later\n\s+worker->>worker__tasks_rq: charge\(order_id=1001, amount=25, card_token=‹hidden›\)/);
   assert.match(r.source, /worker-->>billing_\w+__RQ_queue_: SUCCESS · returns \{'charged': 25, 'order': 1001\}\n/);
   assert.match(r.source, /worker--xbilling_\w+__RQ_queue_: FAILURE: Declined: amount must be positive/);
   assert.match(r.source, /participant billing_\w+__RQ_queue_ as billing-[\d-]+ \(RQ queue\)/);
@@ -111,7 +111,7 @@ test("Dramatiq: each message sent to an actor is followed into the worker proces
   assert.equal(ok.messaging.result, "'sent'");
   assert.equal(failed.request.error, "Bounced: no address for order 1002");
   const [r] = stitchRecordings(load(s.runs));
-  assert.match(r.source, /api__send_py-\)emails_\w+__Dramatiq_queue_: send task send_receipt\n\s+emails_\w+__Dramatiq_queue_-\)worker: run send_receipt/);
+  assert.match(r.source, /api__send_py-\)emails_\w+__Dramatiq_queue_: send task send_receipt\n[\s\S]* +emails_\w+__Dramatiq_queue_-\)worker: run send_receipt/);
   assert.match(r.source, /worker--xemails_\w+__Dramatiq_queue_: FAILURE: Bounced: no address for order 1002/);
 });
 
@@ -127,7 +127,7 @@ test("arq: each job queued is followed into the worker's run of it, through a ke
   assert.equal(ok.messaging.result, "'7@300px'");
   assert.equal(failed.request.error, "ValueError: width must be positive");
   const [r] = stitchRecordings(load(s.runs));
-  assert.match(r.source, /api__send_py-\)arq_images_\w+__arq_queue_: send task resize\n\s+arq_images_\w+__arq_queue_-\)worker: run resize/);
+  assert.match(r.source, /api__send_py-\)arq_images_\w+__arq_queue_: send task resize\n[\s\S]* +arq_images_\w+__arq_queue_-\)worker: run resize/);
 });
 
 /* RabbitMQ: send.py publishes each order to the orders queue (through the default exchange) and to the events
@@ -153,8 +153,8 @@ function checkRabbit(docs, sfx) {
   assert.ok(orders.every((d) => d.calls.some((c) => c.name === "charge")), "what the callback ran");
   assert.ok(got.filter((d) => d.messaging.topic === `audit${sfx}`).every((d) => d.calls.some((c) => c.qualname === "Audit.record")), "what the loop ran for each message");
   const [r] = stitchRecordings(docs);
-  assert.match(r.source, /api__send_py-\)orders_\w+__RabbitMQ_queue_: publish\n\s+orders_\w+__RabbitMQ_queue_-\)consumer: consume · [\d.]+ m?s later/);
-  assert.match(r.source, /api__send_py-\)events_\w+__RabbitMQ_exchange_: publish routing key order\.placed\n\s+events_\w+__RabbitMQ_exchange_-\)consumer: consume from audit-[\d-]+ · [\d.]+ m?s later\n\s+consumer->>consumer__Audit: record\(/);
+  assert.match(r.source, /api__send_py-\)orders_\w+__RabbitMQ_queue_: publish\n[\s\S]* +orders_\w+__RabbitMQ_queue_-\)consumer: consume · [\d.]+ m?s later/);
+  assert.match(r.source, /api__send_py-\)events_\w+__RabbitMQ_exchange_: publish routing key order\.placed\n[\s\S]* +events_\w+__RabbitMQ_exchange_-\)consumer: consume from audit-[\d-]+ · [\d.]+ m?s later\n\s+consumer->>consumer__Audit: record\(/);
   assert.match(r.source, /%% sql: \d+ \{"k":"msg","sys":"rabbitmq","q":"events-[\d-]+","d":"sent","w":"exchange","key":"order\.placed","h":\[\["traceparent"/);
 }
 const rabbitTest = async (system) => {
@@ -196,7 +196,7 @@ test("NATS: subscribe callbacks (in a queue group), the messages iterator, and a
   assert.deepEqual(got.filter((d) => d.messaging.group === "billing").map((d) => d.request.error ?? null).sort(), ["RuntimeError: card declined for order 2", null]);
   assert.equal(got.find((d) => d.messaging.topic === `inventory.check${sfx}`).messaging.reply, true);
   const [r] = stitchRecordings(docs);
-  assert.match(r.source, /api__send_py-\)orders_created_\w+__NATS_subject_: publish\n\s+orders_created_\w+__NATS_subject_-\)consumer: consume \(group billing\) · [\d.]+ m?s later/);
+  assert.match(r.source, /api__send_py-\)orders_created_\w+__NATS_subject_: publish\n[\s\S]* +orders_created_\w+__NATS_subject_-\)consumer: consume \(group billing\) · [\d.]+ m?s later/);
 });
 
 /* A consumer started first, then send.py: the recordings once the consumer has exited. */
@@ -228,7 +228,7 @@ test("NATS JetStream: js.publish, and a pull consumer's fetch, each batch proces
   }
   assert.ok(!docs.some((d) => d.service === "consumer" && String(d.request.path).startsWith("_INBOX.")), "the answers to the consumer's own requests aren't messages");
   const [r] = stitchRecordings(docs.filter((d) => d.trace === api.trace));
-  assert.match(r.source, /api__send_py-\)shipments_\w+_created__NATS_subject_: publish\n\s+shipments_\w+_created__NATS_subject_-\)consumer: consume (\d messages )?\(group shipper\) · [\d.]+ m?s later/);
+  assert.match(r.source, /api__send_py-\)shipments_\w+_created__NATS_subject_: publish\n[\s\S]* +shipments_\w+_created__NATS_subject_-\)consumer: consume (\d messages )?\(group shipper\) · [\d.]+ m?s later/);
 });
 
 test("Redis Streams: XADD (sync and asyncio) and a consumer group's XREADGROUP (asyncio), linked by the entry's id", { skip: needs("redis", redisUp, "Redis"), timeout: 60000 }, async () => {
@@ -246,7 +246,7 @@ test("Redis Streams: XADD (sync and asyncio) and a consumer group's XREADGROUP (
   }
   const results = stitchRecordings(docs);
   assert.equal(results.length, 1, "the entries' processing joins the trace of the program that added them");
-  assert.match(results[0].source, /api__send_py-\)orders_\w+__Redis_stream_: publish\n\s+orders_\w+__Redis_stream_-\)consumer: consume \(group billing\) · [\d.]+ m?s later\n/, results[0].source);
+  assert.match(results[0].source, /api__send_py-\)orders_\w+__Redis_stream_: publish\n[\s\S]* +orders_\w+__Redis_stream_-\)consumer: consume \(group billing\) · [\d.]+ m?s later\n/, results[0].source);
 });
 
 test("Google Pub/Sub: publish, a streaming pull's callback and a synchronous pull, against the emulator", { skip: needs("google.cloud.pubsub_v1", pubsubUp, "The Pub/Sub emulator"), timeout: 90000 }, async () => {
@@ -267,7 +267,7 @@ test("Google Pub/Sub: publish, a streaming pull's callback and a synchronous pul
   assert.deepEqual(billing.map((d) => d.request.error ?? null).sort(), ["RuntimeError: card declined for order 2", null]);
   assert.ok(audit.every((d) => d.calls.some((c) => c.qualname === "Audit.record")));
   const [r] = stitchRecordings(docs.filter((d) => d.trace === api.trace));
-  assert.match(r.source, /api__send_py-\)orders_\w+__Pub_Sub_topic_: publish\n\s+orders_\w+__Pub_Sub_topic_-\)consumer: consume from (billing|audit)-[\d-]+ (2 messages )?· [\d.]+ m?s later/, r.source);
+  assert.match(r.source, /api__send_py-\)orders_\w+__Pub_Sub_topic_: publish\n[\s\S]* +orders_\w+__Pub_Sub_topic_-\)consumer: consume from (billing|audit)-[\d-]+ (2 messages )?· [\d.]+ m?s later/, r.source);
 });
 
 test("Azure Service Bus: a message, a batch and a list sent; received in batches and by iterating, against the emulator", { skip: needs("azure.servicebus", sbUp, "The Service Bus emulator, its AMQP port on 5673 (see .github/workflows/ci.yml)"), timeout: 120000 }, async () => {
@@ -290,8 +290,8 @@ test("Azure Service Bus: a message, a batch and a list sent; received in batches
     assert.ok(d.calls.some((c) => c.qualname === "charge"));
   }
   const [r] = stitchRecordings(docs.filter((d) => d.trace === api.trace));
-  assert.match(r.source, /api__send_py-\)shipments__Service_Bus_queue_: publish\n\s+shipments__Service_Bus_queue_-\)consumer: consume (2 messages )?· [\d.]+ m?s later/, r.source);
-  assert.match(r.source, /api__send_py-\)orders__Service_Bus_topic_: publish 2 messages\n\s+orders__Service_Bus_topic_-\)consumer: consume from billing · [\d.]+ m?s later/, r.source);
+  assert.match(r.source, /api__send_py-\)shipments__Service_Bus_queue_: publish\n[\s\S]* +shipments__Service_Bus_queue_-\)consumer: consume (2 messages )?· [\d.]+ m?s later/, r.source);
+  assert.match(r.source, /api__send_py-\)orders__Service_Bus_topic_: publish 2 messages\n[\s\S]* +orders__Service_Bus_topic_-\)consumer: consume from billing · [\d.]+ m?s later/, r.source);
 });
 
 /* SQS: moto's server, on a port of its own for this test. */
@@ -326,7 +326,7 @@ test("SQS (boto3): send_message, send_message_batch and receive_message, against
   const { docs, api } = await sqsTest("sqs", [1, 1, 2]);
   assert.deepEqual(api.hops[0].headers.map((p) => p[0]), ["source", "traceparent"]);
   const [r] = stitchRecordings(docs);
-  assert.match(r.source, /api__send_py-\)orders_\w+__SQS_queue_: publish\n\s+orders_\w+__SQS_queue_-\)consumer: consume/);
+  assert.match(r.source, /api__send_py-\)orders_\w+__SQS_queue_: publish\n[\s\S]* +orders_\w+__SQS_queue_-\)consumer: consume/);
   assert.match(r.source, /api__send_py-\)orders_\w+__SQS_queue_: publish 2 messages\n/);
 });
 test("SQS (aiobotocore): the asyncio client, against moto's server", { skip: !canImport("aiobotocore, moto.server") && "aiobotocore and moto[server] aren't installed", timeout: 60000 }, () => sqsTest("aiobotocore", [1, 1]));
