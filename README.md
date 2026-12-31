@@ -178,7 +178,7 @@ A Node service is recorded alongside the Python ones, in the same diagrams and o
 
 #### What recording costs
 
-How many times as long a request takes while it's recorded, on open source projects filled with thousands of rows (the middle one of 5 to 14 different requests, one at a time):
+How many times as long a request takes while it's recorded, on open source projects filled with thousands of rows (the middle one of 5 to 11 different requests, one at a time):
 
 | Project | | Every line | Calls only (`--no-lines`) |
 | --- | --- | --- | --- |
