@@ -102,7 +102,7 @@ This runs the program, keeps the recording in `untangled-runs/`, and opens the d
 - **SQL:** the queries each line ran, with their parameters, how many rows, how long they took and any error. Redis commands and HTTP calls show the same way. The SQL, Redis and HTTP list has every query, command and call of the request; click one to go to the line that ran it.
 - **Open in VS Code** opens the current line in VS Code.
 
-`untangled run` and `untangled up` record lines too, so every request on the Recorded page has a **Debug** link, and `untangled debug untangled-runs/<file>.json` opens an earlier recording made by `untangled debug` or `untangled run`. Recording makes your own code slower while it runs. In a test shaped like a platform of FastAPI services, where each request calls another service to compile the user's permissions (a loop over every grant and capability, about 7,000 lines) and then checks a permission for each of 200 rows, a request took 8.5 ms on its own, about 24 ms recorded with calls only, and about 120 ms with every line. Taking the variables at a line costs about ten times more than the step itself, so a line's variables are taken the first 50 times it runs in a request; later turns of a loop (or calls of a function called in one) are still steps you can go through, without them, and the debugger shows the values from when they were last taken and says so. Raise it with `--vars-per-line 500` (or `UNTANGLE_VARS_PER_LINE`; 0 takes them every time, much slower in loop-heavy code). Installed packages and the standard library aren't recorded, so a request that spends most of its time in a database or the network slows down much less. Record a test or a few requests, not production traffic. Pass `--no-lines` to `run` or `up` to record calls only; the debugger then steps from call to call. A recording stops at 20,000 lines per request (`--max-steps`).
+`untangled run` and `untangled up` record lines too, so every request on the Recorded page has a **Debug** link, and `untangled debug untangled-runs/<file>.json` opens an earlier recording made by `untangled debug` or `untangled run`. Recording makes your own code slower while it runs. [How much, on eight open source projects](#what-recording-costs). Taking the variables at a line costs about ten times more than the step itself, so a line's variables are taken the first 50 times it runs in a request; later turns of a loop (or calls of a function called in one) are still steps you can go through, without them, and the debugger shows the values from when they were last taken and says so. Raise it with `--vars-per-line 500` (or `UNTANGLE_VARS_PER_LINE`; 0 takes them every time, much slower in loop-heavy code). Installed packages and the standard library aren't recorded, so a request that spends most of its time in a database or the network slows down much less. Record a test or a few requests, not production traffic. Pass `--no-lines` to `run` or `up` to record calls only; the debugger then steps from call to call. A recording stops at 20,000 lines per request (`--max-steps`).
 
 ### Attach to a program that's already running (`untangled attach`)
 
@@ -175,6 +175,23 @@ A Node service is recorded alongside the Python ones, in the same diagrams and o
 - **Each call of your own functions** (files inside the project, not `node_modules`): its arguments, what it returned (for an `async` function, what its promise gave) or threw, and which call made it, across `await`s. Each file is rewritten as it loads so each function reports its calls, on the same lines; what your code does doesn't change.
 - **TypeScript as you wrote it:** functions, steps and links are on the lines of your `.ts` files, however they're run: compiled by `tsc` (or anything else that writes source maps, one for each file), `ts-node`, `tsx`, or Node itself. Without a source map, or bundled into one file, it's the JavaScript that ran.
 - **Each line that runs in them,** with the variables at that line and `this`, so the debugger steps through a Node service as it does through a Python one: into, over, out and back, with breakpoints and exceptions. As in Python, a line's variables are taken the first 50 times it runs in a request (`--vars-per-line`), and `untangled up --no-lines` records the calls only, which is faster.
+
+#### What recording costs
+
+How many times as long a request takes while it's recorded, on open source projects filled with thousands of rows (the middle one of 5 to 14 different requests, one at a time):
+
+| Project | | Every line | Calls only (`--no-lines`) |
+| --- | --- | --- | --- |
+| CTFd | Flask, Python | 5.2× | 2.8× |
+| Mealie | FastAPI, Python | 8.6× | 3.6× |
+| NetBox | Django, Python | 6.5× | 3.8× |
+| Saleor | Django + GraphQL, Python | 7.0× | 4.0× |
+| NodeBB | Express, Node | 15.8× | 4.4× |
+| Unleash | Express, TypeScript | 3.8× | 1.7× |
+| Uptime Kuma | Express + timers, TypeScript | 1.7× | 1.2× |
+| Online Boutique | 9 services, Go + Node + Python | 2.4× | 1.8× |
+
+A request that calls thousands of your functions pays the most, one that mostly waits for a database or another service the least. Starting takes longer too (a FastAPI project of 3,000 modules: 22 s instead of 15). A bigger project doesn't make its requests slower to record. After 20,000 requests to two services, the recordings took 14 MB on disk and Untangle 114 MB of memory.
 
 **How much is kept of one request, and what it may cost** (Python and Node): its first 3,000 calls and 20,000 lines (`untangled up --max-calls 10000 --max-steps 50000` for more; the debugger says when a recording was cut off). Once a request has cost 150 ms of recording, its later lines are kept without their variables. And when recording takes more than a third of the app's time while other requests are waiting, new ones are recorded without their lines until that's over, so a busy app stays up (the debugger says so on such a recording). `UNTANGLE_BUDGET_MS=0` turns both off, another number changes the 150.
 - **Each database call**, shown like the Python services' (the statement, its parameters, how many rows, how long, any error, on the function that ran it): Postgres through `pg`, MySQL and MariaDB through `mysql2` or `mysql`, MongoDB through its driver, Redis through `ioredis`, and `node:sqlite`. Knex, Sequelize, TypeORM, Mongoose and the like use those drivers, so their queries are recorded too. Values under secret-looking names (a document's `password`, a `session:…` key's value) are hidden.

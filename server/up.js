@@ -364,6 +364,7 @@ export function startServices(root, cfg, { runs, only, lines: recordLines = true
     const running = () => mine.filter((s) => (windows ? s.child.exitCode === null && s.child.signalCode === null : tell(s, 0)));
     for (let waited = 0; running().length && waited < 10000; waited += 50) await new Promise((r) => setTimeout(r, 50));
     for (const s of running()) tell(s, "SIGKILL");
+    for (let waited = 0; running().length && waited < 2000; waited += 50) await new Promise((r) => setTimeout(r, 50)); // so their ports are free by the time this ends
   }
   process.once("exit", () => { if (!stopping) for (const s of state) if (s.child && s.child.pid) tell(s, "SIGTERM"); }); // ended some other way
   return { services, stop };

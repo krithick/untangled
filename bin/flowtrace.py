@@ -371,6 +371,12 @@ class SafeRepr(reprlib.Repr):
             s = self._cut("%s(%s)" % (name, ", ".join(parts)))
             return self._remember(x, fp, s) if fp is not None else s
         try:
+            if hasattr(x, "MergeFrom"):  # protobuf: a message can hold thousands of others
+                if hasattr(x, "ListFields"):
+                    left = [self.maxother * 4]
+                    s = repr(trimmed(x, left, hide=True))
+                    return s[:self.maxother - 3] + "..." if left[0] <= 0 else self._cut(s)
+                return self.repr_dict(x, level) if hasattr(x, "items") else self._repr_iterable(x, level, "[", "]", self.maxlist)
             s = repr(x)
         except Exception:
             return "<%s>" % type(x).__name__
@@ -3533,13 +3539,52 @@ def payload_text(value):
 MAX_STREAM_MESSAGES = 5  # of a gRPC stream, the first ones are kept (and all are counted)
 
 
+def trimmed(msg, left, hide=False):
+    """A copy of a protobuf message with about left[0] characters of it (what's left is counted down in there; at 0 or
+    below, some is missing): all of it would take long to make into text of which only the start is kept."""
+    def clip(v):
+        n = len(v) if isinstance(v, (str, bytes)) else 8
+        left[0] -= n
+        return v[:left[0]] if left[0] < 0 and n > 8 and -left[0] < n else v
+    small = type(msg)()
+    for field, v in msg.ListFields():
+        if left[0] <= 0:
+            break
+        name, inner = field.name, lambda x: trimmed(x, left, hide)
+        left[0] -= len(name)
+        if hide and SECRET.search(name):
+            if isinstance(v, str):
+                setattr(small, name, noted(v))
+        elif hasattr(v, "ListFields"):
+            getattr(small, name).SetInParent()
+            getattr(small, name).CopyFrom(inner(v))
+        elif isinstance(v, (str, bytes, int, float)):
+            setattr(small, name, clip(v))
+        else:  # a map, or a repeated field
+            to, pairs = getattr(small, name), hasattr(v, "items")
+            for k in v:
+                if left[0] <= 0:
+                    break
+                x = v[k] if pairs else k
+                if hasattr(x, "ListFields"):
+                    (to[k] if pairs else to.add()).CopyFrom(inner(x))
+                elif pairs:
+                    to[k] = clip(x)
+                else:
+                    to.append(clip(x))
+    return small
+
+
 def message_value(msg):
     """A gRPC message as plain data: protobuf through json_format (field names as in the .proto), a dict (JSON
     serializers) as it is, bytes as text when they read as text."""
     if hasattr(msg, "DESCRIPTOR") and hasattr(msg, "ListFields"):
         try:
             from google.protobuf import json_format
-            return json_format.MessageToDict(msg, preserving_proto_field_name=True)
+            try:
+                return json_format.MessageToDict(trimmed(msg, [MAX_BODY_TEXT * 4]), preserving_proto_field_name=True)
+            except Exception:  # an extension, or an Any cut in the middle
+                return json_format.MessageToDict(msg, preserving_proto_field_name=True)
         except Exception:
             return short(msg)
     if isinstance(msg, (bytes, bytearray, memoryview)):

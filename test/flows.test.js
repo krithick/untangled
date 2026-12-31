@@ -316,3 +316,26 @@ deliver(False, "e.json")
   assert.deepEqual(fs.readdirSync(dir).sort(), ["a.json", "e.json"], "none beyond 2,000 until it answers again");
   assert.equal(r.stderr.match(/no more are kept until it answers/g).length, 1, "said once");
 });
+
+const hasProto = spawnSync(PY3, ["-c", "import google.protobuf"]).status === 0;
+test("a protobuf message with thousands of others in it is copied only as far as it's shown, and a small one whole", { skip: !hasProto && "protobuf isn't installed" }, () => {
+  const r = spawnSync(PY3, ["-c", `
+import sys, json
+sys.path.insert(0, sys.argv[1]); import flowtrace as f
+from google.protobuf import descriptor_pb2 as d, struct_pb2, json_format
+whole = lambda m: json_format.MessageToDict(m, preserving_proto_field_name=True)
+s = struct_pb2.Struct(); s.update({"a": 1, "b": {"c": [1, "x", None, True]}, "empty": {}})
+small = d.FileDescriptorProto(name="shop.proto", dependency=["a", "b"]); small.message_type.add(name="Cart").field.add(name="id", number=1, type=9); small.options.SetInParent()
+big = d.FileDescriptorProto(name="big")
+for i in range(20000): big.message_type.add(name="M%d" % i).field.add(name="password", default_value="hunter2-secret")
+left = [2000]; part = f.trimmed(big, left)
+tap = f.MessageTap(); tap.add(big)
+print(json.dumps({"same": [f.message_value(m) == whole(m) for m in (s, small)], "kept": len(part.message_type), "all": len(big.message_type), "left": left[0] <= 0, "text": tap.text(), "var": f.var_text(big), "list": f.var_text(small.dependency)}))
+`, path.join(root, "bin")], { encoding: "utf8" });
+  assert.equal(r.status, 0, r.stderr);
+  const got = JSON.parse(r.stdout);
+  assert.deepEqual([got.same, got.all, got.left, got.list], [[true, true], 20000, true, "['a', 'b']"]);
+  assert.ok(got.kept > 10 && got.kept < 200, String(got.kept));
+  assert.match(got.text, /^\{"name": "big", "message_type": \[\{"name": "M0".* …$/s);
+  assert.match(got.var, /^name: "big".*\.\.\.$/s);
+});
