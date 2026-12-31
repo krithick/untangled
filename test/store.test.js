@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import crypto from "node:crypto";
 import zlib from "node:zlib";
 import { RecordingStore, storeDir, projectLimits } from "../server/store.js";
 import { summarizeRecordings } from "../public/js/trace.js";
@@ -53,9 +54,15 @@ test("the newest recordings within the limits are kept, pinned requests whatever
     assert.deepEqual(store.hits().length, 2, "older than 2 days: gone, but the pinned one");
     assert.equal(store.stats().pinned, 1);
   } finally { store.close(); }
+  store = new RecordingStore(dir, { keep: 3, days: 2 });
+  assert.deepEqual(store.hits().map((h) => h.pinned).sort(), [false, true], "reopened from disk, pins too, however old they are");
+  store.prune();
+  assert.deepEqual(store.hits().map((h) => h.pinned), [true], "the old ones go while recording");
+  store.add(rec());
+  store.close();
   store = new RecordingStore(dir, { keep: 3, days: 0, maxMB: 0.0001 });
   try {
-    assert.deepEqual(store.hits().map((h) => h.pinned).sort(), [false, true], "reopened from disk, pins too");
+    assert.deepEqual(store.hits().map((h) => h.pinned), [true], "a lower limit holds at once");
     store.add(rec());
     assert.deepEqual(store.hits().map((h) => h.trace), [docs[0].trace], "over the size limit: only the pinned one stays");
     store.clear();
@@ -163,5 +170,37 @@ test("a scheduled job's runs are folded like polling, but not one that failed", 
     assert.equal(jobs.length, 4, "the newest 3, and the one that failed");
     assert.equal(jobs.filter((h) => h.errors).length, 1);
     assert.equal(jobs[0].folded.count, 4);
+  } finally { store.close(); }
+});
+
+test("the store's file gets smaller again: with lower limits, and when it's cleared", () => {
+  const dir = path.join(tmp("shrink"), "s"), size = () => ["", "-wal"].reduce((t, e) => { try { return t + fs.statSync(path.join(dir, `recordings.db${e}`)).size; } catch { return t; } }, 0);
+  const one = (i) => rec({ trace: String(i).padStart(32, "0"), span: String(i).padStart(16, "0"), request: { method: "POST", path: `/${i}`, status: 200 }, calls: [{ id: 1, name: "f", qualname: "f", file: "a.py", line: 1, start: 0, end: 1, args: [["x", crypto.randomBytes(6000).toString("base64")]] }] });
+  let store = new RecordingStore(dir);
+  for (let i = 0; i < 400; i++) store.add(one(i));
+  store.close();
+  assert.ok(size() > 2_500_000, String(size()));
+  store = new RecordingStore(dir, { keep: 20 });
+  assert.equal(store.stats().count, 20, "at once, not when the next one comes");
+  assert.ok(size() < 400_000, String(size()));
+  assert.equal(store.stats().onDisk, size());
+  store.clear();
+  assert.ok(size() < 100_000, String(size()));
+  store.close();
+});
+
+test("folding keeps a recording with its lines when the newer ones were made without (a busy app)", () => {
+  const store = new RecordingStore(path.join(tmp("light"), "s"));
+  const at = (i, light) => rec({ trace: String(i).padStart(32, "0"), span: String(i).padStart(16, "0"), startedAt: 1000 * i, request: { method: "GET", path: "/busy", status: 200 }, ...(light ? { light: true } : {}) });
+  const kept = () => store.hits().map((h) => Number(h.trace)).sort((a, b) => a - b);
+  try {
+    for (const [i, light] of [false, false, true, true, true, true].entries()) store.add(at(i + 1, light));
+    store.settle(Infinity);
+    assert.deepEqual(kept(), [2, 5, 6]);
+    store.add(at(7, true)); store.settle(Infinity);
+    assert.deepEqual(kept(), [2, 6, 7], "still there later on");
+    for (const i of [8, 9, 10]) store.add(at(i, false));
+    store.settle(Infinity);
+    assert.deepEqual(kept(), [8, 9, 10], "until newer ones have theirs");
   } finally { store.close(); }
 });

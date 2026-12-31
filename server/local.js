@@ -121,7 +121,8 @@ export function createLocalApp({ root, runs, services = null, store = null, toke
   const getStore = () => opened || (opened = new RecordingStore(storeDir(root), projectLimits(root)));
   const sync = () => { const s = getStore(); s.importFolder(s.inbox, { remove: true }); if (runs !== s.inbox) s.importFolder(runs); return s; };
   if (store || token) { // recorders may write to the inbox when they can't reach this server: it's emptied every second
-    const timer = setInterval(() => { try { const s = getStore(); s.importFolder(s.inbox, { remove: true }); } catch { /* next time */ } }, 1000);
+    let n = 0; // and once a minute, what has become too old goes, even when nothing new comes
+    const timer = setInterval(() => { try { const s = getStore(); s.importFolder(s.inbox, { remove: true }); if (++n % 60 === 0) s.prune(); } catch { /* next time */ } }, 1000);
     timer.unref();
   }
   const app = express();

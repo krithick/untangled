@@ -847,7 +847,7 @@ export function recordingSummary(d) {
   const m = d.messaging || null, r = d.request || null;
   return { format: "untangle-code-trace", summary: true, trace: d.trace, span: d.span, parentSpan: d.parentSpan || null,
     service: d.service || "service", root: d.root || null, startedAt: d.startedAt || 0, duration: d.duration || 0,
-    title: hitTitle(d), nCalls: callCount(d), nErrors: errorCount(d), hops,
+    title: hitTitle(d), nCalls: callCount(d), nErrors: errorCount(d), hops, ...(d.light ? { light: true } : {}),
     messaging: m ? { system: m.system, topic: m.topic, messageId: m.messageId, eventId: m.eventId } : null,
     request: r ? { method: r.method, path: r.path, ...(r.route ? { route: r.route } : {}), ...(r.view ? { view: r.view } : {}), status: r.status } : null, methods: [...methods.values()] };
 }

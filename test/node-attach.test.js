@@ -39,7 +39,7 @@ function attach(pid, runs, more = {}) {
   const lease = path.join(tmp("lease"), "lease");
   fs.writeFileSync(lease, "");
   const r = spawnSync(process.execPath, [path.join(root, "bin/node-attach.mjs"), String(pid), JSON.stringify({ UNTANGLE_RUNS: runs, UNTANGLE_LINES: "1", UNTANGLE_SERVICE: "app", UNTANGLE_LEASE: lease, ...more })], { encoding: "utf8", timeout: 60000 });
-  return { status: r.status, out: r.stdout + r.stderr, detach: async () => { fs.unlinkSync(lease); await until(() => fs.existsSync(`${lease}.done-${pid}`), () => "it didn't stop"); } };
+  return { status: r.status, out: r.stdout + r.stderr, detach: async () => { fs.unlinkSync(lease); await until(() => fs.existsSync(`${lease}.done-${pid}`), () => `it didn't stop: ${path.dirname(lease)} has ${JSON.stringify(fs.readdirSync(path.dirname(lease)))}`); } };
 }
 const recordings = (runs) => fs.readdirSync(runs).filter((f) => f.endsWith(".json")).map((f) => JSON.parse(fs.readFileSync(path.join(runs, f), "utf8")));
 

@@ -134,6 +134,7 @@ export class RecordingStore {
       this.pending.set(r.summary.trace, Math.max(this.pending.get(r.summary.trace) || 0, r.addedAt));
     }
     this.settle(Infinity);
+    if (this.prune(-Infinity)) this.shrink(); // the limits may be lower than last time. Not by age: whoever opens it again after two weeks wants to see it
   }
 
   index(r) {
@@ -168,7 +169,7 @@ export class RecordingStore {
   }
 
   /** Judges the traces nothing new came for in SETTLE_MS (all of them with Infinity): a repeated request keeps its
-      newest `repeats` (pinned ones aside), and the older ones are folded. Returns how many were folded. */
+      newest `repeats` (pinned ones aside; one with its lines among them, if there is one), and the older ones are folded. Returns how many were folded. */
   settle(now = Date.now()) {
     for (const [t, until] of this.folded) if (until < now && now !== Infinity) this.folded.delete(t);
     const ready = [...this.pending].filter(([, at]) => now === Infinity || at <= now - SETTLE_MS).map(([t]) => t);
@@ -181,7 +182,7 @@ export class RecordingStore {
       if (!key) continue;
       this.keyOf.set(t, key);
       if (!this.kept.has(key)) this.kept.set(key, []);
-      this.kept.get(key).push({ trace: t, startedAt: root.startedAt || 0 });
+      this.kept.get(key).push({ trace: t, startedAt: root.startedAt || 0, light: !!root.light });
       touched.add(key);
     }
     const max = this.limits.repeats;
@@ -189,10 +190,13 @@ export class RecordingStore {
     let folded = 0;
     for (const key of touched) {
       const list = this.kept.get(key).sort((a, b) => a.startedAt - b.startedAt);
-      let unpinned = list.filter((k) => !this.pins.has(k.trace)).length;
+      const loose = list.filter((k) => !this.pins.has(k.trace));
+      let unpinned = loose.length;
+      // while an app was busy its requests were recorded without their lines (light): the newest that has them stays
+      const whole = loose.slice(-max).every((k) => k.light) ? loose.findLast((k) => !k.light) : null;
       for (const k of [...list]) {
         if (unpinned <= max) break;
-        if (this.pins.has(k.trace)) continue;
+        if (this.pins.has(k.trace) || k === whole) continue;
         this.foldTrace(k.trace, key, k.startedAt, now);
         unpinned--; folded++;
       }
@@ -276,7 +280,7 @@ export class RecordingStore {
 
   vacuumSoon(removed) {
     this.removedSinceVacuum += removed;
-    if (this.removedSinceVacuum >= 200) { this.removedSinceVacuum = 0; try { this.db.exec("PRAGMA incremental_vacuum"); } catch { /* next time */ } }
+    if (this.removedSinceVacuum >= 200) { this.removedSinceVacuum = 0; this.shrink(); }
   }
 
   /** The summaries, each a copy (linking recordings across services changes its trace), with the store's row id. */
@@ -329,8 +333,11 @@ export class RecordingStore {
     this.db.exec("DELETE FROM recordings; DELETE FROM pins; DELETE FROM folds;");
     this.rows.clear(); this.pins.clear(); this.bytes = 0; this.version++;
     for (const m of [this.byTrace, this.pending, this.keyOf, this.kept, this.folded, this.folds]) m.clear();
-    try { this.db.exec("PRAGMA incremental_vacuum"); } catch { /* next time */ }
+    this.shrink();
   }
+
+  /** Gives the room of what was removed back to the disk: out of the database, then out of the file. */
+  shrink() { try { this.db.exec("PRAGMA incremental_vacuum; PRAGMA wal_checkpoint(TRUNCATE);"); } catch { /* next time */ } }
 
   stats() {
     let oldest = null;

@@ -6975,11 +6975,21 @@ COLLECTOR = Collector(os.environ["UNTANGLE_COLLECTOR"], os.environ.get("UNTANGLE
 
 def deliver(path, text):
     """One recording, to the Untangle server (COLLECTOR) or, without one or when it can't be reached, to its file."""
-    if COLLECTOR is not None and COLLECTOR.send(text):
-        return
+    if COLLECTOR is not None:
+        if COLLECTOR.send(text):
+            LEFT[:] = 0, 0, 0
+            return
+        # Untangle isn't there: files for it to find when it's back, but not without end
+        if LEFT[0] >= 2000 or LEFT[1] > 100e6:
+            if not LEFT[2]:
+                LEFT[2] = 1
+                sys.stderr.write("untangled: %d recordings are waiting for Untangle in %s: no more are kept until it answers (the program goes on as usual)\n" % (LEFT[0], os.path.dirname(path)))
+            return
     try:
         write_text(path, text)
         LOST[0] = 0
+        LEFT[0] += 1
+        LEFT[1] += len(text)
     except OSError as e:  # a full disk: said once a minute, not for every request
         LOST[0] += 1
         if time.monotonic() - LOST[1] > 60:
@@ -6988,6 +6998,7 @@ def deliver(path, text):
                 LOST[0], "" if LOST[0] == 1 else "s", os.path.dirname(path), e.strerror or e))
 
 
+LEFT = [0, 0, 0]  # recordings left as files since Untangle last answered: how many, their size, whether it was said
 LOST = [0, -1e9]  # recordings in a row that couldn't be kept, and when that was last said
 
 
@@ -7006,6 +7017,7 @@ class Writer:
     def _reset(self):
         self.lock = threading.Condition()
         self.queue = collections.deque()
+        self.size = self.dropped = 0  # characters waiting; recordings left out
         self.thread = None
         self.writing = False
 
@@ -7025,6 +7037,12 @@ class Writer:
             if self.thread is None or not self.thread.is_alive():
                 self.thread = threading.Thread(target=self._run, name="untangled-writer", daemon=True)
                 self.thread.start()
+            if self.size > 64e6:  # made faster than they can be sent: they mustn't fill the program's memory
+                self.dropped += 1
+                if self.dropped == 1:
+                    sys.stderr.write("untangled: recordings are made faster than they can be kept: some are left out (the program goes on as usual)\n")
+                return
+            self.size += len(text)
             self.queue.append((path, text))
             self.lock.notify_all()
 
@@ -7036,6 +7054,7 @@ class Writer:
                 while not self.queue:
                     self.lock.wait()
                 path, text = self.queue.popleft()
+                self.size -= len(text)
                 self.writing = True
             try:
                 deliver(path, text)

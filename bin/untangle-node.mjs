@@ -1078,9 +1078,15 @@ function install() {
 
   /* ---- sending a recording: to Untangle, else into the folder ---- */
   const unsent = new Map(); // id → [doc, text]: sent at exit into the folder if Untangle hasn't answered yet
-  let nextId = 0;
+  let nextId = 0, unsentSize = 0, dropped = 0;
+  let left = 0, leftSize = 0, leftSaid = false; // recordings left as files since Untangle last answered
   function writeFile(doc, text) {
     if (!RUNS) return;
+    if (COLLECTOR && (left >= 2000 || leftSize > 100e6)) { // Untangle isn't there: files for it to find when it's back, but not without end
+      if (!leftSaid) { leftSaid = true; process.stderr.write(`untangled: ${left} recordings are waiting for Untangle in ${RUNS}: no more are kept until it answers (the program goes on as usual)\n`); }
+      return;
+    }
+    left++; leftSize += text.length;
     try {
       const file = path.join(RUNS, `${doc.trace}-${String(doc.service).replace(/[^\w.-]+/g, "-")}-${doc.span}.json`);
       fs.writeFileSync(file + ".tmp", text);
@@ -1099,11 +1105,16 @@ function install() {
   function deliver(doc, text) {
     if (!ATTACHED) process.stderr.write(`untangled: recorded ${doc.request.method} ${doc.request.path} (${doc.calls.length} calls)\n`);
     if (!COLLECTOR || Date.now() < downUntil) return writeFile(doc, text);
+    if (unsentSize > 64e6) { // made faster than they can be sent: they mustn't fill the program's memory
+      if (!dropped++) process.stderr.write("untangled: recordings are made faster than they can be kept: some are left out (the program goes on as usual)\n");
+      return;
+    }
     const id = nextId++;
     unsent.set(id, [doc, text]);
+    unsentSize += text.length;
     zlib.gzip(text, (err, body) => {
-      if (err) { unsent.delete(id); return writeFile(doc, text); }
-      const done = (ok, why) => { if (!unsent.has(id)) return; unsent.delete(id); if (ok) sent++; else { trouble(why); writeFile(doc, text); } };
+      if (err) { unsent.delete(id); unsentSize -= text.length; return writeFile(doc, text); }
+      const done = (ok, why) => { if (!unsent.has(id)) return; unsent.delete(id); unsentSize -= text.length; if (ok) { sent++; left = leftSize = 0; leftSaid = false; } else { trouble(why); writeFile(doc, text); } };
       try {
         const r = sendRequest(COLLECTOR, { method: "POST", timeout: 10000, headers: { "Content-Type": "application/x-untangle-recording+gzip", "X-Untangle-Token": TOKEN, "Content-Length": body.length } },
           (res) => { res.resume(); res.once("end", () => done(res.statusCode === 200, `it answered ${res.statusCode}`)); res.once("error", (e) => done(false, e.message)); });
@@ -1177,7 +1188,10 @@ function install() {
     clearTimeout(starting);
     if (functions) functions.stop();
     functions = null;
-    try { if (ENV.UNTANGLE_LEASE) fs.writeFileSync(`${ENV.UNTANGLE_LEASE}.done-${process.pid}`, ""); } catch { /* untangled attach doesn't wait for it then */ }
+    // tells untangled attach, which waits for it; on Windows a new file can be refused for a moment
+    const said = ENV.UNTANGLE_LEASE && `${ENV.UNTANGLE_LEASE}.done-${process.pid}`;
+    const say = (tries) => { try { fs.writeFileSync(said, ""); } catch { if (tries) setTimeout(say, 200, tries - 1).unref(); } };
+    if (said) say(10);
     return true;
   };
   /** Starts recording with these settings (UNTANGLE_ROOT, UNTANGLE_RUNS...). Gives { files, functions } once the

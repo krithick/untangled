@@ -295,3 +295,24 @@ test("which function a route runs, and the order things came in", () => {
   assert.match(read("GET-deps.mmd"), /get_db[\s\S]*customer[\s\S]*create_order/);
   assert.doesNotMatch(index(), /api\/7|\{id\}/);
 });
+
+test("while Untangle can't be reached, recordings are left as files for it, but not without end", () => {
+  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "untangle-left-")));
+  const r = spawnSync(PY3, ["-c", `
+import sys, os
+sys.path.insert(0, sys.argv[1]); import flowtrace as f
+class Untangle:
+    def __init__(self, there): self.there = there
+    def send(self, text): return self.there
+def deliver(there, *names):
+    f.COLLECTOR = Untangle(there)
+    for n in names: f.deliver(os.path.join(sys.argv[2], n), "{}")
+f.LEFT[0] = 1999
+deliver(False, "a.json", "b.json", "c.json")
+deliver(True, "d.json")
+deliver(False, "e.json")
+`, path.join(root, "bin"), dir], { encoding: "utf8" });
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(fs.readdirSync(dir).sort(), ["a.json", "e.json"], "none beyond 2,000 until it answers again");
+  assert.equal(r.stderr.match(/no more are kept until it answers/g).length, 1, "said once");
+});
