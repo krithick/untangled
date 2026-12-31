@@ -37,6 +37,7 @@ import path from "node:path";
 import { performance } from "node:perf_hooks";
 import crypto from "node:crypto";
 import util from "node:util";
+import vm from "node:vm";
 import zlib from "node:zlib";
 import { fileURLToPath } from "node:url";
 import * as acorn from "acorn";
@@ -322,8 +323,13 @@ export function transform(source, file, sourceType = "module", { lines: withLine
   for (const [at, , , text] of edits) { out += source.slice(last, at) + text; last = at; }
   out += source.slice(last);
   // Never break the program: code that doesn't parse once wrapped (a mistake here) runs as it was, unrecorded
-  if (!parse(out, sourceType)) { if (strict) throw new Error(`what was made of ${file} doesn't parse`); return null; }
+  if (!parses(out, sourceType)) { if (strict) throw new Error(`what was made of ${file} doesn't parse`); return null; }
   return from && from.inline ? moved(out, source, from, edits) : out;
+}
+/** Is it valid code? V8 says so far faster than acorn does, for a CommonJS file. */
+function parses(source, sourceType) {
+  if (sourceType !== "script") return !!parse(source, sourceType);
+  try { new vm.Script(`(function (exports, require, module, __filename, __dirname) {${source.replace(/^#!.*/, "")}\n})`); return true; } catch { return false; }
 }
 /** TypeScript that Node runs itself, as the JavaScript it makes of it: types blanked out, every line where it was. */
 function stripped(source) {
@@ -385,23 +391,52 @@ function install() {
   const MAX_BODY = 64 * 1024, MAX_TEXT = 4000;
   const HEALTH = /^(\/[\w.-]+)?\/(health|healthz|healthcheck|health-check|ready|readyz|readiness|live|livez|liveness|ping|metrics)\/?$/i;
   const TRACEPARENT = /^[0-9a-f]{2}-([0-9a-f]{32})-([0-9a-f]{16})-[0-9a-f]{2}$/;
-  const SECRET = /(^|_)(pass|passwd|password|pwd|secret|token|apikey|api_key|key_secret|authorization|auth|cookie|cookies|credential|credentials|private_key|privatekey|session|session_id|sessionid|signature)($|_)/;
-  const secretName = (n) => SECRET.test(String(n).replace(/([a-z0-9])([A-Z])/g, "$1_$2").replace(/-/g, "_").toLowerCase());
+  const SECRET = /(^|_)(pass|passwd|password|passphrase|passcode|pwd|pw|otp|jwt|cvv|cvc|ssn|iban|credit_card|card_number|cc_number|secret|token|apikey|api_key|key_secret|authorization|auth|cookie|cookies|credential|credentials|private_key|privatekey|session|session_id|sessionid|signature)($|_)/;
+  const namesSeen = new Map(); // the same names come up in every value: the answer for each is kept
+  const secretName = (n) => {
+    let hit = namesSeen.get(n);
+    if (hit === undefined) {
+      hit = SECRET.test(String(n).replace(/([a-z0-9])([A-Z])/g, "$1_$2").replace(/-/g, "_").toLowerCase());
+      if (namesSeen.size < 20000) namesSeen.set(n, hit);
+    }
+    return hit;
+  };
   const als = new AsyncLocalStorage();
+  /* A value seen under a secret name (a login's "password", a token's parameter) is hidden wherever else it turns up, as
+     args, v or key: whole, as soon as it's known (hideText); in anything of the same request, once that's done (cleared). */
+  const known = new Set();
+  const noted = (v) => {
+    if (typeof v !== "string" || v.length < 6 || v.length > 4096 || (v.length < 16 && /^[A-Za-z]*$/.test(v)) || /^(<hidden>|\[object |https?:)/.test(v)) return "<hidden>"; // a plain word would take others with it
+    if (!known.has(v)) { known.add(v); if (known.size > 3000) known.delete(known.values().next().value); }
+    const st = als.getStore();
+    if (st && st.req.secrets && st.req.secrets.size < 40) st.req.secrets.add(v);
+    return "<hidden>";
+  };
+  const cleared = (doc, secrets) => {
+    if (!secrets.size) return JSON.stringify(doc);
+    const { sources, ...rest } = doc; // your code stays as it's in the file
+    let text = JSON.stringify(rest);
+    for (const v of [...secrets].sort((a, b) => b.length - a.length)) { const t = JSON.stringify(v).slice(1, -1); if (text.includes(t)) text = text.split(t).join("<hidden>"); }
+    return sources ? `${text.slice(0, -1)},"sources":${JSON.stringify(sources)}}` : text;
+  };
   const sendRequest = http.request; // the original: sending a recording is never itself recorded
   const hex = (n) => crypto.randomBytes(n).toString("hex");
-  let sent = 0, written = 0, warned = false, downUntil = 0;
+  let sent = 0, written = 0, warned = false, downUntil = 0, lost = 0, lostSaid = -Infinity;
 
   /* ---- values as text, secrets hidden ---- */
   /** A parsed JSON value, whole, with the values under secret-looking names hidden. */
   const hideJson = (v, depth = 0) => (typeof v === "string" ? hideText(v) : !v || typeof v !== "object" ? v : depth > 40 ? "…" : Array.isArray(v) ? v.map((x) => hideJson(x, depth + 1))
-    : Object.fromEntries(Object.entries(v).map(([k, x]) => [k, secretName(k) ? "<hidden>" : hideJson(x, depth + 1)])));
+    : Object.fromEntries(Object.entries(v).map(([k, x]) => [k, secretName(k) ? noted(x) : hideJson(x, depth + 1)])));
   /** A path with its secret query parameters hidden, as flowtrace.py's hide_query: secret-looking names, and API keys, signatures and OAuth codes. */
   const QUERY_SECRETS = new Set(["key", "sig", "code", "appid", "x-amz-credential"]);
-  const hideQuery = (p) => String(p || "/").replace(/([?&])([^=&#]+)=([^&#]*)/g, (m, sep, k) => { let n = k; try { n = decodeURIComponent(k); } catch { /* as it is */ } return secretName(n) || QUERY_SECRETS.has(n.toLowerCase()) ? `${sep}${k}=<hidden>` : m; });
+  const hideQuery = (p) => String(p || "/").replace(/([?&])([^=&#]+)=([^&#]*)/g, (m, sep, k, v) => { let n = k; try { n = decodeURIComponent(k); } catch { /* as it is */ } if (secretName(n)) { try { noted(decodeURIComponent(v)); } catch { noted(v); } } return secretName(n) || QUERY_SECRETS.has(n.toLowerCase()) ? `${sep}${k}=<hidden>` : m; });
   /** Text with secrets hidden: JSON's values under secret-looking names, name=value pairs (forms, query strings),
       Bearer and Basic credentials, and the password in a URL (postgres://user:password@host). */
-  const hideText = (t) => {
+  // A payment card's number, whatever it's called (flowtrace.py's hide_cards): 15 or 16 digits whose check digit is right
+  const CARD = /(?<![\w.])[3-6]\d{3}([ -]?)(?:\d{4}\1\d{4}\1\d{4}|\d{6}\1\d{5})(?![\w.])/g;
+  const hideCards = (t) => (t.length < 15 ? t : t.replace(CARD, (m) => ([...m.replace(/\D/g, "")].reverse().reduce((sum, c, i) => sum + (i % 2 ? (c * 2 > 9 ? c * 2 - 9 : c * 2) : Number(c)), 0) % 10 ? m : "<hidden>")));
+  const hideText = (t) => (known.size && known.has(t) ? "<hidden>" : typeof t === "string" && /[=:]|earer |asic |\d{4}/.test(t) ? hideCards(hideNamed(t)) : t); // else there's nothing in it to hide
+  const hideNamed = (t) => {
     if (typeof t !== "string" || t.length < 4) return t;
     if (/^\s*[{[]/.test(t)) { try { return JSON.stringify(hideJson(JSON.parse(t))); } catch { /* cut short, or not JSON */ } }
     if (t.includes('":') || t.includes('" :')) t = t.replace(/"((?:[^"\\]|\\.)*)"(\s*:\s*)("(?:[^"\\]|\\.)*"?|[{[][\s\S]*|[^,}\]\s]+)/g, (m, k, sep) => (secretName(k) ? `"${k}"${sep}"<hidden>"` : m));
@@ -440,13 +475,58 @@ function install() {
     if (v instanceof EventEmitter) return `<${(v.constructor && v.constructor.name) || "EventEmitter"}>`;
     return null;
   };
+  const INSPECT = { depth: 2, maxArrayLength: 10, maxStringLength: 120, breakLength: Infinity, compact: true }, PLAIN_KEY = /^[A-Za-z_$][\w$]*$/;
+  const quoted = (s) => { const q = !s.includes("'") ? "'" : !s.includes('"') ? '"' : !s.includes("`") ? "`" : "'"; const t = /[\n\r\t\\\u0000-\u001f]/.test(s) || (q === "'" && s.includes("'")) ? JSON.stringify(s).slice(1, -1).replace(/\\"/g, '"').replace(/'/g, q === "'" ? "\\'" : "'") : s; return q + t + q; };
+  /** An object as util.inspect shows it, secrets hidden, but only as far as max characters reach: it's cut there
+      anyway, and a page's data is easily a thousand times that. What isn't a plain object, an object of a class, an
+      array, a Map or a Set is left to util.inspect. */
+  const objectText = (top, max) => {
+    let out = "";
+    const items = (open, close, n, level, each) => {
+      if (!n) { out += open + close; return; }
+      out += open;
+      for (let i = 0; i < n && out.length <= max; i++) { out += i ? ", " : " "; if (each(i, level + 1) === false) break; }
+      out += ` ${close}`;
+    };
+    const put = (v, level) => {
+      if (typeof v === "string") { const h = hideText(v.length > 1000 ? v.slice(0, 1000) : v), more = v.length - 120; out += h.length > 120 ? `${quoted(h.slice(0, 120))}... ${more > 0 ? more : h.length - 120} more character${more === 1 ? "" : "s"}` : quoted(h); return; }
+      if (v === null || typeof v !== "object") { out += typeof v === "function" ? util.inspect(v, { depth: -1 }).split("\n")[0] : util.inspect(v); return; }
+      if (util.types.isProxy(v)) { out += util.inspect(v, INSPECT); return; }
+      const m = v instanceof Error ? `<${errText(v)}>` : machinery(v);
+      if (m) { out += m; return; }
+      const list = Array.isArray(v), proto = Object.getPrototypeOf(v), name = proto === null ? "[Object: null prototype]" : (v.constructor && typeof v.constructor === "function" && v.constructor.name) || "Object";
+      if (level > 2) { out += list ? "[Array]" : `[${name}]`; return; }
+      if (list) {
+        const n = v.length;
+        items(`${name === "Array" ? "" : `${name}(${n}) `}[`, "]", Math.min(n, 11), level, (i, l) => { if (i === 10) { out += `... ${n - 10} more item${n === 11 ? "" : "s"}`; return false; } if (i in v) put(v[i], l); else out += "<empty>"; return true; });
+        return;
+      }
+      if (v instanceof Map || v instanceof Set) {
+        const it = v.entries(), map = v instanceof Map;
+        items(`${name}(${v.size}) {`, "}", Math.min(v.size, 11), level, (i, l) => { if (i === 10) { out += `... ${v.size - 10} more item${v.size === 11 ? "" : "s"}`; return false; } const [k, x] = it.next().value; if (map) { put(k, l); out += " => "; if (typeof k === "string" && secretName(k)) { noted(x); out += "'<hidden>'"; return true; } } put(x, l); return true; });
+        return;
+      }
+      if (AS_IT_IS(v) || typeof v[util.inspect.custom] === "function" || v[Symbol.toStringTag] !== undefined) { out += hideShown(util.inspect(typeof v[util.inspect.custom] === "function" || AS_IT_IS(v) ? v : hide(v), { ...INSPECT, depth: 2 - level })); return; }
+      const keys = Object.keys(v);
+      items(`${name === "Object" ? "" : `${name} `}{`, "}", Math.min(keys.length, 40), level, (i, l) => {
+        const k = keys[i], d = Object.getOwnPropertyDescriptor(v, k);
+        out += `${PLAIN_KEY.test(k) ? k : quoted(k)}: `;
+        if (secretName(k)) { if (d && !d.get) noted(d.value); out += "'<hidden>'"; }
+        else if (d && d.get) out += d.set ? "[Getter/Setter]" : "[Getter]";
+        else put(d ? d.value : undefined, l);
+        return true;
+      });
+    };
+    put(top, 0);
+    return out;
+  };
   const short = (v, max = 120) => {
     if (v === undefined) return undefined;
     let t;
     try {
-      if (typeof v === "string") { const h = hide(v); t = JSON.stringify(h.length > max ? h.slice(0, max) : h); }
+      if (typeof v === "string") { const h = hideText(v.length > 5000 ? v.slice(0, 5000) : v); t = JSON.stringify(h.length > max ? h.slice(0, max) : h); }
       else if (typeof v === "function") t = `<function ${v.name || "anonymous"}>`;
-      else if (v && typeof v === "object") { const h = machinery(v) || hide(v); t = typeof h === "string" ? h : hideShown(util.inspect(h, { depth: 2, maxArrayLength: 10, maxStringLength: 120, breakLength: Infinity, compact: true })); }
+      else if (v && typeof v === "object") t = objectText(v, max);
       else t = util.inspect(v);
     }
     catch { t = `<${Object.prototype.toString.call(v).slice(8, -1)}>`; }
@@ -471,6 +551,18 @@ function install() {
     }
     return h.text;
   };
+
+  /* ---- the brake: a recorder must not bring the program down. While recording has taken more than SHARE of the last
+     second or so and others are being answered, requests that start are recorded without their lines (light); a request that has cost BUDGET ms keeps
+     its steps, without more variables. ---- */
+  const SHARE = 0.35, BUDGET = /^\d+$/.test(ENV.UNTANGLE_BUDGET_MS || "") ? Number(ENV.UNTANGLE_BUDGET_MS) || Infinity : 150;
+  let windowAt = 0, windowCost = 0, lastShare = 0, active = 0; // active: requests being recorded
+  const cost = (req, ms, now) => {
+    if (req) req.cost += ms;
+    if (now - windowAt > 1000) { lastShare = now - windowAt < 2000 ? windowCost / (now - windowAt) : 0; windowAt = now; windowCost = 0; }
+    windowCost += ms;
+  };
+  const tooBusy = () => { const now = performance.now(), age = now - windowAt; return BUDGET !== Infinity && age < 2000 && (lastShare > SHARE || (windowCost > 150 && windowCost / Math.max(age, 400) > SHARE)); };
 
   /* ---- lines: one call as it runs, given to the wrapped body, which reports each statement ---- */
   const MAX_FN_LINES = 400;
@@ -524,8 +616,8 @@ function install() {
       const n = (hits.get(line) || 0) + 1;
       hits.set(line, n);
       // A loop: past VARS_PER_LINE times in this request a line's variables aren't taken again, as in flowtrace.py
-      if (VARS_PER_LINE && n > VARS_PER_LINE) s.q = 1;
-      else { const v = this.changed(vars, self); if (v) s.v = v; }
+      if ((VARS_PER_LINE && n > VARS_PER_LINE) || req.cost > BUDGET) s.q = 1;
+      else { const t = performance.now(), v = this.changed(vars, self), now = performance.now(); if (v) s.v = v; cost(req, now - t, now); }
       req.steps.push(s);
     }
     /** The variables whose text changed since they were last taken ({name: text}, null: gone out of scope), or null. */
@@ -536,7 +628,7 @@ function install() {
         // the same number, text or function: the same text (an object may have changed inside)
         if (this.raw.has(name) && this.raw.get(name) === value && (typeof value !== "object" || value === null)) return;
         this.raw.set(name, typeof value === "object" ? null : value);
-        const text = secretName(name.replace(/^this\./, "")) ? "<hidden>" : textFor(this.req, this.meta, name, value);
+        const text = secretName(name.replace(/^this\./, "")) ? noted(value) : textFor(this.req, this.meta, name, value);
         if (this.shown.get(name) === text) return;
         this.shown.set(name, text);
         (out ||= {})[name] = text;
@@ -575,17 +667,19 @@ function install() {
     if (!h || !st || st.req.done) return fn();
     const req = st.req;
     if (req.calls.length >= MAX_CALLS) { req.truncated = true; return fn(); }
+    const t0 = performance.now();
     noteRoute(req, args);
     const meta = h.fns[idx], [name, qualname, cls, line, params, defCode, isAsync, endLine] = meta;
     const rec = { id: req.calls.length + 1, parent: st.call ? st.call.id : null, module: h.module, cls, name, qualname, file: h.rel, line, defCode,
-      args: params.map((p, i) => [p, secretName(p) ? "<hidden>" : short(args[i])]), start: req.since() };
+      args: params.map((p, i) => [p, secretName(p) ? noted(args[i]) : short(args[i])]), start: req.since() };
     let frame;
-    if (LINES) {
+    if (LINES && !req.light) {
       frame = new Frame(req, rec, meta, h);
       Object.assign(rec, { endLine, step: req.steps.length }, st.frame ? placeOf(st.frame) : null);
       keepSource(req, h, meta);
     }
     req.calls.push(rec);
+    { const now = performance.now(); cost(req, now - t0, now); }
     const returned = (v) => { rec.end = req.since(); if (v !== undefined) rec.returns = short(v); if (frame) frame.returned(v); };
     const left = (e) => { rec.end = req.since(); rec.error = errText(e); if (frame) frame.left(e); };
     let out;
@@ -602,6 +696,8 @@ function install() {
     const name = String(k), value = Array.isArray(v) ? v.join(", ") : String(v);
     if (!secretName(name) && !/^(set-)?cookie$|^x-api-key$|^proxy-authorization$/i.test(name)) return [name, hideQuery(hideText(value.slice(0, 300)))];
     const scheme = /^([A-Za-z][\w-]*)\s+\S/.exec(value);
+    if (/cookie/i.test(name)) for (const part of value.split(/;\s*|,\s*(?=[\w.-]+=)/)) { const v = part.slice(part.indexOf("=") + 1); if (v.length >= 16) { noted(v); try { noted(decodeURIComponent(v)); } catch { /* as it is */ } } }
+    else noted(scheme ? value.slice(scheme[1].length).trim() : value);
     return [name, scheme ? `${scheme[1]} <hidden>` : "<hidden>"];
   });
   class Tap {
@@ -641,7 +737,8 @@ function install() {
     const t0 = performance.now();
     sqliteHooks();
     const r = { trace: tp ? tp[1] : hex(16), span: hex(8), parentSpan: tp ? tp[2] : null, wall: Date.now(), calls: [], hops: [], done: false, truncated: false, sqlCount: 0, sqlSkipped: 0, steps: [], stepsTruncated: false, sources: {}, fns: new Set(), hits: new Map(), texts: new Map(),
-      method: req.method, path: hideQuery(req.url), bodyIn: new Tap(), bodyOut: new Tap(), since: () => Math.round((performance.now() - t0) * 1000) / 1000 };
+      method: req.method, path: hideQuery(req.url), cost: 0, secrets: new Set(), light: LINES && active >= 2 && tooBusy(), bodyIn: new Tap(), bodyOut: new Tap(), since: () => Math.round((performance.now() - t0) * 1000) / 1000 };
+    active++;
     const emit = req.emit; // the request's body, as the program reads it, without reading it ourselves
     req.emit = function (event, chunk) { if (event === "data") r.bodyIn.add(chunk); return emit.apply(this, arguments); };
     const write = res.write, end = res.end, writeHead = res.writeHead;
@@ -655,8 +752,11 @@ function install() {
       if (r.done) return;
       if (functions) functions.finish(r, r.base);
       r.done = true;
+      active--;
       r.duration = r.since();
-      try { deliver(toDoc(r, req, res)); } catch { /* never break the program */ }
+      const t = performance.now();
+      try { const doc = als.run({ req: r }, toDoc, r, req, res); deliver(doc, cleared(doc, r.secrets)); } catch { /* never break the program */ }
+      { const now = performance.now(); cost(null, now - t, now); }
     };
     res.once("finish", finish);
     res.once("close", finish);
@@ -698,7 +798,7 @@ function install() {
     for (const c of r.calls) if (c.end == null) c.end = r.duration;
     return { format: "untangle-code-trace", version: 2, language: "javascript", node: process.version, service: SERVICE, root: HOST_ROOT || ROOT,
       command: process.argv.slice(1).map((a) => (path.isAbsolute(a) && a.startsWith(ROOT) ? path.relative(ROOT, a) || "." : hideText(a))),
-      trace: r.trace, span: r.span, parentSpan: r.parentSpan, request, startedAt: r.wall, duration: r.duration, truncated: r.truncated,
+      trace: r.trace, span: r.span, parentSpan: r.parentSpan, request, startedAt: r.wall, duration: r.duration, truncated: r.truncated, ...(r.light ? { light: true } : {}),
       messaging: null, hops: r.hops, calls: r.calls, ...(r.sqlSkipped ? { sqlSkipped: r.sqlSkipped } : {}),
       ...(LINES ? { steps: r.steps, sources: r.sources, stepsTruncated: r.stepsTruncated, varsPerLine: VARS_PER_LINE } : {}) };
   }
@@ -986,14 +1086,17 @@ function install() {
       fs.writeFileSync(file + ".tmp", text);
       fs.renameSync(file + ".tmp", file);
       written++;
-    } catch (e) { process.stderr.write(`untangled: couldn't write a recording into ${RUNS}: ${e.message}\n`); }
+      lost = 0;
+    } catch (e) { // a full disk: said once a minute, not for every request
+      lost++;
+      if (Date.now() - lostSaid > 60_000) { lostSaid = Date.now(); process.stderr.write(`untangled: ${lost} recording${lost === 1 ? "" : "s"} lost, ${RUNS} can't be written: ${e.message} (the program goes on as usual)\n`); }
+    }
   }
   function trouble(why) {
     downUntil = Date.now() + 5000;
     if (!warned) { warned = true; process.stderr.write(`untangled: couldn't send a recording to Untangle at ${COLLECTOR} (${why}); until it answers they're written to the recordings folder instead\n`); }
   }
-  function deliver(doc) {
-    const text = JSON.stringify(doc);
+  function deliver(doc, text) {
     if (!ATTACHED) process.stderr.write(`untangled: recorded ${doc.request.method} ${doc.request.path} (${doc.calls.length} calls)\n`);
     if (!COLLECTOR || Date.now() < downUntil) return writeFile(doc, text);
     const id = nextId++;
@@ -1045,21 +1148,22 @@ function install() {
     return out;
   };
   if (!ATTACHED && typeof nodeModule.register === "function") {
-    const { register, registerHooks } = nodeModule, ours = new URL("?hooks", import.meta.url);
-    try { register.call(nodeModule, ours); } catch { /* ES modules then aren't wrapped */ }
-    // The hooks registered last are given the others' result: again after any the program adds, which may be what makes
-    // JavaScript of its files (tsx). A file that's wrapped already is left alone.
-    let n = 0;
-    nodeModule.register = function (...args) {
-      const r = register.apply(this, args);
-      try { register.call(nodeModule, `${ours.href}&n=${++n}`); } catch { /* as before */ }
-      return r;
-    };
-    if (typeof registerHooks === "function") nodeModule.registerHooks = function (...args) {
-      const r = registerHooks.apply(this, args);
-      try { registerHooks.call(nodeModule, { load: (url, context, nextLoad) => wrapped(url, nextLoad(url, context)) }); } catch { /* as before */ }
-      return r;
-    };
+    // Hooks registered last are given the others' result: the recorder's are added again after any the program adds, which
+    // may be what makes JavaScript of its files (tsx). A file that's wrapped already is left alone.
+    const { register, registerHooks } = nodeModule;
+    if (typeof registerHooks === "function") {
+      // In the program's own thread. module.register's thread, even with a hook that does nothing, changes the order in
+      // which Node loads a program's CommonJS files: one with a circular require can then fail to start (Uptime Kuma)
+      const add = () => { try { registerHooks.call(nodeModule, { load: (url, context, nextLoad) => wrapped(url, nextLoad(url, context)) }); } catch { /* ES modules then aren't wrapped */ } };
+      add();
+      nodeModule.registerHooks = function (...args) { const r = registerHooks.apply(this, args); add(); return r; };
+    } else { // Node before 22.15
+      const ours = new URL("?hooks", import.meta.url);
+      let n = 0;
+      const add = () => { try { register.call(nodeModule, n++ ? `${ours.href}&n=${n}` : ours); } catch { /* as above */ } };
+      add();
+      nodeModule.register = function (...args) { const r = register.apply(this, args); add(); return r; };
+    }
     nodeModule.syncBuiltinESMExports();
   }
 

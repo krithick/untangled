@@ -88,7 +88,7 @@ THIS = os.path.realpath(__file__)
 CO_OPTIMIZED = 0x0001  # set on functions, comprehensions and lambdas; not on module or class bodies
 TRACEPARENT = re.compile(r"^[0-9a-f]{2}-([0-9a-f]{32})-([0-9a-f]{16})-[0-9a-f]{2}$")
 # Names whose values must never end up in a recording (diagrams get committed and shared).
-_SECRET_WORDS = re.compile(r"(^|_)(pass|passwd|password|pwd|secret|token|apikey|api_key|key_secret|authorization|auth|cookie|cookies"
+_SECRET_WORDS = re.compile(r"(^|_)(pass|passwd|password|passphrase|passcode|pwd|pw|otp|jwt|cvv|cvc|ssn|iban|credit_card|card_number|cc_number|secret|token|apikey|api_key|key_secret|authorization|auth|cookie|cookies"
                            r"|credential|credentials|private_key|privatekey|session|session_id|sessionid|signature)($|_)")
 
 
@@ -113,6 +113,40 @@ class _Secret:
 
 SECRET = _Secret()
 
+# A value seen under a secret name (a login's "password", a token's argument) is hidden wherever else it turns up, as args,
+# v or key: whole, as soon as it's known (repr_str); in anything of the same request, once that's done (json_text).
+KNOWN = {}  # the last 3,000 of them
+
+
+def noted(value):
+    """What to show for the value of a secret name, which is remembered. Not a plain word: hiding it would take others with it."""
+    if isinstance(value, (bytes, bytearray)) and len(value) <= 4096:
+        try:
+            value = bytes(value).decode()
+        except UnicodeDecodeError:
+            return "<hidden>"
+    if isinstance(value, str) and 6 <= len(value) <= 4096 and (len(value) >= 16 or not value.isalpha()) and not value.startswith(("<hidden>", "http:", "https:")):
+        value = str(value)
+        if value not in KNOWN:
+            if len(KNOWN) >= 3000:
+                KNOWN.pop(next(iter(KNOWN)), None)
+            KNOWN[value] = True
+        req = CURRENT.get()
+        if req is not None and len(req.secrets) < 40:
+            req.secrets.add(value)
+    return "<hidden>"
+
+# A payment card's number, whatever it's called: 15 or 16 digits, perhaps in groups, whose check digit is right.
+_CARD = re.compile(r"(?<![\w.])[3-6]\d{3}([ -]?)(?:\d{4}\1\d{4}\1\d{4}|\d{6}\1\d{5})(?![\w.])")
+
+
+def hide_cards(text):
+    def card(m):
+        digits = [int(c) for c in m.group(0) if c.isdigit()]
+        total = sum(d if i % 2 == 0 else (2 * d - 9 if d > 4 else 2 * d) for i, d in enumerate(reversed(digits)))
+        return "<hidden>" if total % 10 == 0 else m.group(0)
+    return _CARD.sub(card, text)
+
 
 _DICTS = (dict,)
 _SEQS = (list, tuple, set, frozenset, collections.deque)
@@ -127,27 +161,35 @@ def _fingerprint(x, budget=48):
     identity alone; a change to its insides goes unseen."""
     out = []
     stack = [(x, 1)]
-    pop, add = stack.pop, out.append
-    while stack:
-        budget -= 1
-        if budget < 0:
-            break
-        v, level = pop()
+    while stack and budget > 0:
+        v, level = stack.pop()
         t = type(v)
         if t in _IMMUTABLE:
-            add(id(v))
+            out.append(id(v))
+            continue
+        if t is list or t is tuple:
+            out += (id(v), len(v))
+            if level > 3:  # as reprlib with maxlevel 3: what a container 3 down holds still shows
+                continue
+            inside = v[:10]
         elif t is dict or (t not in _SEQS and isinstance(v, _DICTS)):
-            add((id(v), len(v)))
-            if level <= 3:  # as reprlib with maxlevel 3: what a container 3 down holds still shows
-                pairs = list(itertools.islice(v.items(), 10))
-                for k, _ in pairs:
-                    add(id(k))
-                stack.extend((item, level + 1) for _, item in reversed(pairs))  # popped in the order the text shows them
+            out += (id(v), len(v))
+            if level > 3:
+                continue
+            out.extend(map(id, itertools.islice(v, 10)))
+            inside = list(itertools.islice(v.values(), 10))
         elif t in _SEQS or isinstance(v, _SEQS):
-            add((id(v), len(v)))
-            if level <= 3:  # as reprlib with maxlevel 3: what a container 3 down holds still shows
-                stack.extend((item, level + 1) for item in reversed(list(itertools.islice(v, 10))))
+            out += (id(v), len(v))
+            if level > 3:
+                continue
+            inside = list(itertools.islice(v, 10))
         else:
+            look = _LOOK.get(t)
+            if look is None:
+                look = _look_into(t)
+            if look == 0:  # shown as "<Vault>", whatever is in it
+                out.append(id(v))
+                continue
             d = None
             if t.__dictoffset__:  # (checked first: an exception for each object without one would cost more)
                 try:
@@ -157,12 +199,42 @@ def _fingerprint(x, budget=48):
             if type(d) is not dict or len(d) > 40:
                 if level == 1:
                     return None
-                add(id(v))
+                out.append(id(v))
                 continue
-            add((t, id(v), len(d)))
-            if level <= 3:  # as reprlib with maxlevel 3: what a container 3 down holds still shows
-                stack.extend((item, level + 1) for item in reversed(list(itertools.islice(d.values(), 20))))
+            out += (id(t), id(v), len(d))
+            if level > 3:
+                continue
+            inside = list(itertools.islice(d.values(), 20))
+            if look == 1:  # a library's: its own attributes, and how much is in those
+                out.extend([id(i) if type(i) not in _SIZED else (id(i), len(i)) for i in inside])
+                budget -= 4
+                continue
+        # the values themselves in one go, in C; then what can change inside those, in the order the text shows them
+        out.extend(map(id, inside))
+        budget -= len(inside) + 1
+        level += 1
+        stack.extend([(item, level) for item in reversed(inside) if type(item) not in _IMMUTABLE])
     return tuple(out)
+
+
+_LOOK = {}  # type -> how far _fingerprint looks into it
+_SIZED = frozenset((list, dict, set, collections.deque))
+_LIBRARY = re.compile(r"[\\/](site-packages|dist-packages|lib[\\/]python\d[\d.]*|Lib)[\\/]")
+
+
+def _look_into(t):
+    """0: its text doesn't depend on what's in it (object's own repr); 1: a class of a library; 2: one of yours."""
+    look = 2
+    try:
+        if t.__repr__ is object.__repr__:
+            look = 0
+        elif t.__module__ == "builtins" or _LIBRARY.search(getattr(sys.modules.get(t.__module__), "__file__", None) or ""):
+            look = 1
+    except Exception:
+        pass
+    if len(_LOOK) < 20000:
+        _LOOK[t] = look
+    return look
 
 
 _QUICK = {}  # type -> how its standard repr is made ("pydantic", "dataclass"), or False: see _quick_fields
@@ -200,6 +272,30 @@ def _quick_fields(x):
     return None
 
 
+class Brake:
+    """A recorder must not bring the program down. While recording has taken more than SHARE of the last second or so and
+    other requests are being answered, those that start are recorded without their lines (Request.light); one that has
+    cost BUDGET ms keeps its steps, without more variables. UNTANGLE_BUDGET_MS=0: no brake."""
+    SHARE = 0.35
+
+    def __init__(self, budget):
+        self.budget = budget or float("inf")
+        self.at = self.cost = self.last = 0.0
+
+    def spent(self, req, seconds, now):
+        ms = seconds * 1000
+        if req is not None:
+            req.cost += ms
+        if now - self.at > 1:
+            self.last = self.cost / 1000 / (now - self.at) if now - self.at < 2 else 0.0
+            self.at, self.cost = now, 0.0
+        self.cost += ms
+
+    def on(self):
+        age = time.perf_counter() - self.at
+        return self.budget != float("inf") and age < 2 and (self.last > self.SHARE or (self.cost > 150 and self.cost / 1000 / max(age, 0.4) > self.SHARE))
+
+
 _IMMUTABLE = frozenset((str, int, float, bool, bytes, type(None), complex))
 _BY_VALUE = frozenset((str, int, bool, bytes, type(None)))  # equal values have the same text (not float: -0.0 == 0.0)
 
@@ -227,6 +323,8 @@ class SafeRepr(reprlib.Repr):
         return text
 
     def repr_str(self, x, level):
+        if KNOWN and 6 <= len(x) <= 4096 and x in KNOWN:
+            return "'<hidden>'"
         if (":" in x and '"' in x) or "=" in x:
             if len(x) > 60:
                 hit = self._remembered(x, None)
@@ -234,7 +332,8 @@ class SafeRepr(reprlib.Repr):
                     return hit
                 return self._remember(x, None, super().repr_str(hide_in_text(x[:5000]), level))
             x = hide_in_text(x)
-        return super().repr_str(x, level)
+        shown = super().repr_str(x, level)
+        return hide_cards(shown) if len(shown) > 16 else shown
 
     def repr_bytes(self, x, level):
         """bytes holding JSON or a form (a body, a message part) get the same treatment as text."""
@@ -250,6 +349,9 @@ class SafeRepr(reprlib.Repr):
     def repr_instance(self, x, level):
         """Any other object: its repr, with name=value pairs under secret-looking names hidden (dataclasses,
         pydantic and Strawberry types: "User(name='bob', password='<hidden>')"), before it is cut short."""
+        look = _LOOK.get(type(x))
+        if (look if look is not None else _look_into(type(x))) == 0:
+            return "<%s>" % type(x).__name__
         fp = _fingerprint(x)
         if fp is not None:
             fp = (level, fp)  # deeper inside a value, fewer of its own insides are shown
@@ -261,7 +363,7 @@ class SafeRepr(reprlib.Repr):
             name, pairs = quick
             parts, size = [], len(name)
             for k, v in pairs:
-                parts.append("%s=%s" % (k, "'<hidden>'" if SECRET.search(k) else self.repr1(v, level - 1)))
+                parts.append("%s=%s" % (k, "'%s'" % noted(v) if SECRET.search(k) else self.repr1(v, level - 1)))
                 size += len(parts[-1]) + 2
                 if size > self.maxother * 3 and len(parts) < len(pairs):
                     parts.append("...")
@@ -284,15 +386,50 @@ class SafeRepr(reprlib.Repr):
             s = s[:i] + "..." + s[len(s) - j:]
         return s
 
+    # Containers as reprlib shows them, but no further than the text is kept (enough): what comes after is cut anyway, and
+    # a page's data can be a thousand times that
+    enough = 320
+
     def repr_dict(self, obj, level):
         if "REQUEST_METHOD" in obj and "wsgi.version" in obj:
             return "<WSGI request>"
-        shown = {k: ("<hidden>" if isinstance(k, str) and SECRET.search(k) else v) for k, v in list(obj.items())[:self.maxdict + 1]}
-        return super().repr_dict(shown, level)  # one item more than maxdict, so reprlib still adds "..."
+        n = len(obj)
+        if n == 0 or level <= 0:
+            return "{}" if n == 0 else "{...}"
+        keys = list(itertools.islice(obj, self.maxdict + 1))
+        try:
+            keys.sort()
+        except Exception:
+            pass
+        parts, size = [], 0
+        for k in keys[:self.maxdict]:
+            v = obj[k]
+            shown = "'%s'" % noted(v) if isinstance(k, str) and SECRET.search(k) else self.repr1(v, level - 1)
+            parts.append("%s: %s" % (self.repr1(k, level - 1), shown))
+            size += len(parts[-1]) + 2
+            if size > self.enough:
+                break
+        if n > self.maxdict:
+            parts.append("...")
+        return "{%s}" % ", ".join(parts)
+
+    def _repr_iterable(self, x, level, left, right, maxiter, trail=""):
+        n = len(x)
+        if level <= 0 and n:
+            return left + "..." + right
+        parts, size = [], 0
+        for v in itertools.islice(x, maxiter):
+            parts.append(self.repr1(v, level - 1))
+            size += len(parts[-1]) + 2
+            if size > self.enough:
+                break
+        if n > maxiter:
+            parts.append("...")
+        return left + ", ".join(parts) + (trail if n == 1 and trail else "") + right
 
 
 _repr = SafeRepr()
-_repr.maxstring, _repr.maxother, _repr.maxlist, _repr.maxdict, _repr.maxlevel = 40, 40, 4, 4, 2
+_repr.maxstring, _repr.maxother, _repr.maxlist, _repr.maxdict, _repr.maxlevel, _repr.enough = 40, 40, 4, 4, 2, 70
 _var_repr = SafeRepr()  # variables in the debugger: a bit more of each value than in a diagram's arguments
 _var_repr.maxstring, _var_repr.maxother, _var_repr.maxlist, _var_repr.maxdict, _var_repr.maxlevel = 120, 80, 10, 10, 3
 MISSING = object()
@@ -342,6 +479,8 @@ def describe_error(exc_type, exc):
     except Exception:
         message = ""
     message = " ".join(message.split())
+    if len(message) > 5:
+        message = hide_in_text(message[:2000])
     message = message if len(message) <= 80 else message[:77] + "..."
     return "%s: %s" % (exc_type.__name__, message) if message else exc_type.__name__
 
@@ -365,6 +504,7 @@ def _int_env(name, default):
 # called in a loop). Later runs are steps without them: taking them costs about ten times the step, and a permission
 # check looping over grants runs thousands of lines. 0: always.
 VARS_PER_LINE = _int_env("UNTANGLE_VARS_PER_LINE", 50)
+BRAKE = Brake(_int_env("UNTANGLE_BUDGET_MS", 150))
 MAX_FN_LINES = 400  # --lines: of each function that ran, the source kept in the recording (the file may not be where it is viewed)
 
 
@@ -405,6 +545,8 @@ class Request:
         self.c_stream = None              # wsgi under a server in C (uWSGI): what c_stream_frame has seen of the body
         self.job = None                   # a scheduled job's run (APScheduler): {id, trigger, scheduled, result}
         self.scope = self.environ = None  # asgi's scope, wsgi's environ: where a framework leaves the route it matched
+        self.cost, self.light, self.counted = 0.0, False, False  # ms spent recording it; see Brake
+        self.secrets = set()              # values seen under secret names: see noted
         self.route = self.view = None     # that route, when it was seen on the way (see note_route); Django's view: (name, module)
         self.web_request = None           # Django's request object
 
@@ -425,7 +567,7 @@ class Request:
                 self.first_part = time.perf_counter() - self.t0
 
     def fill(self, method, path, traceparent):
-        self.method, self.path = method, path
+        self.method, self.path = method, hide_query(path) if isinstance(path, str) and "?" in path else path
         m = TRACEPARENT.match(str(traceparent or "").strip().lower())
         if m:
             self.trace, self.parent_span = m.group(1), m.group(2)
@@ -498,6 +640,9 @@ class Recorder:
     and their result is whatever the last "return" event said by the time the request ends."""
 
     def __init__(self, root, max_calls, main_file, service, requests=False, on_request=None, lines=False, max_steps=20000):
+        # The recorder's own frames, and what it calls while a function of yours is entered, are on the same stack: without
+        # this, code that recurses to within a few calls of the limit would fail only when it's recorded
+        sys.setrecursionlimit(sys.getrecursionlimit() + 100)
         self.root = os.path.realpath(root)
         self._packages, self._alias = None, {}  # your packages installed into site-packages: see installed_copy
         self._rel = {}  # filename -> its path relative to root, as recordings name it
@@ -525,6 +670,7 @@ class Recorder:
         self.open_messages = set()  # Kafka message recordings still being processed (finished at exit)
         self.stopped = False        # set at exit: threads still running (grpc's, a server's) must stop calling in
         self.detached = False       # untangled attach, then detach: requests still open aren't saved
+        self.active = 0    # requests being recorded
         self._inside = {}  # file name -> is it part of the project?
         self._templates = {}  # a template's file -> is it the project's
         self.entries = None  # --entry: a function's qualified name -> the modules it's wanted in (None: any)
@@ -1053,6 +1199,9 @@ class Recorder:
                 req = self.entry_call(frame, code)
             if req is not None:
                 CURRENT.set(req)
+                req.light = self.lines and self.active >= 2 and BRAKE.on()
+                req.counted = True
+                self.active += 1
                 if req.kind == "asgi":
                     self.watch_task(req)
                     self.watch_asgi(frame, req)
@@ -1076,6 +1225,8 @@ class Recorder:
             if code.co_flags & GEN:
                 self.frames[frame] = OUTSIDE
             return None
+        if req.truncated:  # its calls are full: nothing more to follow
+            return None
         name = code.co_name
         is_main = not self.requests and name == "<module>" and os.path.realpath(code.co_filename) == self.main_file
         parent = self.parent(frame.f_back)
@@ -1093,7 +1244,10 @@ class Recorder:
         if len(req.calls) >= self.max_calls:
             req.truncated = True
             return None
+        t0 = time.perf_counter()
         rec = self.record(frame, parent, is_main, req, from_task)
+        now = time.perf_counter()
+        BRAKE.spent(req, now - t0, now)
         rec["_parent"] = parent if isinstance(parent, dict) else None
         RUNNING.set((req, rec))
         if req.frame is frame:
@@ -1105,7 +1259,7 @@ class Recorder:
         caller = frame.f_back
         locs = frame.f_locals
         arg_names = code.co_varnames[:code.co_argcount + code.co_kwonlyargcount]
-        args = [] if is_main else [(n, "<hidden>" if SECRET.search(n) else short(locs[n])) for n in arg_names if n not in ("self", "cls") and n in locs]
+        args = [] if is_main else [(n, noted(locs[n]) if SECRET.search(n) else short(locs[n])) for n in arg_names if n not in ("self", "cls") and n in locs]
         owner = locs.get("self", locs.get("cls"))
         cls = (owner if isinstance(owner, type) else type(owner)).__name__ if owner is not None else None
         if req.kind == "http.server" and req.method is None and owner is not None and hasattr(owner, "command") and hasattr(owner, "headers"):
@@ -1161,7 +1315,7 @@ class Recorder:
 
         def text(name, value):
             if SECRET.search(name.rpartition(".")[2]):
-                return "<hidden>"
+                return noted(value)
             if memo is None:
                 return var_text(value)
             t = type(value)
@@ -1202,6 +1356,9 @@ class Recorder:
         req = self.current()
         if req is None or req.done or not self.lines:
             return
+        if req.light:
+            frame.f_trace_lines = False
+            return
         if len(req.steps) >= self.max_steps:
             req.steps_truncated = True
             frame.f_trace_lines = False  # full: the rest of this call runs without a stop at every line
@@ -1214,7 +1371,7 @@ class Recorder:
             if hits is None:
                 hits = req.hits[id(code)] = {}
             hits[line] = n = hits.get(line, 0) + 1
-            if n > self.vars_per_line:
+            if n > self.vars_per_line or req.cost > BRAKE.budget:
                 # A loop: this line has run vars_per_line times in this request already (in one call, or in a
                 # function called that often). The step is kept (stepping still goes through every turn) but without
                 # taking the variables again, which costs ten times more than the step. They're taken again at the
@@ -1224,7 +1381,10 @@ class Recorder:
                     s[kind] = value
                 req.steps.append(s)
                 return
+        t0 = time.perf_counter()
         now = self.variables(frame, req.var_memo)  # what the previous line changed (at a return: what the last line did)
+        t1 = time.perf_counter()
+        BRAKE.spent(req, t1 - t0, t1)
         prev = m.get("_vars") or {}
         changed = {k: v for k, v in now.items() if prev.get(k, MISSING) != v}
         changed.update({k: None for k in prev if k not in now})  # deleted (del x)
@@ -1339,6 +1499,8 @@ class Recorder:
         if req.done:
             return
         req.done = True
+        if req.counted:
+            self.active -= 1
         req.streaming = False
         if self.wsgi_writers:
             for k in [k for k, (_, r) in self.wsgi_writers.items() if r is req]:
@@ -1614,7 +1776,13 @@ class Recorder:
         return doc
 
     def to_doc(self, req, command, end=None):
-        end = end or time.perf_counter()
+        inside = CURRENT.set(req)  # the bodies are read now: secrets in them are this request's
+        try:
+            return self._to_doc(req, command, end or time.perf_counter())
+        finally:
+            CURRENT.reset(inside)
+
+    def _to_doc(self, req, command, end):
         for h in req.hops:
             finish_bodies(h)
             finish_ws(h)
@@ -1631,7 +1799,8 @@ class Recorder:
                 "startedAt": req.wall, "duration": req.since(end), "truncated": req.truncated,
                 "messaging": req.messaging, "hops": req.hops, "calls": req.calls,
                 **({"sqlSkipped": req.sql_skipped} if req.sql_skipped else {}),
-                **({"steps": req.steps, "sources": req.sources, "stepsTruncated": req.steps_truncated, "varsPerLine": self.vars_per_line} if self.lines else {})}
+                **({"steps": req.steps, "sources": req.sources, "stepsTruncated": req.steps_truncated, "varsPerLine": self.vars_per_line} if self.lines and not req.light else {"light": True} if req.light else {}),
+                "_secrets": tuple(req.secrets)}  # the last: see json_text
 
 
 # ---- the route a request matched: "/users/{id}" for /users/42, so untangled docs can tell routes from paths ----
@@ -1748,7 +1917,8 @@ def hide_query(path):
     for item in query.split("&"):
         name, eq, value = item.partition("=")
         bare = urllib.parse.unquote_plus(name)
-        parts.append("%s=<hidden>" % name if eq and value and (SECRET.search(bare) or bare.lower() in QUERY_SECRETS) else item)
+        secret = eq and value and (SECRET.search(bare) or bare.lower() in QUERY_SECRETS)
+        parts.append("%s=%s" % (name, noted(urllib.parse.unquote_plus(value))) if secret else item)
     return base + "?" + "&".join(parts)
 
 
@@ -1807,9 +1977,19 @@ def header_pairs(items):
         value = _header_text(value)
         if SECRET.search(name):
             scheme = _AUTH_SCHEME.match(value) if name.lower() in ("authorization", "proxy-authorization") else None
+            if "cookie" in name.lower():
+                for part in re.split(r";\s*", value):
+                    part = part.partition("=")[2]
+                    if len(part) >= 16:
+                        noted(part)
+            else:
+                noted(value[len(scheme.group(1)):].strip() if scheme else value)
             value = (scheme.group(1) + " " if scheme else "") + "<hidden>"
-        elif len(value) > MAX_HEADER_VALUE:
-            value = value[:MAX_HEADER_VALUE - 1] + "…"
+        else:
+            if "=" in value:  # a Referer or Location with a token in its query
+                value = hide_in_text(value)
+            if len(value) > MAX_HEADER_VALUE:
+                value = value[:MAX_HEADER_VALUE - 1] + "…"
         out.append([name, value])
         if len(out) >= MAX_HEADERS:
             break
@@ -1847,7 +2027,7 @@ class BodyTap:
 def hide_secrets(value):
     """A parsed JSON body with the values under secret-looking keys replaced."""
     if isinstance(value, dict):
-        return {k: "<hidden>" if SECRET.search(k) else hide_gql(v) if k == "query" and isinstance(v, str) else hide_secrets(v)
+        return {k: noted(v) if SECRET.search(k) else hide_gql(v) if k == "query" and isinstance(v, str) else hide_secrets(v)
                 for k, v in value.items()}
     if isinstance(value, list):
         return [hide_secrets(v) for v in value]
@@ -1894,7 +2074,7 @@ def _hide_nested(text):
 
 def hide_in_text(text):
     """Text that isn't whole JSON (cut short, XML, plain): "name": value and name=value pairs with secret names hidden."""
-    text = _hide_nested(text) if "{" in text or "[" in text else text
+    text = hide_cards(_hide_nested(text) if "{" in text or "[" in text else text)
     text = _JSON_PAIR.sub(lambda m: '"%s"%s"<hidden>"' % (m.group(1), m.group(2)) if SECRET.search(m.group(1)) else m.group(0), text)
     return _FORM_PAIR.sub(lambda m: "%s=<hidden>" % m.group(1) if SECRET.search(m.group(1)) or m.group(1).lower() in QUERY_SECRETS else m.group(0), text)
 
@@ -1937,10 +2117,10 @@ def body_text(data, content_type=None, encoding=None, more=False):
     shown = None
     if kind == "text/event-stream":
         shown = sse_text(text)
-    if shown is None and not more and ("json" in kind or (not kind and text.lstrip()[:1] in ("{", "["))):
+    if shown is None and not more and ("json" in kind or text.lstrip()[:1] in ("{", "[")):  # whatever it says it is: curl -d calls it a form
         try:
-            shown = json.dumps(hide_secrets(json.loads(text)), ensure_ascii=False)
-        except ValueError:
+            shown = hide_cards(json.dumps(hide_secrets(json.loads(text)), ensure_ascii=False))
+        except (ValueError, RecursionError):
             shown = None
     if shown is None and "x-www-form-urlencoded" in kind:
         shown = hide_query("?" + text)[1:]
@@ -5165,7 +5345,7 @@ def named_args(fn, args, kwargs, skip=0):
         items = list(inspect.signature(fn).bind_partial(*([None] * skip + args), **kwargs).arguments.items())[skip:]
     except Exception:
         items = [("arg%d" % i, a) for i, a in enumerate(args)] + list(kwargs.items())
-    return [[n, "<hidden>" if SECRET.search(str(n)) else var_text(v)] for n, v in items]
+    return [[n, noted(v) if SECRET.search(str(n)) else var_text(v)] for n, v in items]
 
 
 ARQ_SEND = contextvars.ContextVar("untangle_arq_send", default=None)  # traceparent of the arq job being queued
@@ -6685,6 +6865,18 @@ def install_grpc_hooks(rec):
 
 
 def json_text(doc):
+    if "_secrets" in doc:
+        doc = dict(doc)  # it may be written again
+        secrets = doc.pop("_secrets")
+        if not secrets:
+            return json_text(doc)
+        sources = doc.pop("sources", None)  # your code stays as it's in the file
+        text = json_text(doc)
+        for value in sorted(secrets, key=len, reverse=True):
+            shown = json.dumps(value, ensure_ascii=False)[1:-1]
+            if shown in text:
+                text = text.replace(shown, "<hidden>")
+        return text if sources is None else '%s,"sources":%s}' % (text[:-1], json_text(sources))
     # json.dumps without indent runs in C; json.dump with indent=1 was the pure-Python encoder, which took longer
     # than the request it recorded (0.6 s for a thousand calls)
     return json.dumps(doc, ensure_ascii=False, separators=(",", ":"))
@@ -6787,8 +6979,16 @@ def deliver(path, text):
         return
     try:
         write_text(path, text)
-    except OSError as e:
-        sys.stderr.write("untangled: couldn't write %s: %s\n" % (path, e))
+        LOST[0] = 0
+    except OSError as e:  # a full disk: said once a minute, not for every request
+        LOST[0] += 1
+        if time.monotonic() - LOST[1] > 60:
+            LOST[1] = time.monotonic()
+            sys.stderr.write("untangled: %d recording%s lost, %s can't be written: %s (the program goes on as usual)\n" % (
+                LOST[0], "" if LOST[0] == 1 else "s", os.path.dirname(path), e.strerror or e))
+
+
+LOST = [0, -1e9]  # recordings in a row that couldn't be kept, and when that was last said
 
 
 class Writer:
@@ -6810,7 +7010,10 @@ class Writer:
         self.writing = False
 
     def put(self, path, doc):
+        t0 = time.perf_counter()
         text = json_text(doc)
+        now = time.perf_counter()
+        BRAKE.spent(None, now - t0, now)
         mp = sys.modules.get("multiprocessing")
         try:
             child = mp is not None and mp.parent_process() is not None
@@ -7110,9 +7313,9 @@ def attach_command(argv):
     p.add_argument("--host-root", help="where the root is on the host (attaching inside a container)")
     p.add_argument("--children", action="store_true", help="also the program's child processes running Python (gunicorn, Celery workers)")
     p.add_argument("--lines", action="store_true")
-    p.add_argument("--max-steps", type=int, default=20000)
+    p.add_argument("--max-steps", type=int, default=_int_env("UNTANGLE_MAX_STEPS", 20000))
     p.add_argument("--vars-per-line", type=int)
-    p.add_argument("--max-calls", type=int, default=3000)
+    p.add_argument("--max-calls", type=int, default=_int_env("UNTANGLE_MAX_CALLS", 3000))
     p.add_argument("--wait", type=float, default=20, help="how long to wait for the program to confirm")
     opts = p.parse_args(argv[1:])
     if not hasattr(sys, "remote_exec"):
@@ -7364,9 +7567,9 @@ def main(argv):
     p.add_argument("--service", help="this program's name in joined diagrams (default: the folder's name)")
     p.add_argument("--root", default=os.getcwd(), help="only record code inside this folder (default: current folder)")
     p.add_argument("--host-root", help="where --root is on the host, written into recordings (in a container: its bind mount)")
-    p.add_argument("--max-calls", type=int, default=3000, help="stop recording after this many calls (per request with --requests)")
+    p.add_argument("--max-calls", type=int, default=_int_env("UNTANGLE_MAX_CALLS", 3000), help="stop recording after this many calls (per request with --requests)")
     p.add_argument("--lines", action="store_true", help="also record every line your functions run, with their local variables (for the debugger)")
-    p.add_argument("--max-steps", type=int, default=20000, help="with --lines: stop recording lines after this many (per request with --requests)")
+    p.add_argument("--max-steps", type=int, default=_int_env("UNTANGLE_MAX_STEPS", 20000), help="with --lines: stop recording lines after this many (per request with --requests)")
     p.add_argument("--vars-per-line", type=int, help="with --lines: take a line's variables at most this many times a request; "
                                                       "a loop's later turns are steps without them (default 50, or UNTANGLE_VARS_PER_LINE; 0: always)")
     p.add_argument("--entry", action="append", default=[], metavar="MODULE:FUNCTION",

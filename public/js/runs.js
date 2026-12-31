@@ -25,7 +25,7 @@ const size = (b) => (b >= 1024 * 1024 ? `${(b / 1024 / 1024).toFixed(b >= 100 * 
 function storeText(st) {
   if (!st) return "";
   const { keep, days, maxMB } = st.limits;
-  return `${plural(st.count, "recording")} · ${size(st.bytes)} · kept in ${st.dir}, the newest ${keep.toLocaleString()}` +
+  return `${st.full ? "The disk is full: new recordings aren't being kept. · " : ""}${plural(st.count, "recording")} · ${size(st.onDisk ?? st.bytes)} on disk · kept in ${st.dir}, the newest ${keep.toLocaleString()}` +
     `${days ? ` for ${plural(days, "day")}` : ""}, up to ${maxMB.toLocaleString()} MB${st.pinned ? ` (and ${plural(st.pinned, "pinned request")})` : ""}` +
     `${st.folded ? ` · ${st.folded.toLocaleString()} repeated ${st.folded === 1 ? "request" : "requests"} folded` : ""}`;
 }

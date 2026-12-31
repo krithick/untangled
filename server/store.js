@@ -53,6 +53,10 @@ export const shortPath = (p) => { const h = os.homedir(); return h && (p === h |
 
 const isRecording = (d) => d && typeof d === "object" && d.format === "untangle-code-trace" && typeof d.trace === "string" && d.trace;
 
+/** Is this SQLite saying that the file isn't a (whole) database any more? */
+const damaged = (e) => e && e.code === "ERR_SQLITE_ERROR" && [11, 26].includes(e.errcode & 0xff);
+export const diskFull = (e) => !!e && ((e.code === "ERR_SQLITE_ERROR" && (e.errcode & 0xff) === 13) || e.code === "ENOSPC");
+
 export class RecordingStore {
   /** dir: the project's store folder (storeDir). limits: { keep, days, maxMB } (DEFAULT_LIMITS). */
   constructor(dir, limits = {}) {
@@ -61,10 +65,29 @@ export class RecordingStore {
     fs.mkdirSync(this.inbox, { recursive: true });
     try { fs.chmodSync(this.inbox, 0o777); } catch { /* a program running as another user then can't write: it says so */ }
     this.limits = { ...DEFAULT_LIMITS, ...Object.fromEntries(Object.entries(limits).filter(([, v]) => Number.isFinite(v) && v >= 0)) };
-    this.db = new DatabaseSync(path.join(dir, "recordings.db"));
+    try { this.open(); } catch (e) {
+      if (!damaged(e)) throw e;
+      this.setAside();
+      this.open();
+    }
+  }
+
+  /** The database can't be read: it's kept beside the new one, for whoever wants to try and save it. */
+  setAside() {
+    try { this.db.close(); } catch { /* it never opened */ }
+    const file = path.join(this.dir, "recordings.db"), to = `${file}.damaged-${new Date().toISOString().replace(/\D/g, "").slice(0, 14)}`;
+    for (const end of ["", "-wal", "-shm"]) try { fs.renameSync(file + end, to + end); } catch { /* there's none */ }
+    this.repaired = to;
+    process.stderr.write(`untangled: the store of recordings was damaged and couldn't be read. It's now ${shortPath(to)}; a new, empty one was started.\n`);
+  }
+
+  open() {
+    this.db = new DatabaseSync(path.join(this.dir, "recordings.db"));
     this.db.exec(`
       PRAGMA auto_vacuum = INCREMENTAL;
       PRAGMA journal_mode = WAL;
+      PRAGMA wal_autocheckpoint = 256;
+      PRAGMA journal_size_limit = 1048576;
       PRAGMA busy_timeout = 5000;
       CREATE TABLE IF NOT EXISTS recordings (
         id        INTEGER PRIMARY KEY,
@@ -195,7 +218,16 @@ export class RecordingStore {
 
   /** Adds one recording: its JSON text, gzipped JSON (a Buffer starting with the gzip magic bytes), or the object.
       Returns { added: true }, { added: false } (already there), or throws when it isn't a recording. */
-  add(input, { now = Date.now() } = {}) {
+  add(input, options) {
+    try { const r = this.insert(input, options); this.full = null; return r; } catch (e) {
+      if (diskFull(e)) { this.full = Date.now(); throw Object.assign(new Error("The disk is full: the recording couldn't be kept."), { status: 507 }); }
+      if (!damaged(e)) throw e;
+      this.setAside(); // it went bad while in use
+      this.open();
+      return this.insert(input, options);
+    }
+  }
+  insert(input, { now = Date.now() } = {}) {
     let doc, gz;
     if (Buffer.isBuffer(input) && input[0] === 0x1f && input[1] === 0x8b) { gz = input; doc = JSON.parse(zlib.gunzipSync(input, { maxOutputLength: 512 * 1024 * 1024 }).toString("utf8")); }
     else if (Buffer.isBuffer(input) || typeof input === "string") { const text = String(input); doc = JSON.parse(text); gz = zlib.gzipSync(text, { level: 6 }); }
@@ -262,7 +294,8 @@ export class RecordingStore {
 
   /** One recording as it was recorded. */
   doc(id) {
-    const r = this.q.doc.get(id);
+    let r;
+    try { r = this.q.doc.get(id); } catch (e) { if (!damaged(e)) throw e; this.unreadable = (this.unreadable || 0) + 1; return null; } // that one is lost, the others aren't
     return r ? JSON.parse(zlib.gunzipSync(r.doc, { maxOutputLength: 512 * 1024 * 1024 }).toString("utf8")) : null;
   }
 
@@ -303,7 +336,9 @@ export class RecordingStore {
     let oldest = null;
     for (const r of this.rows.values()) if (oldest === null || r.addedAt < oldest) oldest = r.addedAt;
     const folded = [...this.folds.values()].reduce((t, f) => t + f.count, 0);
-    return { count: this.rows.size, bytes: this.bytes, oldest, pinned: this.pins.size, folded, limits: this.limits, dir: shortPath(this.dir) };
+    let onDisk = 0; // the files themselves: what's kept, room to reuse, and what SQLite hasn't moved into place yet
+    for (const end of ["", "-wal"]) try { onDisk += fs.statSync(path.join(this.dir, `recordings.db${end}`)).size; } catch { /* none */ }
+    return { count: this.rows.size, bytes: this.bytes, onDisk, ...(this.full ? { full: true } : {}), oldest, pinned: this.pins.size, folded, limits: this.limits, dir: shortPath(this.dir) };
   }
 
   /** Adds the recordings in a folder: the inbox (each file removed once it's in; one changed in the last second

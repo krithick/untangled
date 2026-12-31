@@ -497,3 +497,35 @@ test("a program whose files are compiled as they're required (ts-node) starts as
   assert.deepEqual([own.text, own.calls], ["8", [["handle", "own.mts", 8], ["double", "own.mts", 5]]]);
   assert.equal(own.sources["own.mts"][5], "function double(item: Item): number {");
 });
+
+test("a value seen under a secret name is hidden wherever else it turns up; a program with a circular require starts as it does without the recorder", { timeout: 60000 }, async () => {
+  const dir = tmp("node-secrets"), runs = tmp("node-secrets-runs"), file = (f, t) => fs.writeFileSync(path.join(dir, f), t);
+  file("package.json", "{}");
+  // each needs the other, one of them at its end: it works, because of the order Node loads them in
+  file("list.js", `class List { static all = {}; constructor() { List.all.group = new Group(); } static get() { return List.one || (List.one = new List()); } }\nmodule.exports = { List };\nconst { Group } = require("./group");\n`);
+  file("group.js", `const { List } = require("./list");\nclass Group { name() { return typeof List; } }\nmodule.exports = { Group };\n`);
+  file("app.js", `const http = require("node:http"), { List } = require("./list"); List.get();
+function check(...args) { return args.length; }
+const wrap = (k, v) => ({ k, v });
+http.createServer(async (req, res) => {
+  let body = ""; for await (const c of req) body += c;
+  const { password, card } = JSON.parse(body);
+  check(1, password); wrap("secret", password);
+  let error; try { throw new Error("no such login: " + password); } catch (e) { error = e; }
+  res.setHeader("content-type", "application/json"); res.end(JSON.stringify({ token: "made-4f9a77c1", kind: "secretive" }));
+}).listen(0, "127.0.0.1", function () { console.log("PORT " + this.address().port); });\n`);
+  const p = spawn(process.execPath, ["app.js"], { cwd: dir, env: { ...process.env, NODE_OPTIONS: withNodeRecorder(), UNTANGLE_ROOT: dir, UNTANGLE_RUNS: runs, UNTANGLE_LINES: "1", UNTANGLE_COLLECTOR: "" } });
+  let out = ""; p.stdout.on("data", (d) => { out += d; }); p.stderr.on("data", (d) => { out += d; });
+  try {
+    let port; for (let i = 0; i < 100 && !(port = /PORT (\d+)/.exec(out)) && p.exitCode === null; i++) await new Promise((r) => setTimeout(r, 50));
+    assert.ok(port, out);
+    await (await fetch(`http://127.0.0.1:${port[1]}/login?api_key=QKEY-abc-123`, { method: "POST", headers: { authorization: "Bearer HDR-tok-4567", cookie: "sid=COOKIE0123456789ab" }, body: JSON.stringify({ password: "pass-ZQ12345", card: "4111 1111 1111 1111" }) })).text();
+    let text; for (let i = 0; i < 60 && !text; i++) { const f = fs.readdirSync(runs).find((x) => x.endsWith(".json")); if (f) text = fs.readFileSync(path.join(runs, f), "utf8"); else await new Promise((r) => setTimeout(r, 50)); }
+    for (const secret of ["QKEY-abc", "HDR-tok", "COOKIE0123", "pass-ZQ12345", "4111 1111"]) assert.ok(!text.includes(secret), secret);
+    const doc = JSON.parse(text), { sources, ...rest } = doc;
+    assert.ok(!JSON.stringify(rest.request).includes("made-4f9a77c1"), "what it answers under a secret name too");
+    assert.deepEqual(doc.calls.find((c) => c.name === "check").args, [["args", "[ 1, '<hidden>' ]"]]);
+    assert.match(JSON.stringify(doc.steps), /no such login: <hidden>/);
+    assert.ok(doc.request.responseBody.includes("secretive"), "a word that only resembles one stays");
+  } finally { p.kill("SIGKILL"); }
+});

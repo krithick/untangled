@@ -29,7 +29,7 @@ export const looksNode = (tokens) => !!tokens && !!tokens.length && NODE_PROGRAM
 export const withNodeRecorder = (existing, loader = NODE_LOADER) => `${existing ? existing + " " : ""}--require "${loader.replace(/\\/g, "/")}"`; // in quotes a backslash would escape
 export const CONFIG = "untangled.json";
 const SKIP = new Set(["node_modules", "venv", "env", "__pycache__", "site-packages", "dist", "build", "docs", "doc", "tests", "test",
-  "untangled-runs", "migrations", "static", "templates", "scripts", "notebooks"]);
+  "untangled-runs", "migrations", "static", "templates", "scripts", "notebooks", "install"]);
 // Files that usually start a service, best first. Other files only count if they clearly start a server.
 const PREFERRED = ["main.py", "app.py", "server.py", "service.py", "api.py", "worker.py", "consumer.py", "run.py", "wsgi.py", "asgi.py"];
 const MAIN = /if\s+__name__\s*==\s*['"]__main__['"]\s*:/;
@@ -167,7 +167,7 @@ function detectIn(dir, port, root = dir) {
     if (make && /\bFlask\(/.test(text)) return [{ run: `flask --app ${mod}:${make} run --port ${port()}`, why: `Flask app made by ${make}() in ${where}`, ...at }];
     if (make && /\b(FastAPI|Starlette)\(/.test(text)) return [{ run: `uvicorn ${mod}:${make} --factory --port ${port()}`, why: `app made by ${make}() in ${where}`, ...at }];
   }
-  return detectNode(dir);
+  return detectNode(dir, root);
 }
 const moduleOf = (home, file) => path.relative(home, file).split(path.sep).join(".").replace(/\.py$/, "").replace(/\.__init__$/, "");
 
@@ -202,14 +202,17 @@ function detectCelery(root) {
    webpack, Create React App, Angular, Parcel) isn't one: recording it would mostly record files being served. */
 const FRONTEND_DEV = /\b(vite|react-scripts|webpack(-dev-server)?|ng serve|parcel|astro dev|nuxt dev|svelte-kit dev)\b/;
 const NODE_SERVES = /\b(createServer|\.listen\s*\(|fastify\s*\(|new Koa\b|NestFactory\.create)/;
-function detectNode(dir) {
+function detectNode(dir, root = dir) {
   let pkg = null;
   try { pkg = JSON.parse(readSmall(path.join(dir, "package.json")) || "null"); } catch { /* not JSON */ }
   const start = pkg && pkg.scripts && typeof pkg.scripts.start === "string" ? pkg.scripts.start : null;
   if (start && !FRONTEND_DEV.test(start)) return [{ run: "npm start", why: "package.json start script" }];
   if (start) return [];
   for (const f of ["server.js", "server.mjs", "app.js", "app.mjs", "index.js", "index.mjs", "main.js", "main.mjs"]) {
-    if (fs.existsSync(path.join(dir, f)) && NODE_SERVES.test(readSmall(path.join(dir, f)))) return [{ run: `node ${f}`, why: `${f} starts a server` }];
+    if (fs.existsSync(path.join(dir, f)) && NODE_SERVES.test(readSmall(path.join(dir, f)))) {
+      const whole = !pkg && dir !== root && fs.existsSync(path.join(root, "package.json")); // a part of the project above, run from there
+      return [{ run: `node ${whole ? path.relative(root, path.join(dir, f)).split(path.sep).join("/") : f}`, why: `${f} starts a server`, ...(whole ? { dir: root } : {}) }];
+    }
   }
   return [];
 }

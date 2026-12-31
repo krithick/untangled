@@ -9,6 +9,7 @@ import { spawn, spawnSync } from "node:child_process";
 import { splitCommand, recorderArgs, detectServices, readConfig, winQuote, describeService, asInFile } from "../server/up.js";
 import { createLocalApp, createIngestApp } from "../server/local.js";
 import { RecordingStore, storeDir } from "../server/store.js";
+import { runsThisCode } from "../server/compose.js";
 
 const root = path.join(import.meta.dirname, "..");
 const win = process.platform === "win32", PY3 = win ? "python" : "python3";
@@ -514,4 +515,36 @@ test("untangled up: options before the folder, what a stopped service says, and 
   await new Promise((r) => up.once("exit", r));
   assert.equal(await answers(), null, "npm, its shell and the server have all stopped");
   assert.ok(Date.now() - t < 9000, "without waiting to be killed");
+});
+
+test("a compose file that only runs the published image doesn't stand for the code in the folder; a server in a part of a Node project is run from its top", () => {
+  const dir = tmp("published");
+  write(dir, { "package.json": JSON.stringify({ scripts: { build: "x" } }), "server/server.js": "require('http').createServer(() => {}).listen(1)\n", "data/app.db": "", "api/main.py": "", "install/package.json": JSON.stringify({ scripts: { start: "node setup.js" } }) });
+  assert.deepEqual(detectServices(dir).map((s) => [s.dir, s.run]), [[".", "node server/server.js"]], "nor is install/ a service");
+  const bind = (source) => ({ image: "x/app:2", volumes: [{ type: "bind", source: path.join(dir, source), target: "/data" }] });
+  assert.equal(runsThisCode({ services: { app: bind("data"), db: { image: "postgres" } } }, dir), false, "a folder of data isn't code");
+  assert.equal(runsThisCode({ services: { app: bind("api") } }, dir), true);
+  assert.equal(runsThisCode({ services: { app: { build: { context: path.join(dir, "api") } } } }, dir), true);
+});
+
+test("a damaged store is set aside, and a full disk is said, not hidden", () => {
+  const dir = path.join(tmp("damaged"), "s"), rec = (i) => ({ format: "untangle-code-trace", version: 2, service: "a", trace: String(i).padStart(32, "0"), span: String(i).padStart(16, "0"), request: { method: "GET", path: `/${i}`, status: 200 }, startedAt: Date.now(), duration: 1, hops: [], calls: [{ id: 1, name: "f", qualname: "f", file: "a.py", line: 1, args: [["x", "y".repeat(3000) + i]], start: 0, end: 1 }] });
+  let store = new RecordingStore(dir);
+  for (let i = 1; i <= 60; i++) store.add(rec(i));
+  store.close();
+  const file = path.join(dir, "recordings.db");
+  assert.ok(!fs.existsSync(`${file}-wal`), "closed: nothing left beside it");
+  assert.ok(fs.statSync(file).size < 400_000);
+  fs.truncateSync(file, Math.floor(fs.statSync(file).size / 2));
+  const said = [], write_ = process.stderr.write;
+  process.stderr.write = (t) => { said.push(t); return true; };
+  try { store = new RecordingStore(dir); } finally { process.stderr.write = write_; }
+  assert.match(said.join(""), /damaged[\s\S]*a new, empty one was started/);
+  assert.equal(fs.readdirSync(dir).filter((f) => f.includes("damaged-")).length, 1, "kept, for whoever wants to try and save it");
+  assert.equal(store.add(rec(99)).added, true);
+  assert.deepEqual([store.stats().count, store.stats().onDisk > 0, store.stats().full], [1, true, undefined]);
+  store.q.insert = { run() { throw Object.assign(new Error("database or disk is full"), { code: "ERR_SQLITE_ERROR", errcode: 13 }); } };
+  assert.throws(() => store.add(rec(100)), (e) => e.status === 507 && /disk is full/.test(e.message));
+  assert.equal(store.stats().full, true);
+  store.close();
 });

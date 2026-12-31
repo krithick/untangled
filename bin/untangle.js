@@ -454,7 +454,7 @@ routes that weren't recorded this time are kept.
   let root;
   try { root = realpath(path.resolve(rest[0] || ".")); } catch { console.error(`${rest[0]} doesn't exist.`); process.exit(1); }
   const { writeDocs, fromStore, fromFolder } = await import("../server/docs.js");
-  let traces;
+  let traces, lostOnes = () => 0;
   if (runs) {
     if (!fs.existsSync(runs)) { console.error(`${runs} doesn't exist.`); process.exit(1); }
     traces = fromFolder(path.resolve(runs));
@@ -464,11 +464,13 @@ routes that weren't recorded this time are kept.
     store.importFolder(store.inbox, { remove: true, now: Date.now() + 2000 });
     store.importFolder(path.join(root, "untangled-runs")); // from before the store
     traces = fromStore(store);
+    lostOnes = () => store.unreadable || 0;
   }
   const outDir = path.resolve(root, out), rel = (f) => (path.relative(process.cwd(), f) || ".").split(path.sep).join("/");
   const { results, removed, index, total } = writeDocs({ root, out: outDir, traces, values, clean, only: only ? only.split(",").map((x) => x.trim()) : null });
   if (asJson) { console.log(JSON.stringify({ index: index && rel(index), diagrams: results.map((r) => ({ ...r, file: rel(path.join(outDir, r.file)) })), removed: removed.map((f) => rel(path.join(outDir, f))) }, null, 2)); process.exit(results.length ? 0 : 1); }
   if (!results.length) { console.error(`No routes recorded in ${root} yet. Start your app with "untangled up", call it, then run this again.`); process.exit(1); }
+  if (lostOnes()) console.error(`${lostOnes()} recording${lostOnes() === 1 ? "" : "s"} in the store couldn't be read (the file is damaged) and ${lostOnes() === 1 ? "is" : "are"} left out.`);
   const n = (state) => results.filter((r) => r.state === state).length, s = (k, word) => `${k} ${word}${k === 1 ? "" : "s"}`;
   for (const r of results) if (r.state !== "unchanged") console.log(`  ${r.state.padEnd(8)} ${rel(path.join(outDir, r.file))}   ${r.title}`);
   for (const f of removed) console.log(`  removed  ${rel(path.join(outDir, f))}`);
@@ -520,6 +522,7 @@ To record or skip particular services: { "compose": { "record": ["name"], "skip"
   --no-lines              record calls only, not every line and its variables (faster, smaller recordings)
   --vars-per-line 50      take a line's variables this many times per request; later turns of a loop are steps
                           without them, which keeps loops cheap (0: every turn, much slower in loop-heavy code)
+  --max-calls 3000        how many of its calls a request's recording holds, and --max-steps 20000, how many lines
   --dry-run               show what would be started (with Compose: the override file too), and stop`);
     process.exit(0);
   }
@@ -535,6 +538,12 @@ To record or skip particular services: { "compose": { "record": ["name"], "skip"
   if (varsPerLine != null) {
     if (!/^\d+$/.test(varsPerLine)) { console.error("--vars-per-line takes a number (0: every turn of a loop)."); process.exit(1); }
     process.env.UNTANGLE_VARS_PER_LINE = varsPerLine; // the services inherit it; with Compose it goes into their containers
+  }
+  for (const what of ["calls", "steps"]) {
+    const n = take(`--max-${what}`);
+    if (n == null) continue;
+    if (!/^[1-9]\d*$/.test(n)) { console.error(`--max-${what} takes a number.`); process.exit(1); }
+    process.env[`UNTANGLE_MAX_${what.toUpperCase()}`] = n;
   }
   let cfg;
   try { cfg = readConfig(root); } catch (e) { console.error(e.message); process.exit(1); }
@@ -685,6 +694,7 @@ function keptLine(store, root) {
   const { count, dir } = store.stats();
   console.log(`${count} recording${count === 1 ? "" : "s"} kept in ${dir}. Browse them again any time with: untangled ${path.relative(process.cwd(), root) || "."}  (then "Recorded requests")`);
   if (count) console.log(`For a diagram of each route, to commit with your code: untangled docs${path.relative(process.cwd(), root) ? ` ${path.relative(process.cwd(), root)}` : ""}`);
+  store.close(); // SQLite then folds its side file into the database
 }
 
 /** `untangled up` for a Docker Compose project: the Python services run in their containers, recorded (server/compose.js). */
@@ -696,6 +706,10 @@ async function upCompose({ root, cfg, files, set, names, dryRun, open, port, com
     if (auto && /isn't installed/.test(e.message)) { console.log(`Found ${files[0]}, but Docker isn't installed: starting the services here instead.\n`); return; }
     fail(e.message);
   }
+  // Not asked for by name, and the code here can be started without Docker: that, when Compose wouldn't run it
+  const local = auto ? (await import("../server/up.js")).detectServices(root) : [];
+  const instead = (why) => console.log(`Found ${files[0]}, but ${why}: starting the code in this folder instead (--compose uses the compose file).\n`);
+  if (local.length && !compose.runsThisCode(config, root)) return instead("its services don't run the code in this folder");
   const all = Object.keys(config.services || {});
   const unknown = (names || []).filter((n) => !all.includes(n));
   if (unknown.length) fail(`No service named ${unknown.join(", ")} in ${files.join(", ")}. The services are: ${all.join(", ")}.`);
@@ -715,6 +729,7 @@ async function upCompose({ root, cfg, files, set, names, dryRun, open, port, com
   const { RecordingStore, storeDir } = await import("../server/store.js");
   const linux = process.platform === "linux";
   const planWith = (runs, collector) => compose.planCompose(config, { runs, images, record: set.record || [], skip: set.skip || [], only: names, lines, collector, hostGateway: linux });
+  if (local.length && !planWith("", null).services.some((s) => s.recorded)) return instead("none of its services can be recorded");
   let plan, store = null, token = null, running = null, url = null;
   const { createLocalApp, createIngestApp } = await import("../server/local.js");
   if (dryRun) plan = planWith(path.join(storeDir(root), "inbox"), { url: `http://host.docker.internal:${port}/api/ingest`, token: "(a new one each time)" });
@@ -739,7 +754,7 @@ async function upCompose({ root, cfg, files, set, names, dryRun, open, port, com
     for (const n of s.notes) console.log(`  ${"".padEnd(16)} note: ${n}`);
   }
   if (auto) console.log(`(To start the services without Docker instead: untangled up --local)`);
-  if (!plan.services.some((s) => s.recorded)) console.log(`No service looks like Python. To record one anyway, list it in ${path.join(root, "untangled.json")}: { "compose": { "record": ["name"] } }`);
+  if (!plan.services.some((s) => s.recorded)) console.log(`None of them looks like Python or Node. To record one anyway, list it in ${path.join(root, "untangled.json")}: { "compose": { "record": ["name"] } }`);
   const overrideFile = path.join(storeDir(root), "compose.untangled.yml");
   if (dryRun) {
     console.log(`\nThe override Untangle adds (${path.relative(process.cwd(), overrideFile)}):\n${JSON.stringify(plan.override, null, 2)}`);

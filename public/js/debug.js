@@ -56,6 +56,8 @@ function open(rec, at) {
   const notes = [];
   if (!n) notes.push("This recording ran none of your code.");
   else if (rec.m.callsOnly) notes.push("This recording has calls only, so it steps from call to call. Record with lines (untangled debug, or untangled up) to stop at every line with its variables.");
+  if (rec.doc.truncated) notes.push(`Only this request's first ${(rec.doc.calls || []).length.toLocaleString()} calls were recorded (untangled up --max-calls 10000 for more).`);
+  if (rec.doc.light) notes.push("Recorded without its lines: recording was slowing the app down just then.");
   if (rec.doc.stepsTruncated) notes.push("Recording stopped early (too many steps; see --max-steps).");
   msg(notes.join(" "));
   drawCalls();

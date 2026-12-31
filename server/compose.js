@@ -29,6 +29,16 @@ const PY = /^(?:.*\/)?python(?:\d+(?:\.\d+)*)?$/;
 /* The compose file: in the folder itself, else in a folder up to two levels down (deploy/compose/docker-compose.yml,
    docker/compose.yaml...), the shallowest first. Returns it relative to root, or null. */
 const NOT_HERE = new Set(["node_modules", "venv", "env", "site-packages", "dist", "build", "untangled-runs", "tests", "test", "examples"]);
+/** Does any of its services run the code in this folder (built from it, or with a folder of code mounted)? A project's own
+    compose file often runs the published image, for whoever only wants to use it. */
+export function runsThisCode(config, root) {
+  const within = (p) => { const r = path.relative(root, p); return !r.startsWith("..") && !path.isAbsolute(r); };
+  const code = (dir) => { try { return fs.readdirSync(dir).some((f) => /\.(py|js|mjs|cjs|ts)$|^package\.json$/.test(f)); } catch { return false; } };
+  return Object.values(config.services || {}).some((s) => {
+    const context = s.build && (typeof s.build === "string" ? s.build : s.build.context);
+    return (context && within(path.resolve(root, context))) || (s.volumes || []).some((v) => v.type === "bind" && v.source && within(v.source) && code(v.source));
+  });
+}
 export function findComposeFile(root) {
   let level = [""];
   for (let depth = 0; depth <= 2 && level.length; depth++) {
@@ -86,7 +96,7 @@ const asList = (v) => (v == null ? null : Array.isArray(v) ? v.map(String) : spl
 /** Is this command a Python program? Its first word: python, a .py file, or a known Python server or worker. */
 /** The recorder's settings from Untangle's own environment (UNTANGLE_VARS_PER_LINE=200 untangled up, or --vars-per-line),
     passed on into each recorded container, which doesn't otherwise see them. */
-const RECORDER_ENV = ["UNTANGLE_VARS_PER_LINE", "UNTANGLE_BODIES", "UNTANGLE_HEADERS", "UNTANGLE_RECORD_HEALTH"];
+const RECORDER_ENV = ["UNTANGLE_VARS_PER_LINE", "UNTANGLE_MAX_CALLS", "UNTANGLE_MAX_STEPS", "UNTANGLE_BUDGET_MS", "UNTANGLE_BODIES", "UNTANGLE_HEADERS", "UNTANGLE_RECORD_HEALTH"];
 function recorderEnv() {
   return Object.fromEntries(RECORDER_ENV.filter((k) => process.env[k] != null && process.env[k] !== "").map((k) => [k, process.env[k]]));
 }

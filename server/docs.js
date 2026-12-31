@@ -346,7 +346,7 @@ export function writeDocs({ root, out, traces, values = false, clean = false, on
       const service = d.service || "service", route = routeOf(d);
       if (d.request && d.request.route) named.add(service);
       if (!route || (only && !only.includes(service))) continue;
-      const key = keyOf(service, route), n = seen.get(key) || 0;
+      const key = keyOf(service, route) + (route.unknown ? " ?" : ""), n = seen.get(key) || 0; // turned away before its route was known: that says nothing of the route itself
       if (n >= CANDIDATES) continue;
       seen.set(key, n + 1);
       const own = subtree(d, bySpan), score = rank(own), had = best.get(key);
@@ -357,7 +357,12 @@ export function writeDocs({ root, out, traces, values = false, clean = false, on
   }
   // Turned away before the framework had matched a route (a middleware's 401): that's of no route, and the one it was
   // meant for has its own diagram, from when it was let in
-  for (const [key, b] of best) if (b.route.unknown && named.has(b.service)) best.delete(key);
+  for (const [key, b] of [...best]) {
+    if (!b.route.unknown) continue;
+    best.delete(key);
+    const plain = key.slice(0, -2), had = best.get(plain); // a server that names no routes: one like any other
+    if (!named.has(b.service) && (!had || higher(b.score, had.score))) { best.set(plain, b); later.set(plain, new Set([...(later.get(plain) || []), ...(later.get(key) || [])])); }
+  }
   const before = madeBefore(out), byKey = new Map([...before].map(([f, v]) => [keyOf(v.info.service, v.info), f])), taken = new Set([...before.keys()].map((f) => f.toLowerCase()));
   const results = [], all = new Map([...before].map(([f, v]) => [f, v.info]));
   for (const [key, { service, route, docs, bySpan, score }] of [...best].sort((a, b) => (a[0] < b[0] ? -1 : 1))) {

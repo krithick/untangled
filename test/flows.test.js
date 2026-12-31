@@ -244,6 +244,42 @@ test("Django: a query a template makes is on its line there (N+1), and a view th
   assert.match(index, /GET \/shelf\/\]\(.*\| \[`Shelf`\]\(.*django_site\.py\)/);
 });
 
+test("Python: a value seen under a secret name is hidden wherever else it turns up, whatever the body calls itself; code that recurses to the limit still can", { skip: !has("flask") && "flask isn't installed", timeout: 60000 }, async () => {
+  const dir = tmp("py-secrets"), runs = tmp("py-secrets-runs"), port = await freePort();
+  fs.writeFileSync(path.join(dir, "app.py"), `import json, sys
+from flask import Flask, request
+app = Flask(__name__)
+class Vault: pass
+def check(*args): return len(args)
+def down(n): return 0 if n == 0 else 1 + down(n - 1)
+@app.post("/login")
+def login():
+    body = json.loads(request.get_data())
+    check(1, body["password"])
+    vault = Vault(); vault.kept = [body["password"]]; box = [vault]
+    try: raise ValueError("no such login: " + body["password"])
+    except ValueError as e: seen = str(e)
+    return {"ok": True, "card": body["card"]}
+@app.get("/deep")
+def deep():
+    try: return {"deep": down(int(request.args["n"]))}
+    except RecursionError: return {"deep": "RecursionError"}
+app.run(port=int(sys.argv[1]))
+`);
+  const s = run(PY3, [recorder, "--requests", "--lines", "--runs", runs, "--root", dir, "app.py", String(port)], { cwd: dir, env: { ...process.env, UNTANGLE_COLLECTOR: "" } });
+  try {
+    await until(() => new Promise((r) => { const c = net.connect(port, "127.0.0.1"); c.once("connect", () => { c.destroy(); r(true); }); c.once("error", () => r(false)); }), s.log);
+    await (await fetch(`http://127.0.0.1:${port}/login?token=QTOK-abc-123&next=/home`, { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded", referer: "http://x/?api_key=REF-abc-123" }, body: JSON.stringify({ password: "pass-ZQ12345", card: "5500 0000 0000 0004" }) })).text();
+    await until(() => recordings(runs).length === 1, s.log);
+    const [doc] = recordings(runs), text = JSON.stringify(doc);
+    for (const secret of ["QTOK-abc", "REF-abc", "pass-ZQ12345", "5500 0000"]) assert.ok(!text.includes(secret), secret);
+    assert.equal(doc.request.path, "/login?token=<hidden>&next=/home");
+    assert.match(text, /no such login: <hidden>/);
+    assert.ok(doc.steps.some((x) => x.v && x.v.args === "(1, '<hidden>')") && doc.steps.some((x) => x.v && x.v.box === "[<Vault>]"), "an object without a text of its own is shown as what it is");
+    assert.equal((await (await fetch(`http://127.0.0.1:${port}/deep?n=930`)).json()).deep, 930);
+  } finally { s.child.kill("SIGKILL"); }
+});
+
 test("which function a route runs, and the order things came in", () => {
   const out = path.join(tmp("flows-runs"), "flows"), index = () => fs.readFileSync(path.join(out, "README.md"), "utf8"), read = (f) => fs.readFileSync(path.join(out, "s", f), "utf8");
   const req = (path, status = 200) => ({ method: "GET", path, route: path, status }), web = [["req", "<IncomingMessage>"], ["res", "<ServerResponse>"]];
